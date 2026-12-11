@@ -12,6 +12,8 @@ import 'package:webview_all/webview_all.dart';
 import 'package:webview_all_linux/webview_all_linux.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 import 'package:operit2/ui/features/packages/screens/ToolPkgComposeDslWebView.dart';
+import 'package:operit2/ui/features/packages/screens/ToolPkgComposeDslWebViewBridgeRuntime.dart'
+    show composeDslWebViewBridgeChannelName;
 import 'package:operit2/ui/features/packages/screens/ToolPkgUiLauncherScreen.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart' as core;
 
@@ -25,6 +27,260 @@ void main() {
   test('Linux registers into the shared browser interface', () {
     LinuxWebViewPlatform.registerWith();
     expect(WebViewPlatform.instance, isA<LinuxWebViewPlatform>());
+  });
+
+  testWidgets(
+    'document identity survives callback, sizing and header order updates',
+    (tester) async {
+      final platform = _ThemeTestPlatform();
+      WebViewPlatform.instance = platform;
+      const channel = MethodChannel('operit/webview_theme');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (_) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+      final html = '<p>${List.filled(10000, 'long document').join()}</p>';
+
+      /// Updates unrelated node inputs while preserving the page occurrence.
+      Widget screen(int revision, {String? document}) => MaterialApp(
+        home: SizedBox(
+          height: 200 + revision.toDouble(),
+          child: ComposeDslWebView(
+            key: const ValueKey('stable-page'),
+            props: {
+              'html': document ?? html,
+              'height': 200 + revision,
+              'onProgressChanged': 'callback-$revision',
+              'headers': revision.isEven
+                  ? {'a': '1', 'b': '2'}
+                  : {'b': '2', 'a': '1'},
+            },
+            onAction: (id, [payload]) async => null,
+            hostContext: null,
+          ),
+        ),
+      );
+      await tester.pumpWidget(screen(0));
+      await tester.pumpAndSettle();
+      final state = tester.state(find.byType(ComposeDslWebView));
+      final nativeView = tester.widget(find.byType(WebViewWidget));
+      for (var revision = 1; revision <= 20; revision++) {
+        await tester.pumpWidget(screen(revision));
+        await tester.pumpAndSettle();
+        expect(tester.state(find.byType(ComposeDslWebView)), same(state));
+        expect(tester.widget(find.byType(WebViewWidget)), same(nativeView));
+      }
+      expect(platform.controllerCreations, 1);
+      expect(platform.controller.htmlLoads, 1);
+      await tester.pumpWidget(screen(21, document: '<p>changed document</p>'));
+      await tester.pumpAndSettle();
+      expect(platform.controller.htmlLoads, 2);
+      expect(platform.controllerCreations, 1);
+      expect(tester.state(find.byType(ComposeDslWebView)), same(state));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    },
+  );
+
+  for (final reverse in [false, true]) {
+    testWidgets(
+      'page boundary input scrolls the retained outer list reverse=$reverse',
+      (tester) async {
+        final platform = _ThemeTestPlatform();
+        WebViewPlatform.instance = platform;
+        const channel = MethodChannel('operit/webview_theme');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (_) async => null,
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            channel,
+            null,
+          ),
+        );
+        final controller = ScrollController(initialScrollOffset: 300);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SingleChildScrollView(
+              controller: controller,
+              reverse: reverse,
+              child: Column(
+                children: [
+                  const SizedBox(height: 500),
+                  SizedBox(
+                    height: 200,
+                    child: ComposeDslWebView(
+                      props: const {'html': '<p>stable</p>', 'height': 200},
+                      onAction: (id, [payload]) async => null,
+                      hostContext: null,
+                    ),
+                  ),
+                  const SizedBox(height: 1000),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final bridge =
+            platform.controller.channels[composeDslWebViewBridgeChannelName]!;
+
+        /// Delivers the browser's one-way input message without issuing an action RPC.
+        void send(String phase, double delta) => bridge.onMessageReceived(
+          JavaScriptMessage(
+            message: jsonEncode({
+              'type': 'scrollBoundary',
+              'payload': {
+                'phase': phase,
+                'delta': delta,
+                'viewportHeight': 200,
+              },
+            }),
+          ),
+        );
+        final direction = reverse ? -1 : 1;
+        send('wheel', 70);
+        await tester.pump();
+        expect(controller.offset, 300 + 70 * direction);
+        send('wheel', -40);
+        await tester.pump();
+        expect(controller.offset, 300 + 30 * direction);
+        send('start', 0);
+        send('move', 30);
+        await tester.pump();
+        send('end', 0);
+        await tester.pumpAndSettle();
+        expect(controller.offset, 300 + 60 * direction);
+        expect(platform.controllerCreations, 1);
+        expect(platform.controller.htmlLoads, 1);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  testWidgets('one Office quote adds exactly one draft attachment', (
+    tester,
+  ) async {
+    final previousPlatform = WebViewPlatform.instance;
+    final platform = _ThemeTestPlatform();
+    WebViewPlatform.instance = platform;
+    if (previousPlatform != null) {
+      addTearDown(() => WebViewPlatform.instance = previousPlatform);
+    }
+    const themeChannel = MethodChannel('operit/webview_theme');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      themeChannel,
+      (_) async => null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        themeChannel,
+        null,
+      ),
+    );
+    final drafts = <String>[];
+    final calls = <String>[];
+    void attach(Object? result) {
+      if (result case {
+        'workspaceFileAction': 'quote',
+        'text': final String text,
+      }) {
+        drafts.add(text);
+      }
+    }
+
+    Future<Object?> execute(String id, [Object? payload]) async {
+      calls.add(id);
+      return {'workspaceFileAction': 'quote', 'text': (payload as List).first};
+    }
+
+    final host = ComposeDslWebViewHostContext(
+      packageName: 'com.operit.office',
+      routeInstanceId: 'office',
+      executionContextKey: 'office-quote-test',
+      dispatchAction: execute,
+      runtimeOptionsProvider: () => {},
+      onActionResultDelivered: attach,
+    );
+    late VoidCallback dispose;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: buildComposeProgramLayoutForTest(
+            update: composeTestTransaction(
+              reset: true,
+              revision: 1,
+              rootInstanceId: 'office',
+              instances: [
+                composeTestInstance(
+                  id: 'office',
+                  nodeType: 'WebView',
+                  props: {
+                    'html': '<html><body>Office</body></html>',
+                    'controller': {
+                      '__composeWebViewController': true,
+                      'key': 'office',
+                    },
+                  },
+                ),
+              ],
+            ),
+            hostContext: host,
+            // Native controls notify directly; WebView RPC notifies after its response.
+            onAction: (id, [payload]) async {
+              final result = await execute(id, payload);
+              attach(result);
+              return result;
+            },
+            registerDispose: (callback) => dispose = callback,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    ComposeDslWebViewHostRegistry.registerJavascriptInterface(
+      executionContextKey: host.executionContextKey,
+      controllerKey: 'office',
+      interfaceName: 'OfficeHost',
+      methodActionIds: {'quote': 'office:quote'},
+    );
+    final bridge =
+        platform.controller.channels[composeDslWebViewBridgeChannelName]!;
+    for (var click = 1; click <= 2; click++) {
+      bridge.onMessageReceived(
+        JavaScriptMessage(
+          message: jsonEncode({
+            'id': 'quote-$click',
+            'type': 'invoke',
+            'payload': {
+              'interfaceName': 'OfficeHost',
+              'methodName': 'quote',
+              'args': ['Selected Word text', 'quote-$click'],
+            },
+          }),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(calls, List.filled(click, 'office:quote'));
+      expect(
+        drafts,
+        List.filled(click, 'Selected Word text'),
+        reason: 'each explicit click must append only one draft attachment',
+      );
+    }
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    dispose();
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -174,7 +430,10 @@ void main() {
       expect(events.length, 4);
       await tester.pumpWidget(const SizedBox());
       await tester.pumpAndSettle();
-      expect(events.last, 'remove-document-start');
+      expect(events.sublist(events.length - 2), [
+        'remove-document-start',
+        'dispose',
+      ]);
     },
   );
   testWidgets('navigation awaits channel and native script registration', (
@@ -219,8 +478,98 @@ void main() {
     ]);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
-    expect(platform.controller.events.last, 'remove-document-start');
+    expect(platform.controller.events, [
+      'document-start',
+      'load:https://example.com',
+      'remove-document-start',
+      'dispose',
+    ]);
   });
+  testWidgets('sliver WebView pages fill and resize without reloading', (
+    tester,
+  ) async {
+    final previousPlatform = WebViewPlatform.instance;
+    final platform = _ThemeTestPlatform();
+    WebViewPlatform.instance = platform;
+    if (previousPlatform != null) {
+      addTearDown(() => WebViewPlatform.instance = previousPlatform);
+    }
+    const channel = MethodChannel('operit/webview_theme');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      channel,
+      (_) async => null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+    final height = ValueNotifier(400.0);
+    addTearDown(height.dispose);
+    final content = buildComposeDslHostForTest(
+      node: {
+        'type': 'Box',
+        'props': {'fillMaxSize': true},
+        'children': [
+          {
+            'type': 'WebView',
+            'props': {'fillMaxSize': true, 'url': 'https://example.com'},
+          },
+        ],
+      },
+      contentBuilder: (context, content) => content.sliver,
+      hostContext: ComposeDslWebViewHostContext(
+        packageName: 'regression',
+        routeInstanceId: 'sidebar-page',
+        executionContextKey: 'sidebar-webview',
+        dispatchAction: (id, [payload]) async => null,
+        runtimeOptionsProvider: () => {},
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: ValueListenableBuilder<double>(
+              valueListenable: height,
+              child: content,
+              builder: (context, extent, child) => SizedBox(
+                width: 320,
+                height: extent,
+                child: CustomScrollView(
+                  slivers: [
+                    const SliverToBoxAdapter(child: SizedBox(height: 48)),
+                    child!,
+                    const SliverToBoxAdapter(child: Text('Plugin footer')),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final browser = find.byType(ComposeDslWebView);
+    final element = tester.element(browser);
+    expect(tester.getSize(browser), const Size(320, 352));
+    height.value = 250;
+    await tester.pumpAndSettle();
+    expect(tester.getSize(browser), const Size(320, 202));
+    expect(tester.element(browser), same(element));
+    expect(find.byType(Scrollable), findsOneWidget);
+    expect(
+      platform.controller.events.where(
+        (event) => event == 'load:https://example.com',
+      ),
+      hasLength(1),
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('DSL action errors do not dispose or reload the mounted WebView', (
     tester,
   ) async {
@@ -292,11 +641,14 @@ void main() {
     );
     expect(
       platform.controller.events,
-      isNot(contains('remove-document-start')),
+      allOf(
+        isNot(contains('remove-document-start')),
+        isNot(contains('dispose')),
+      ),
     );
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
-    expect(platform.controller.events.last, 'remove-document-start');
+    expect(platform.controller.events.last, 'dispose');
     expect(actions, isNotEmpty);
     expect(tester.takeException(), isNull);
   });
@@ -383,6 +735,7 @@ void main() {
         find.byType(ComposeDslWebView),
       );
       final occurrence = tester.element(find.byType(ComposeDslWebView));
+      final browserWidget = tester.widget(find.byType(WebViewWidget));
       final navigationId =
           (view.props['onShouldOverrideUrlLoading'] as Map)['__actionId']
               as String;
@@ -410,6 +763,11 @@ void main() {
             tester.element(find.byType(ComposeDslWebView)),
             same(occurrence),
           );
+          expect(
+            tester.widget(find.byType(WebViewWidget)),
+            same(browserWidget),
+          );
+          expect(platform.controllerCreations, 1);
         }
         expect(
           await navigation(
@@ -529,6 +887,7 @@ void main() {
 }
 
 class _ThemeTestPlatform extends WebViewPlatform {
+  int controllerCreations = 0;
   final controller = _ThemeTestController();
   late _ThemeTestDelegate navigation;
 
@@ -536,7 +895,10 @@ class _ThemeTestPlatform extends WebViewPlatform {
   @override
   PlatformWebViewController createPlatformWebViewController(
     PlatformWebViewControllerCreationParams params,
-  ) => controller;
+  ) {
+    controllerCreations++;
+    return controller;
+  }
 
   /// Creates a no-op delegate because this test does not emulate page events.
   @override
@@ -570,6 +932,8 @@ class _ThemeTestController extends PlatformWebViewController {
   WebViewLocalResourceHandler? resourceHandler;
   String? html;
   String? htmlBaseUrl;
+  int htmlLoads = 0;
+  final channels = <String, JavaScriptChannelParams>{};
 
   /// Exposes the shared resource-handler contract without creating a native browser.
   @override
@@ -589,11 +953,20 @@ class _ThemeTestController extends PlatformWebViewController {
     events.add('load:${params.uri}');
   }
 
-  /// Accepts the blank page used during disposal.
+  /// Records inline documents and rejects blank navigation during teardown.
   @override
   Future<void> loadHtmlString(String html, {String? baseUrl}) async {
+    htmlLoads++;
+    expect(html, isNot('<html></html>'));
     this.html = html;
     htmlBaseUrl = baseUrl;
+  }
+
+  /// Records controller teardown after the page's registrations are removed.
+  @override
+  Future<void> dispose() async {
+    expect(resourceHandler, isNull);
+    events.add('dispose');
   }
 
   /// Emulates native registration before the first page is permitted to load.
@@ -637,8 +1010,10 @@ class _ThemeTestController extends PlatformWebViewController {
 
   /// Accepts the page bridge channel.
   @override
-  Future<void> addJavaScriptChannel(JavaScriptChannelParams params) =>
-      channelRegistration;
+  Future<void> addJavaScriptChannel(JavaScriptChannelParams params) {
+    channels[params.name] = params;
+    return channelRegistration;
+  }
 
   /// Accepts console observation.
   @override
@@ -667,7 +1042,7 @@ class _ThemeTestController extends PlatformWebViewController {
   /// Accepts native text dialog handling.
   @override
   Future<void> setOnJavaScriptTextInputDialog(
-    Future<String> Function(JavaScriptTextInputDialogRequest) callback,
+    Future<String?> Function(JavaScriptTextInputDialogRequest) callback,
   ) async {}
 
   /// Accepts zoom configuration.

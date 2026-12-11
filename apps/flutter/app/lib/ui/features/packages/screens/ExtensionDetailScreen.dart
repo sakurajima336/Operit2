@@ -5,11 +5,14 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
+import '../../../../l10n/generated/app_localizations.dart';
 import '../../../common/components/PageActivityMixin.dart';
+import '../../../main/navigation/AppNavigationModels.dart';
 import '../../settings/components/SettingsControlStyles.dart';
 import '../components/DeviceSpaceVisuals.dart';
 import '../components/ExtensionAvatar.dart';
@@ -17,13 +20,15 @@ import '../components/ExtensionMotion.dart';
 import '../components/ExtensionTopBar.dart';
 import '../components/StoreDetailKit.dart';
 import '../components/StoreVisuals.dart';
+import '../components/ToolPkgDependencyTree.dart';
 import '../dialogs/MCPConfigDialogs.dart';
 import '../dialogs/A2AImportDialog.dart';
 import '../dialogs/A2ATaskDialog.dart';
 import '../dialogs/MCPToolRunDialog.dart';
 import '../dialogs/PackageToolRunDialog.dart';
-import '../model/DeviceSpaceState.dart';
+import '../../../common/device/DeviceSpaceState.dart';
 import '../model/ExtensionCatalogController.dart';
+import '../model/ToolPkgDependencyGraph.dart';
 import '../utils/MCPCommandRunner.dart';
 import '../utils/PackageDisplayUtils.dart';
 import 'ToolPkgDesktopWidgetsScreen.dart';
@@ -52,10 +57,36 @@ sealed class _KindDetails {
 }
 
 class _ToolPkgDetails extends _KindDetails {
-  const _ToolPkgDetails({required this.runtime, required this.details});
+  const _ToolPkgDetails({
+    required this.runtime,
+    required this.details,
+    required this.runtimes,
+  });
 
   final core_proxy.ToolPkgContainerRuntime runtime;
   final core_proxy.ToolPkgContainerDetails? details;
+  final List<core_proxy.ToolPkgContainerRuntime> runtimes;
+
+  /// Excludes routes that are exposed only through a workspace surface.
+  List<core_proxy.ToolPkgUiRouteRuntime> get standaloneRoutes {
+    final workspaceRoutes = <String>{};
+    final standaloneRouteIds = <String>{};
+    for (final entry in runtime.navigationEntries) {
+      switch (entry.surface) {
+        case 'workspace' || 'workspace_file' || 'workspace_home':
+          workspaceRoutes.add(entry.routeId);
+        case 'toolbox' || 'main_sidebar_plugins' || 'app_bar':
+          if (entry.action == null) standaloneRouteIds.add(entry.routeId);
+      }
+    }
+    return runtime.uiRoutes
+        .where(
+          (route) =>
+              !workspaceRoutes.contains(route.routeId) ||
+              standaloneRouteIds.contains(route.routeId),
+        )
+        .toList();
+  }
 }
 
 class _ScriptDetails extends _KindDetails {
@@ -99,6 +130,7 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   bool _useEnglish = false;
   bool _active = false;
   bool _mcpBusy = false;
+  String? _mcpLifecycleError;
   bool _describing = false;
   final Set<String> _togglingSubpackages = <String>{};
 
@@ -169,8 +201,11 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     if (entry == null) {
       return;
     }
+    final catalogRevision = widget.kind == 'toolpkg'
+        ? _controller.snapshot?.revision
+        : null;
     final marker =
-        '${entry.activationState}|${entry.runtimeState}|${entry.version}|${entry.scope}';
+        '${entry.activationState}|${entry.runtimeState}|${entry.version}|${entry.scope}|$catalogRevision';
     if (marker == _detailsMarker) {
       return;
     }
@@ -207,7 +242,11 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
           packageName: widget.id,
           useEnglish: _useEnglish,
         );
-        return _ToolPkgDetails(runtime: runtime, details: details);
+        return _ToolPkgDetails(
+          runtime: runtime,
+          details: details,
+          runtimes: runtimes,
+        );
       case 'script':
         final packages = await _clients.application
             .packageManager()
@@ -275,9 +314,9 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
               title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: Theme.of(
-                context,
-              ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+              style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                fontWeight: OperitFontWeight.bold,
+              ),
             ),
       actions: entry == null
           ? null
@@ -297,15 +336,18 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     final enabled = ExtensionCatalogController.isEnabled(entry);
     final toggleValue = _controller.pendingEnabled(key) ?? enabled;
     final hasUpdate = _controller.hasUpdate(entry);
-    final canOpenUi = entry.kind == 'toolpkg' && entry.hasUi;
+    final details = _details;
+    final toolPkg = details is _ToolPkgDetails ? details : null;
+    final standaloneRoutes = toolPkg?.standaloneRoutes ?? const [];
     final subtitle = <String>[
       if (entry.authors.isNotEmpty) entry.authors.join('、'),
       storeSourceLabel(entry.source),
     ].join(' · ');
-    final mcpError = entry.runtimeState.startsWith('error:')
-        ? entry.runtimeState.substring('error:'.length)
-        : null;
-    final details = _details;
+    final mcpError =
+        _mcpLifecycleError ??
+        (entry.runtimeState.startsWith('error:')
+            ? entry.runtimeState.substring('error:'.length)
+            : null);
     final wide = MediaQuery.sizeOf(context).width >= 600;
     return StoreDetailScaffold(
       header: StoreDetailHeader(
@@ -334,13 +376,15 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
               busy: busy,
               onPressed: () => _run(() => _controller.update(entry)),
             )
-          else if (canOpenUi)
+          else if (toolPkg != null && standaloneRoutes.isNotEmpty)
             StoreGetButton(
               label: '打开',
               icon: Icons.open_in_new_rounded,
               prominent: true,
               large: true,
-              onPressed: enabled ? () => _openUi(null) : null,
+              onPressed: enabled
+                  ? () => _chooseUi(toolPkg.runtime, standaloneRoutes)
+                  : null,
             ),
           _EnableToggle(
             label: _toggleLabel(entry, toggleValue),
@@ -713,25 +757,27 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
 
   // ------------------------------------------------------------------ toolpkg
 
+  /// Builds plugin details and localized dependency diagnostics.
   List<Widget> _toolPkgSections(bool enabled, _ToolPkgDetails data) {
+    final l10n = AppLocalizations.of(context)!;
     final runtime = data.runtime;
     final details = data.details;
+    final graph = ToolPkgDependencyGraph(
+      root: runtime,
+      runtimes: data.runtimes,
+      installed: _controller.snapshot?.installed ?? const [],
+    );
     return <Widget>[
       if (runtime.dependencyIssues.isNotEmpty)
         StoreDetailSection(
-          title: '前置插件问题',
+          title: l10n.extensionDependencyIssues,
           count: runtime.dependencyIssues.length,
           child: Column(
             children: <Widget>[
               for (final issue in runtime.dependencyIssues)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
-                  child: StoreNoticeCard(
-                    icon: Icons.link_off_rounded,
-                    tone: StoreNoticeTone.error,
-                    title: '${issue.id} · ${_dependencyIssueStatus(issue)}',
-                    message: _dependencyIssueDescription(issue),
-                  ),
+                  child: _dependencyIssueCard(context, issue, data.runtimes),
                 ),
             ],
           ),
@@ -753,7 +799,9 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
                       : '${module.uiModuleId} · ${module.runtime}',
                   trailing: StoreGetButton(
                     label: '打开',
-                    onPressed: enabled ? () => _openUi(module.routeId) : null,
+                    onPressed: enabled
+                        ? () => _openUi(runtime, module.routeId)
+                        : null,
                   ),
                 ),
             ],
@@ -781,26 +829,11 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
                   ],
                 ),
         ),
-      if (details != null && details.requires.isNotEmpty)
-        StoreDetailSection(
-          title: '依赖',
-          count: details.requires.length,
-          child: StoreGroupedList(
-            children: <Widget>[
-              for (final requirement in details.requires)
-                StoreListRow(
-                  leading: const StoreRowGlyph(icon: Icons.link_rounded),
-                  title: requirement.id,
-                  subtitle: <String>[
-                    requirement.description,
-                    if (requirement.minVersion != null)
-                      '≥ ${requirement.minVersion}',
-                    if (requirement.maxVersion != null)
-                      '≤ ${requirement.maxVersion}',
-                  ].where((part) => part.trim().isNotEmpty).join(' · '),
-                ),
-            ],
-          ),
+      if (graph.nodes.isNotEmpty)
+        ToolPkgDependencyTree(
+          clients: _clients,
+          rootId: runtime.packageName,
+          nodes: graph.nodes.toList(),
         ),
       if (details != null && details.workspaceTemplates.isNotEmpty)
         StoreDetailSection(
@@ -905,31 +938,57 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     }
   }
 
-  Future<void> _openUi(String? routeId) async {
-    final runtime = await _toolPkgRuntime();
-    if (!mounted) {
+  /// Opens the only standalone route directly or asks the user to select one.
+  Future<void> _chooseUi(
+    core_proxy.ToolPkgContainerRuntime runtime,
+    List<core_proxy.ToolPkgUiRouteRuntime> routes,
+  ) async {
+    if (routes.length == 1) {
+      _openUi(runtime, routes.single.routeId);
       return;
     }
-    await Navigator.of(context).push(
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('选择要打开的界面'),
+        children: [
+          for (final route in routes)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(context).pop(route.routeId),
+              child: Text(
+                localizedText(route.title).trim().isEmpty
+                    ? route.id
+                    : localizedText(route.title),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || selected == null) return;
+    _openUi(runtime, selected);
+  }
+
+  /// Launches the exact route selected by the detail page.
+  void _openUi(core_proxy.ToolPkgContainerRuntime runtime, String routeId) {
+    // Use the same back stack as the sidebar so a plugin can navigate to
+    // another shell page without a Flutter overlay covering the destination.
+    if (AppRouteDiscoveryGateway.contains(routeId)) {
+      AppRouterGateway.navigate(
+        routeId: routeId,
+        source: RouteEntrySource.script,
+      );
+      return;
+    }
+    Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (context) => ToolPkgUiLauncherScreen(
           clients: _clients,
           plugin: runtime,
           initialRouteId: routeId,
+          dismissOnExternalNavigation: true,
         ),
       ),
     );
-  }
-
-  Future<core_proxy.ToolPkgContainerRuntime> _toolPkgRuntime() async {
-    final details = _details;
-    if (details is _ToolPkgDetails) {
-      return details.runtime;
-    }
-    final runtimes = await _clients.application
-        .packageManager()
-        .getToolPkgContainerRuntimes();
-    return runtimes.firstWhere((item) => item.packageName == widget.id);
   }
 
   void _openDesktopWidgets(core_proxy.ToolPkgContainerRuntime runtime) {
@@ -1266,13 +1325,20 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     await _loadDetails();
   }
 
+  /// Keeps lifecycle failures visible in the detail page after the toast closes.
   Future<void> _runMcpLifecycle(Future<String> Function() action) async {
     setState(() => _mcpBusy = true);
     try {
       await action();
+      if (mounted) {
+        setState(() => _mcpLifecycleError = null);
+      }
       await _afterMcpChange();
     } catch (error, stackTrace) {
       debugPrint('Failed to update MCP lifecycle: $error\n$stackTrace');
+      if (mounted) {
+        setState(() => _mcpLifecycleError = error.toString());
+      }
       _showError(error);
     } finally {
       if (mounted) {
@@ -1374,16 +1440,18 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
       ),
       StoreInfoItem('分类', entry.category),
       if (details is _ToolPkgDetails) ...<StoreInfoItem>[
-        StoreInfoItem('ToolPkg API', details.runtime.apiVersion),
+        StoreInfoItem('API 版本', details.runtime.apiVersion),
         StoreInfoItem('入口', details.runtime.mainEntry),
         StoreInfoItem('路径', details.runtime.sourcePath),
         StoreInfoItem('许可证', details.runtime.license ?? ''),
       ],
-      if (details is _ScriptDetails)
+      if (details is _ScriptDetails) ...<StoreInfoItem>[
+        StoreInfoItem('API 版本', details.package.apiVersion),
         StoreInfoItem(
           '默认状态',
           details.package.enabledByDefault ? '默认启用' : '默认停用',
         ),
+      ],
       if (marketEntryId != null) StoreInfoItem('市场条目', marketEntryId),
     ];
   }
@@ -1620,13 +1688,45 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   }
 }
 
+/// Presents dependency issues using the installed plugin's localized name.
+Widget _dependencyIssueCard(
+  BuildContext context,
+  core_proxy.ToolPkgDependencyIssue issue,
+  List<core_proxy.ToolPkgContainerRuntime> runtimes,
+) {
+  final l10n = AppLocalizations.of(context)!;
+  // Missing dependencies have no installed manifest from which to read a name.
+  final name = issue.code == 'missing'
+      ? issue.id
+      : localizedText(
+          runtimes
+              .singleWhere((runtime) => runtime.packageName == issue.id)
+              .displayName,
+          languageCode: Localizations.localeOf(context).languageCode,
+        );
+  return StoreNoticeCard(
+    icon: Icons.link_off_rounded,
+    tone: StoreNoticeTone.error,
+    title: l10n.extensionDependencyIssueTitle(
+      name,
+      _dependencyIssueStatus(issue, l10n),
+    ),
+    message: _dependencyIssueDescription(issue, name, l10n),
+  );
+}
+
 /// Describes why a prerequisite prevents automatic loading.
-String _dependencyIssueStatus(core_proxy.ToolPkgDependencyIssue issue) {
+String _dependencyIssueStatus(
+  core_proxy.ToolPkgDependencyIssue issue,
+  AppLocalizations l10n,
+) {
   return switch (issue.code) {
-    'missing' => '未安装',
-    'disabled' => '未启用',
-    'version_incompatible' => '版本不兼容',
-    'unresolved' => '依赖无法解析',
+    'missing' => l10n.extensionDependencyMissing,
+    'disabled' => l10n.extensionDependencyDisabled,
+    'version_incompatible' => l10n.extensionDependencyIncompatible,
+    'unresolved' => l10n.extensionDependencyUnresolved,
+    'suspended' => l10n.extensionDependencySuspended,
+    'suspended_by' => l10n.extensionDependencySuspendedBy,
     _ => throw StateError(
       'Unsupported ToolPkg dependency issue code: ${issue.code}',
     ),
@@ -1634,22 +1734,38 @@ String _dependencyIssueStatus(core_proxy.ToolPkgDependencyIssue issue) {
 }
 
 /// Explains the prerequisite failure and its declared version range.
-String _dependencyIssueDescription(core_proxy.ToolPkgDependencyIssue issue) {
+String _dependencyIssueDescription(
+  core_proxy.ToolPkgDependencyIssue issue,
+  String pluginName,
+  AppLocalizations l10n,
+) {
   final base = switch (issue.code) {
-    'missing' => '未安装这个前置插件。',
-    'disabled' => '前置插件已安装，但当前未启用。',
-    'version_incompatible' => '前置插件的版本不满足 manifest 声明的范围。',
-    'unresolved' => '前置插件存在循环依赖或其依赖无法满足，当前插件已停止加载。',
+    'missing' => l10n.extensionDependencyMissingDescription,
+    'disabled' => l10n.extensionDependencyDisabledDescription,
+    'version_incompatible' => l10n.extensionDependencyIncompatibleDescription,
+    'unresolved' => l10n.extensionDependencyUnresolvedDescription,
+    'suspended' => l10n.extensionDependencySuspendedDescription,
+    'suspended_by' => l10n.extensionDependencySuspendedByDescription(
+      pluginName,
+    ),
     _ => throw StateError(
       'Unsupported ToolPkg dependency issue code: ${issue.code}',
     ),
   };
   final ranges = <String>[
-    if (issue.requiredMinVersion != null) '需要 ≥ ${issue.requiredMinVersion}',
-    if (issue.requiredMaxVersion != null) '需要 ≤ ${issue.requiredMaxVersion}',
-    if (issue.installedVersion != null) '当前 v${issue.installedVersion}',
+    if (issue.requiredMinVersion != null)
+      l10n.extensionDependencyMinVersion(issue.requiredMinVersion!),
+    if (issue.requiredMaxVersion != null)
+      l10n.extensionDependencyMaxVersion(issue.requiredMaxVersion!),
+    if (issue.installedVersion != null)
+      l10n.extensionDependencyInstalledVersion(issue.installedVersion!),
   ];
-  return ranges.isEmpty ? base : '$base ${ranges.join('，')}';
+  return ranges.isEmpty
+      ? base
+      : l10n.extensionDependencyDescriptionWithVersions(
+          base,
+          ranges.join(' · '),
+        );
 }
 
 /// Labeled switch for enabling an installed extension.
@@ -1709,7 +1825,7 @@ class _EnableToggle extends StatelessWidget {
               label,
               key: ValueKey<String>(label),
               style: theme.textTheme.labelLarge?.copyWith(
-                fontWeight: FontWeight.w600,
+                fontWeight: OperitFontWeight.bold,
               ),
             ),
           ),
@@ -1753,7 +1869,7 @@ class _ContentCount extends StatelessWidget {
           Text(
             '$count',
             style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
+              fontWeight: OperitFontWeight.bold,
               color: active
                   ? theme.colorScheme.onSurface
                   : theme.colorScheme.onSurfaceVariant,

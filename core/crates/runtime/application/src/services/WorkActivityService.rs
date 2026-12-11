@@ -57,7 +57,9 @@ struct WorkState {
     revision: u64,
     works: BTreeMap<String, WorkActivity>,
     controllers: BTreeMap<String, WorkController>,
+    owners: BTreeMap<String, String>,
     permissions: Vec<RuntimeHostInteractionToolPermissionRequest>,
+    permissionScopes: BTreeMap<String, String>,
     permissionOwners: BTreeMap<String, String>,
 }
 
@@ -157,6 +159,7 @@ fn change(action: impl FnOnce(&mut WorkState)) {
         let excess = ended.len().saturating_sub(32);
         for (_, id) in ended.into_iter().take(excess) {
             state.works.remove(&id);
+            state.owners.remove(&id);
         }
         serde_json::to_string(&snapshot(&state)).expect("work snapshot must serialize")
     };
@@ -164,28 +167,42 @@ fn change(action: impl FnOnce(&mut WorkState)) {
 }
 
 /// Exposes platform-neutral work information through the ordinary generated Core API.
-pub struct WorkActivityService;
+pub struct WorkActivityService {
+    scope: String,
+}
+
+/// Projects process work into the requesting runtime without exposing foreign controllers.
+fn runtimeSnapshot(encoded: &str, scope: &str) -> String {
+    let mut snapshot: WorkActivitySnapshot = serde_json::from_str(encoded).expect("Work snapshot must decode");
+    let state = hub().state.lock().expect("Work ownership registry poisoned");
+    snapshot.works.retain(|work| state.owners.get(&work.workId).is_some_and(|owner| owner == scope));
+    serde_json::to_string(&snapshot).expect("Scoped work snapshot must serialize")
+}
 
 impl WorkActivityService {
     /// Constructs a process facade without binding work to an individual UI subscriber.
-    pub fn getInstance(_context: &HostManager) -> Self {
-        Self
+    pub fn getInstance(context: &HostManager) -> Self {
+        Self { scope: context.ownerInteractionScope.clone() }
     }
 
     /// Observes complete revisions covering main, floating, and detached executions.
     pub fn workUpdatesFlow(&self) -> StateFlow<String> {
-        hub().updates.clone()
+        let scope = self.scope.clone();
+        hub().updates.map(move |encoded| runtimeSnapshot(&encoded, &scope))
     }
 
     /// Returns the latest committed work revision for explicit host synchronization.
     pub fn workSnapshot(&self) -> String {
-        hub().updates.value()
+        runtimeSnapshot(&hub().updates.value(), &self.scope)
     }
 
     /// Stops the exact running generation selected by the user.
     pub async fn stopWork(&self, workId: String) -> Result<(), String> {
         let (mut delegate, chatId, turnId) = {
             let state = hub().state.lock().map_err(|error| error.to_string())?;
+            if state.owners.get(&workId) != Some(&self.scope) {
+                return Err(format!("Unknown work in this runtime: {workId}"));
+            }
             let work = state
                 .works
                 .get(&workId)
@@ -207,7 +224,7 @@ impl WorkActivityService {
     }
 }
 
-/// Starts one work item with the title and timestamps captured from its real execution.
+/// Starts a generation and completes its predecessor in the same work revision.
 pub(crate) fn beginWork(
     workId: String,
     chatId: String,
@@ -215,8 +232,13 @@ pub(crate) fn beginWork(
     turnId: u64,
     startedAtMillis: i64,
     delegate: MessageProcessingDelegate,
+    previousWorkId: Option<&str>,
 ) {
+    let scope = delegate.toolPkgHandler.as_ref()
+        .expect("Work publication requires its owning runtime tool handler")
+        .getContext().ownerInteractionScope.clone();
     change(|state| {
+        state.owners.insert(workId.clone(), scope);
         state.controllers.insert(
             workId.clone(),
             WorkController {
@@ -225,8 +247,7 @@ pub(crate) fn beginWork(
                 turnId,
             },
         );
-        state.works.insert(
-            workId.clone(),
+        state.insertWork(
             WorkActivity {
                 activation: BTreeMap::from([
                     ("type".to_string(), "open_chat".to_string()),
@@ -245,14 +266,28 @@ pub(crate) fn beginWork(
                 permissionRequestIds: Vec::new(),
                 canStop: true,
             },
+            previousWorkId,
         );
     });
 }
 
 /// Updates a registered execution without creating work from incidental UI state.
 pub(crate) fn updateWork(workId: &str, input: &InputProcessingState) {
-    change(|state| {
-        let Some(work) = state.works.get_mut(workId) else {
+    change(|state| state.updateWork(workId, input));
+}
+
+impl WorkState {
+    /// Retires the replaced generation before exposing its successor.
+    fn insertWork(&mut self, work: WorkActivity, previousWorkId: Option<&str>) {
+        if let Some(previousWorkId) = previousWorkId {
+            self.updateWork(previousWorkId, &InputProcessingState::Completed);
+        }
+        self.works.insert(work.workId.clone(), work);
+    }
+
+    /// Applies a processing or terminal state to the selected live work item.
+    fn updateWork(&mut self, workId: &str, input: &InputProcessingState) {
+        let Some(work) = self.works.get_mut(workId) else {
             return;
         };
         if work.endedAtMillis.is_some() {
@@ -300,12 +335,12 @@ pub(crate) fn updateWork(workId: &str, input: &InputProcessingState) {
                 .to_string();
                 work.endedAtMillis = Some(operit_host_api::TimeUtils::currentTimeMillis());
                 work.canStop = false;
-                state.controllers.remove(workId);
+                self.controllers.remove(workId);
                 "ended"
             }
         }
         .to_string();
-    });
+    }
 }
 
 /// Binds each attention request to its original execution before later runs can reuse the chat.
@@ -327,7 +362,8 @@ fn assignPermissions(
         if let Some(work) = state
             .works
             .values()
-            .find(|work| work.chatId == request.chatId && work.endedAtMillis.is_none())
+            .find(|work| work.chatId == request.chatId && work.endedAtMillis.is_none()
+                && state.owners.get(&work.workId) == state.permissionScopes.get(&request.requestId))
         {
             state
                 .permissionOwners
@@ -338,8 +374,14 @@ fn assignPermissions(
 }
 
 /// Updates human-attention information from the actual permission broker.
-pub(crate) fn permissionsChanged(requests: Vec<RuntimeHostInteractionToolPermissionRequest>) {
-    change(|state| assignPermissions(state, requests));
+pub(crate) fn permissionsChanged(scope: &str, mut requests: Vec<RuntimeHostInteractionToolPermissionRequest>) {
+    change(|state| {
+        let retained = state.permissions.iter().filter(|request| state.permissionScopes.get(&request.requestId).is_some_and(|owner| owner != scope)).cloned().collect::<Vec<_>>();
+        state.permissionScopes.retain(|_, owner| owner != scope);
+        for request in &requests { state.permissionScopes.insert(request.requestId.clone(), scope.into()); }
+        requests.extend(retained);
+        assignPermissions(state, requests);
+    });
 }
 
 /// Registers a native owner without requiring a Flutter event receiver.
@@ -492,6 +534,37 @@ mod tests {
         assert!(!visible.works[1].canStop);
     }
 
+    /// Verifies resuming after compaction leaves no active summary after the reply finishes.
+    #[test]
+    fn summaryContinuationRetiresThePreviousWork() {
+        let mut state = WorkState::default();
+        state.insertWork(work("original", "chat-a", 10), None);
+        state.insertWork(work("other", "chat-b", 20), None);
+        state.updateWork(
+            "original",
+            &InputProcessingState::Summarizing {
+                message: "Compacting context".to_string(),
+            },
+        );
+        assert_eq!(state.works["original"].phase, "summarizing");
+
+        let mut resumed = work("resumed", "chat-a", 30);
+        resumed.runId = 2;
+        state.insertWork(resumed, Some("original"));
+        assert_eq!(state.works["original"].status, "completed");
+        assert!(!state.works["original"].canStop);
+        assert!(state.works["resumed"].canStop);
+
+        state.updateWork("resumed", &InputProcessingState::Completed);
+        let visible = snapshot(&state);
+        let mut active = visible
+            .works
+            .iter()
+            .filter(|work| work.endedAtMillis.is_none());
+        assert_eq!(active.next().unwrap().workId, "other");
+        assert!(active.next().is_none());
+    }
+
     /// Verifies step fractions become percentages and late callbacks cannot resurrect completion.
     #[test]
     fn lateProgressCannotResurrectCompletedWork() {
@@ -536,12 +609,26 @@ mod tests {
         assert_eq!(error, "Work generation is no longer active");
         assert_eq!(runtime.activeTurnId, 2);
         assert!(!runtime.isCancelling);
+        assert!(!runtime.cancellationToken.isCancelled());
         assert_eq!(runtime.reserveCancellation(Some(2), false).unwrap_err(), "Work execution is no longer running");
         assert_eq!(runtime.activeTurnId, 2);
         assert!(!runtime.isCancelling);
+        let pendingSend = runtime.cancellationToken.clone();
         assert_eq!(runtime.reserveCancellation(Some(2), true).unwrap(), Some((2, 3)));
         assert!(runtime.isCancelling);
+        assert!(pendingSend.isCancelled(), "the reserved stop must cancel pending sends immediately");
         assert!(runtime.reserveCancellation(Some(2), true).is_err());
+    }
+
+    /// Keeps a stopped turn closed when a fresh turn receives its own cancellation gate.
+    #[tokio::test]
+    async fn stoppedTurnCannotLaunchAfterTheNextTurnBegins() {
+        let mut runtime = super::super::core::MessageProcessingDelegate::ChatRuntime::new();
+        let oldSend = runtime.cancellationToken.clone();
+        runtime.reserveCancellation(None, true).unwrap();
+        runtime.cancellationToken = Default::default();
+        assert!(oldSend.runUntilCancelled(async { panic!("stopped send started") }).await.is_none());
+        assert_eq!(runtime.cancellationToken.runUntilCancelled(async { 42 }).await, Some(42));
     }
 
     /// Verifies failed request ownership is released rather than leaving phantom running work.

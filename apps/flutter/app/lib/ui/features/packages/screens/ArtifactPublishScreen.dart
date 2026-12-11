@@ -4,16 +4,19 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
-import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
+import '../../../../core/runtime/RuntimeFileBytes.dart';
 import '../../../theme/OperitFormStyles.dart';
 import '../../../theme/OperitGlassSurface.dart';
 import '../components/EmptyState.dart';
+import '../market/ArtifactPublishLogo.dart';
 import '../market/ArtifactMarketSupport.dart';
+import 'package:operit2/l10n/generated/app_localizations.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 const String _forgeRepoName = 'OperitForge';
 const List<String> _artifactMarketTypes = <String>['script', 'package'];
@@ -82,6 +85,7 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
   List<core_proxy.PublishablePackageSource> _sources =
       <core_proxy.PublishablePackageSource>[];
   core_proxy.PublishablePackageSource? _selectedSource;
+  Future<core_proxy.ToolPkgLogoBytes?>? _packageLogoRead;
 
   @override
   void initState() {
@@ -106,7 +110,8 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
       _errorMessage = null;
     });
     try {
-      final manifest = await widget.clients.providersMarketStatsApiService
+      final manifest = await widget.clients.application
+          .marketStatsApiService()
           .getManifest();
       final loadedSources = await _loadPublishablePackageSources(
         widget.clients,
@@ -159,6 +164,12 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
     final lockedDisplayName = context?.lockedDisplayName.trim();
     setState(() {
       _selectedSource = source;
+      _packageLogoRead = source.isToolPkg
+          ? widget.clients.application.packageManager().readToolPkgLogoBytes(
+              packageName: source.packageName,
+            )
+          : Future.value(null);
+      _packageLogoRead!.ignore();
       _displayNameController.text =
           initialEntry?.title.trim().isNotEmpty == true
           ? initialEntry!.title
@@ -258,6 +269,7 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
       final result = await _publishArtifact(
         clients: widget.clients,
         source: source,
+        packageLogo: await _packageLogoRead!,
         displayName: _displayNameController.text,
         description: _descriptionController.text,
         detail: _detailController.text,
@@ -515,6 +527,20 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
                       },
               ),
               const SizedBox(height: 12),
+              if (source != null) ...<Widget>[
+                InputDecorator(
+                  decoration: const InputDecoration(
+                    labelText: 'API 版本',
+                    border: OutlineInputBorder(),
+                  ),
+                  child: Text(source.apiVersion ?? '1.0.0'),
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (source?.isToolPkg == true) ...<Widget>[
+                ArtifactPublishLogoPreview(read: _packageLogoRead!),
+                const SizedBox(height: 12),
+              ],
               Text('发布资源来源', style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 8),
               SegmentedButton<_ArtifactPublishAssetSource>(
@@ -591,7 +617,10 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
                   const SizedBox(height: 12),
                   OperitFormStyles.dropdownButtonFormField<String>(
                     context,
-                    key: ValueKey<String?>(_selectedGitHubReleaseTag),
+                    key: ValueKey((
+                      'github-release',
+                      _selectedGitHubReleaseTag,
+                    )),
                     initialValue: _selectedGitHubReleaseTag,
                     isExpanded: true,
                     style: OperitFormStyles.dropdownTextStyle(context),
@@ -626,7 +655,11 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
                   const SizedBox(height: 12),
                   OperitFormStyles.dropdownButtonFormField<String>(
                     context,
-                    key: ValueKey<String?>(_selectedGitHubReleaseAssetName),
+                    key: ValueKey((
+                      'github-release-asset',
+                      _selectedGitHubReleaseTag,
+                      _selectedGitHubReleaseAssetName,
+                    )),
                     initialValue: _selectedGitHubReleaseAssetName,
                     isExpanded: true,
                     style: OperitFormStyles.dropdownTextStyle(context),
@@ -703,9 +736,7 @@ class _ArtifactPublishScreenState extends State<ArtifactPublishScreen> {
                         child: Text(
                           marketCategoryText(
                             category,
-                            languageCode: Localizations.localeOf(
-                              context,
-                            ).languageCode,
+                            AppLocalizations.of(context)!,
                           ).name,
                         ),
                       ),
@@ -835,7 +866,7 @@ class _PublishContinuationPanel extends StatelessWidget {
             Text(
               '为现有 Artifact 发布新版本',
               style: textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
+                fontWeight: OperitFontWeight.bold,
               ),
             ),
             const SizedBox(height: 6),
@@ -985,7 +1016,7 @@ class _ResolvedReleaseAsset {
   const _ResolvedReleaseAsset({
     required this.owner,
     required this.repository,
-    required this.releaseTag,
+    required this.release,
     required this.assetName,
     required this.downloadUrl,
     required this.sha256,
@@ -993,7 +1024,8 @@ class _ResolvedReleaseAsset {
 
   final String owner;
   final String repository;
-  final String releaseTag;
+  final _GitHubReleaseInfo release;
+  String get releaseTag => release.tagName;
   final String assetName;
   final String downloadUrl;
   final String sha256;
@@ -1191,10 +1223,12 @@ _GitHubReleaseAssetInfo _requireGitHubReleaseAsset({
   return asset;
 }
 
-/// Validates local publish metadata, resolves the selected resource, and registers it in the market.
+/// Validates local publish metadata, resolves the selected resource, publishes the
+/// package logo beside it, and registers it in the market.
 Future<_PublishResult> _publishArtifact({
   required GeneratedCoreProxyClients clients,
   required core_proxy.PublishablePackageSource source,
+  required core_proxy.ToolPkgLogoBytes? packageLogo,
   required String displayName,
   required String description,
   required String detail,
@@ -1223,9 +1257,11 @@ Future<_PublishResult> _publishArtifact({
     throw StateError('分类不能为空');
   }
   final cleanVersion = _normalizeArtifactVersion(version);
+  if (packageLogo != null) validatePublishLogo(packageLogo);
 
   onProgress('正在读取 GitHub 账号');
-  final currentUser = await clients.providersMarketStatsApiService
+  final currentUser = await clients.application
+      .marketStatsApiService()
       .getCurrentGithubUser();
   final normalizedRuntimePackageId = _normalizeMarketArtifactId(
     source.packageName,
@@ -1313,7 +1349,7 @@ Future<_PublishResult> _publishArtifact({
     resolvedAsset = _ResolvedReleaseAsset(
       owner: currentUser.login,
       repository: forgeRepo.repoName,
-      releaseTag: releaseTag,
+      release: release,
       assetName: asset.name,
       downloadUrl: asset.browserDownloadUrl,
       sha256: crypto.sha256.convert(fileBytes).toString(),
@@ -1334,7 +1370,7 @@ Future<_PublishResult> _publishArtifact({
       clients: clients,
       asset: asset,
     );
-    final localBytes = await XFile(source.sourcePath).readAsBytes();
+    final localBytes = await readRuntimeFileBytes(clients, source.sourcePath);
     final remoteSha256 = crypto.sha256.convert(remoteBytes).toString();
     if (remoteSha256 != crypto.sha256.convert(localBytes).toString()) {
       throw StateError('所选 GitHub Release 资产与本地插件文件不一致。');
@@ -1342,13 +1378,29 @@ Future<_PublishResult> _publishArtifact({
     resolvedAsset = _ResolvedReleaseAsset(
       owner: publishAssetSource.owner,
       repository: publishAssetSource.repository,
-      releaseTag: release.tagName,
+      release: release,
       assetName: asset.name,
       downloadUrl: asset.browserDownloadUrl,
       sha256: remoteSha256,
     );
   } else {
     throw StateError('未知的发布资源来源。');
+  }
+
+  if (packageLogo != null) {
+    onProgress('正在上传资源文件');
+    await _uploadReleaseAsset(
+      clients: clients,
+      owner: resolvedAsset.owner,
+      repo: resolvedAsset.repository,
+      release: resolvedAsset.release,
+      assetName: publishLogoAssetName(
+        resolvedAsset.assetName,
+        packageLogo.mimeType,
+      ),
+      contentType: packageLogo.mimeType,
+      content: packageLogo.bytes,
+    );
   }
 
   final payload = <String, Object?>{
@@ -1463,17 +1515,41 @@ Future<_ForgeRepoInfo> _ensureForgeRepository({
   );
 }
 
+/// Initializes the README using its current SHA when the file already exists.
 Future<void> _createReadme({
   required GeneratedCoreProxyClients clients,
   required String owner,
   required String repo,
 }) async {
+  final uri = Uri.https(
+    'api.github.com',
+    '/repos/$owner/$repo/contents/README.md',
+  );
+  // Repository size can still be zero after initialization; read the file
+  // before writing so GitHub receives the SHA required for an existing README.
+  final existingResponse = await _githubHttpRequest(
+    clients: clients,
+    method: 'GET',
+    uri: uri,
+  );
+  final String? existingSha;
+  if (_isSuccess(existingResponse.statusCode)) {
+    final existing = jsonDecode(existingResponse.body) as Map<String, Object?>;
+    existingSha = existing['sha'] as String;
+  } else if (existingResponse.statusCode == 404) {
+    existingSha = null;
+  } else {
+    throw StateError(
+      'HTTP ${existingResponse.statusCode}: ${_summarizeHttpBody(existingResponse.body)}',
+    );
+  }
   await _githubJsonRequest(
     clients: clients,
     method: 'PUT',
-    uri: Uri.https('api.github.com', '/repos/$owner/$repo/contents/README.md'),
+    uri: uri,
     body: <String, Object?>{
       'message': 'Initialize OperitForge repository',
+      'sha': ?existingSha,
       'content': base64Encode(
         utf8.encode(
           '# OperitForge\n\nThis repository stores release assets published from Operit.\n',
@@ -1575,7 +1651,7 @@ Future<_GitHubReleaseAssetInfo> _uploadReleaseAsset({
   );
   if (!_isSuccess(response.statusCode)) {
     throw StateError(
-      'HTTP ${response.statusCode}: ${_summarizeHttpBody(response.body)}',
+      'GitHub asset upload $owner/$repo/$assetName: HTTP ${response.statusCode}: ${_summarizeHttpBody(response.body)}',
     );
   }
   return _GitHubReleaseAssetInfo.fromJson(
@@ -1606,7 +1682,7 @@ Future<core_proxy.MarketPublishResponse> _registerMarketEntry({
   final apiVersion = _emptyToNull(payload['apiVersion']?.toString());
   if (publishContext != null) {
     final canPatchEntry = publishContext.canEditEntry;
-    return clients.providersMarketStatsApiService.publishArtifactVersion(
+    return clients.application.marketStatsApiService().publishArtifactVersion(
       entryId: publishContext.entryId,
       version: version,
       formatVer: _artifactMarketFormatVersion(type),
@@ -1632,7 +1708,7 @@ Future<core_proxy.MarketPublishResponse> _registerMarketEntry({
       apiVersion: apiVersion,
     );
   }
-  return clients.providersMarketStatsApiService.publishArtifact(
+  return clients.application.marketStatsApiService().publishArtifact(
     type: type,
     title: title,
     description: description,
@@ -1692,7 +1768,7 @@ Future<List<core_proxy.MarketEntrySummary>> _loadPublishedEntriesByType(
   GeneratedCoreProxyClients clients,
   String type,
 ) async {
-  final market = clients.providersMarketStatsApiService;
+  final market = clients.application.marketStatsApiService();
   final entries = <core_proxy.MarketEntrySummary>[];
   var page = 1;
   while (true) {

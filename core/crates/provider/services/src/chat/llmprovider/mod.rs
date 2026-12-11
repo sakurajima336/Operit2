@@ -1,5 +1,9 @@
 #[path = "AIService.rs"]
 pub mod AIService;
+#[path = "ProviderResponse.rs"]
+pub mod ProviderResponse;
+#[path = "ProviderUsageNormalizer.rs"]
+pub mod ProviderUsageNormalizer;
 #[path = "AIServiceFactory.rs"]
 pub mod AIServiceFactory;
 #[path = "ApiKeyPoolAvailabilityTester.rs"]
@@ -16,6 +20,8 @@ pub mod DeepseekProvider;
 pub mod DoubaoAIProvider;
 #[path = "EndpointCompleter.rs"]
 pub mod EndpointCompleter;
+#[path = "FirstOutputDeadline.rs"]
+mod FirstOutputDeadline;
 #[path = "FourRouterProvider.rs"]
 pub mod FourRouterProvider;
 #[path = "GeminiProvider.rs"]
@@ -65,6 +71,8 @@ pub mod SlidingWindowRateLimiter;
 mod StreamingResponseLines;
 #[path = "ProviderHttp.rs"]
 mod ProviderHttp;
+#[path = "ProviderQuotaProber.rs"]
+pub mod ProviderQuotaProber;
 #[path = "StructuredToolCallBridge.rs"]
 pub mod StructuredToolCallBridge;
 #[path = "ThinkingDialect.rs"]
@@ -74,7 +82,9 @@ pub mod ToolPkgJsAiProviderService;
 
 #[cfg(test)]
 #[path = "../../../../tests/ProviderMediaTestSupport.rs"]
-mod ProviderMediaTestSupport;
+pub(crate) mod ProviderMediaTestSupport;
 
 #[path = "LocalModelProvider.rs"]
 pub mod LocalModelProvider;
+#[path = "LocalGatewayTransport.rs"]
+pub mod LocalGatewayTransport;

@@ -60,7 +60,7 @@ assert.ok(builtinBlock, "Core must declare one directory containing only its inh
 const builtins = [...builtinBlock[1].matchAll(/\("([a-z-]+)", BuiltinRoot::([A-Za-z]+)\)/g)]
   .map(([, name, handler]) => ({ name, handler }));
 const builtinNames = new Set(builtins.map(({ name }) => name));
-assert.equal(builtins.length, 19, "All 19 existing inherent Core command families must remain mounted");
+assert.equal(builtins.length, 23, "Existing command families and terminal, theme, TTS must remain mounted");
 assert.equal(builtinNames.size, builtins.length, "Inherent Core directory entries must be unique");
 
 assert.match(router, /^mod catalog;$/m);
@@ -69,7 +69,7 @@ assert.match(runRoot, /let registry = ReadyCommandRegistry::load\(&application\.
 assert.equal([...router.matchAll(/ReadyCommandRegistry::load\(/g)].length, 1);
 assert.ok(runRoot.indexOf("ReadyCommandRegistry::load") < runRoot.indexOf("registry.resolve"));
 assert.match(runRoot, /match registry\.resolve\(&args\[0\]\)\?/);
-assert.match(runRoot, /RootCommandOwner::Plugin\(selected\) =>\s*(?:\{\s*)?registry\.execute\(&selected, &args\[1\.\.\], output\)\.await/);
+assert.match(runRoot, /RootCommandOwner::Plugin\(selected\) =>\s*(?:\{\s*)?registry\.execute\(&selected, &args\[1\.\.\], None, output\)\.await/);
 assert.match(runRoot, /RootCommandOwner::Core\(root\) =>\s*\{\s*run_core_owned_command\(application, &registry, root, &args\[1\.\.\], output\)\.await/);
 assert.equal([...runRoot.matchAll(/registry\.resolve\(/g)].length, 1, "Each root invocation resolves exactly once");
 assert.match(runRoot, /if args\.is_empty\(\)\s*\{\s*return print_core_usage\(&registry, output\);/);
@@ -110,10 +110,10 @@ assert.match(observedReadyCapture, /readiness\.wait_until_ready\(\)\.await\?;/);
 assert.match(observedReadyCapture, /manager\.packageRegistryReadiness\.require_ready\(\)\?;/);
 assert.ok(observedReadyCapture.indexOf("wait_until_ready") < observedReadyCapture.indexOf("let captured = capture(&manager)?"));
 assert.match(delegated, /resolve_root\(command_name, \|name, builtin_names\|[\s\S]*?self\.catalog\.resolve\(name, builtin_names\)/);
-assert.match(execute, /self\.manager\s*\.executeResolvedToolPkgCoreCommand\(handler, args, json_mode\)/);
+assert.match(execute, /self\.manager\s*\.executeResolvedToolPkgCoreCommand\(handler, args, json_mode, chat_id\)/);
 assert.equal([...delegated.matchAll(/\.executeResolvedToolPkgCoreCommand\(/g)].length, 1);
 assert.doesNotMatch(execute, /\.resolve\(|\.getOrCreatePackageManager\(|readySnapshot\(|\.clone\(/);
-assert.match(sdkExecute, /self\.prepareResolvedToolPkgCoreCommand\(resolved, args, jsonMode\)\s*\.await/);
+assert.match(sdkExecute, /self\.prepareResolvedToolPkgCoreCommand\(resolved, args, jsonMode, chatId\)\s*\.await/);
 assert.match(sdkPrepareCommand, /let command = resolved\.declaration\(\);/);
 for (const execution of [sdkExecute, sdkPrepareCommand]) {
   assert.doesNotMatch(execution, /\.resolve\(|getToolPkgCoreCommandCatalog\(|readySnapshot\(/);
@@ -136,7 +136,7 @@ assert.match(plugin, /run_plugin_command\(\s*application: &OperitApplication,\s*
 assert.match(plugin, /"commands" => list_plugin_commands\(registry, output\)/);
 assert.match(plugin, /"exec" => execute_plugin_command\(registry, &args\[1\.\.\], output\)\.await/);
 assert.match(list, /let commands = registry\.plugin_commands\(\)\?;/);
-assert.match(explicit, /super::delegated::run_delegated_command\(registry, command_name, &args\[1\.\.\], output\)\.await/);
+assert.match(explicit, /super::delegated::run_delegated_command\(registry, command_name, &args\[1\.\.\], chat_id, output\)\.await/);
 assert.doesNotMatch(list + explicit, /getOrCreatePackageManager|package_manager\(|\.lock\(|\.clone\(|ReadyCommandRegistry::load/);
 assert.match(delegated, /provider\(selected, args, output\.isJsonMode\(\)\)\.await\?/);
 assert.match(delegated, /let json = result\.json\.ok_or_else\(/);
@@ -156,13 +156,17 @@ const coreRoutes = new Map([
   ["Log", /log::run_log_command\(args, output\)/],
   ["LocalModels", /local_models::run_local_models_command\(application, args, output\)/],
   ["Prefs", /prefs::run_prefs_command\(application\.hostManager\.clone\(\), args, output\)/],
+  ["Terminal", /terminal::run_terminal_command\(application, args, output\)\.await/],
+  ["Theme", /theme::run_theme_command\(application, args, output\)/],
+  ["Tts", /tts::run_tts_command\(application, args, output\)/],
   ["Approval", /approval::run_approval_command\(application\.hostManager\.clone\(\), args, output\)/],
-  ["Model", /model::run_model_command\(application\.hostManager\.clone\(\), args, output\)/],
-  ["Chat", /chat::run_chat_command\(application, args, output\)/],
+  ["Model", /model::run_model_command\(application, args, output\)\.await/],
+  ["Chat", /chat::run_chat_command\(application, args, output\)\.await/],
   ["Workspace", /workspace::run_workspace_command\(application, args, output\)\.await/],
   ["Storage", /storage::run_storage_command\(application, args, output\)/],
   ["Stt", /stt::run_stt_command\(application, args, output\)/],
-  ["Update", /update::run_update_command\(args, output\)/],
+  ["Sync", /sync::run_sync_command\(application, args, output\)/],
+  ["Update", /update::run_update_command\(&application\.hostManager, args, output\)\.await/],
   ["Usage", /usage::run_usage_command\(application, args, output\)/],
 ]);
 for (const { name, handler } of builtins) {
@@ -182,7 +186,7 @@ assert.match(help, /command\.usage, command\.description, command\.containerPack
 assert.match(help, /"registeredCommands": commands/);
 assert.doesNotMatch(help, /operit2 <[a-z-]+\|[^\"]*>"/);
 assert.match(list, /command\.usage, command\.description, command\.containerPackageName/);
-assert.match(entry, /commands::run_core_command\(application, &commandArgs, &mut output\)\.await\?;\s*output\.finalizeJson\(\)\?/);
+assert.match(entry, /commands::run_core_command\(application, &commandArgs, &mut output\)\.await\?;\s*\}\s*output\.finalizeJson\(\)\?/);
 assert.match(output, /\.jsonStdoutDocument\s*\.take\(\)\s*\.ok_or_else\(/);
 assert.match(output, /self\.stdout = serde_json::to_string\(&stdout\)/);
 assert.match(output, /self\.stderr\.clear\(\)/);

@@ -5,19 +5,15 @@ use operit_model::ModelParameter::ModelParameter;
 use operit_model::OpenAIModels::ModelOption;
 use operit_model::PromptTurn::PromptTurn;
 use operit_model::ToolPrompt::ToolPrompt;
-use operit_util::stream::RevisableTextStream::{
-    empty_revisable_event_channel, with_event_channel, DelegatingRevisableSharedTextStream,
-    RevisableTextStreamLike,
-};
+pub use operit_model::AiResponseStream::{AiResponseEvent, AiResponseStream, SharedAiResponseStream};
+use operit_model::AiResponseStream::{AiResponseState, ColdAiResponseStream, TerminalFailureState};
+use operit_model::MessagePart::MessagePartKind;
 use operit_util::stream::Stream::{Stream, VecStream};
 
 use super::ThinkingDialect::RequestThinking;
 
 use serde_json::Value;
 use thiserror::Error;
-
-/// Shared provider response stream used by runtime generation coordination.
-pub type SharedAiResponseStream = DelegatingRevisableSharedTextStream;
 
 /// Complete request payload passed to an AI provider service.
 pub struct SendMessageRequest {
@@ -41,6 +37,62 @@ pub struct TokenCounts {
     pub output: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtendedTokenCounts {
+    pub cache_write_input: i64,
+    pub reasoning: i64,
+}
+
+/// Extracts optional cache-write and reasoning token counts from OpenAI-style usage payloads.
+pub fn parse_extended_usage_counts(usage: &serde_json::Value) -> ExtendedTokenCounts {
+    let cache_write_input = usage
+        .get("cache_creation_input_tokens")
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            usage
+                .pointer("/prompt_tokens_details/cache_write_tokens")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .or_else(|| {
+            usage
+                .pointer("/input_tokens_details/cache_write_tokens")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .or_else(|| {
+            let creation = usage.get("cache_creation")?;
+            let m5 = creation
+                .get("ephemeral_5m_input_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let h1 = creation
+                .get("ephemeral_1h_input_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            Some((m5 + h1).max(0))
+        })
+        .unwrap_or(0)
+        .max(0);
+    let reasoning = usage
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            usage
+                .pointer("/output_tokens_details/reasoning_tokens")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .or_else(|| {
+            usage
+                .get("reasoning_tokens")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .unwrap_or(0)
+        .max(0);
+    ExtendedTokenCounts {
+        cache_write_input,
+        reasoning,
+    }
+}
+
 /// Error surface shared by all AI provider services.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum AiServiceError {
@@ -48,6 +100,8 @@ pub enum AiServiceError {
     ProviderNotImplemented(String),
     #[error("request cancelled")]
     RequestCancelled,
+    #[error("AI first output timed out after 120 seconds")]
+    FirstOutputTimeout,
     #[error("connection failed: {0}")]
     ConnectionFailed(String),
     #[error("request failed: {0}")]
@@ -56,31 +110,50 @@ pub enum AiServiceError {
     TokenCalculationFailed(String),
 }
 
-/// Creates a revisable response stream from already collected chunks.
-pub fn response_stream_from_chunks(chunks: Vec<String>) -> Box<dyn RevisableTextStreamLike> {
-    let event_channel = empty_revisable_event_channel();
-    event_channel.close();
-    Box::new(with_event_channel(VecStream::new(chunks), event_channel))
+/// Creates a closed semantic response from decoded provider events.
+pub fn response_stream_from_events(events: Vec<AiResponseEvent>) -> Box<dyn AiResponseStream> {
+    Box::new(ColdAiResponseStream::new(VecStream::new(events), TerminalFailureState::new()))
+}
+
+/// Creates literal text output at a provider boundary.
+pub fn response_stream_from_chunks(chunks: Vec<String>) -> Box<dyn AiResponseStream> {
+    response_stream_from_events(chunks.into_iter().map(AiResponseEvent::text).collect())
 }
 
 /// Creates an empty closed response stream.
-pub fn empty_response_stream() -> Box<dyn RevisableTextStreamLike> {
-    response_stream_from_chunks(Vec::new())
+pub fn empty_response_stream() -> Box<dyn AiResponseStream> {
+    response_stream_from_events(Vec::new())
 }
 
-/// Collects every chunk from a revisable response stream.
-pub async fn collect_stream_chunks(mut stream: Box<dyn RevisableTextStreamLike>) -> Vec<String> {
-    let mut chunks = Vec::new();
-    stream
-        .collect(&mut |chunk| {
-            chunks.push(chunk);
-        })
-        .await;
-    chunks
+/// Projects accepted assistant text for text-only consumers such as titles and summaries.
+pub async fn collect_response_text(stream: Box<dyn AiResponseStream>) -> Result<String, AiServiceError> {
+    collect_response_text_observed(stream, || {}).await
 }
 
-/// Rejects a failed producer before interpreting any received text as a completed model round.
-pub fn ensure_response_completed(stream: &dyn RevisableTextStreamLike) -> Result<(), AiServiceError> {
+/// Collects semantic output and reports the first model content without interpreting text as markup.
+pub async fn collect_response_text_observed(
+    mut stream: Box<dyn AiResponseStream>,
+    mut on_first_text: impl FnMut(),
+) -> Result<String, AiServiceError> {
+    let mut state = AiResponseState::default();
+    let mut failure = None;
+    let mut reported = false;
+    stream.collect(&mut |event| {
+        if !reported && matches!(&event, AiResponseEvent::Text { text, .. } | AiResponseEvent::TextDelta { text, .. } if !text.is_empty()) {
+            reported = true;
+            on_first_text();
+        }
+        if failure.is_none() { failure = state.apply(&event).err(); }
+    }).await;
+    if let Some(error) = stream.terminal_failure().or(failure) { return Err(AiServiceError::RequestFailed(error)); }
+    if state.parts().iter().any(|part| part.kind == MessagePartKind::ToolCall) {
+        return Err(AiServiceError::RequestFailed("Text-only response attempted to call a tool".into()));
+    }
+    Ok(state.parts().iter().filter(|part| part.kind == MessagePartKind::Markdown).map(|part| part.content.as_str()).collect())
+}
+
+/// Rejects failed producers before interpreting a response as a completed model round.
+pub fn ensure_response_completed(stream: &dyn AiResponseStream) -> Result<(), AiServiceError> {
     match stream.terminal_failure() {
         Some(error) => Err(AiServiceError::RequestFailed(error)),
         None => Ok(()),
@@ -89,6 +162,9 @@ pub fn ensure_response_completed(stream: &dyn RevisableTextStreamLike) -> Result
 
 /// Converts provider errors into user-facing retry status text.
 pub fn retry_error_text(error: &AiServiceError) -> String {
+    if matches!(error, AiServiceError::FirstOutputTimeout) {
+        return "AI 首字等待超过 120 秒".to_string();
+    }
     let message = error.to_string();
     let lower = message.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
@@ -124,6 +200,11 @@ pub fn retry_message(error_text: &str, retry_number: i32) -> String {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait AIService: Send + Sync {
+    /// Returns only provider-reported usage for this request, independently of live estimates.
+    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+        None
+    }
+
     /// Returns the accumulated uncached input token count.
     fn input_token_count(&self) -> i64 {
         0
@@ -136,6 +217,16 @@ pub trait AIService: Send + Sync {
 
     /// Returns the accumulated output token count.
     fn output_token_count(&self) -> i64 {
+        0
+    }
+
+    /// Returns cache-write input tokens reported by the provider when available.
+    fn cache_write_input_token_count(&self) -> i64 {
+        0
+    }
+
+    /// Returns reasoning tokens reported by the provider when available.
+    fn reasoning_token_count(&self) -> i64 {
         0
     }
 
@@ -157,11 +248,28 @@ pub trait AIService: Send + Sync {
         ))
     }
 
-    /// Sends a chat request and returns a revisable text stream.
-    async fn send_message(
+    /// Returns whether this concrete provider uses a model-authored text tool protocol.
+    fn uses_text_tool_protocol(&self) -> bool { false }
+
+    /// Sends a request and normalizes model-authored tool markup only inside AIService.
+    async fn send_message(&mut self, mut request: SendMessageRequest) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
+        super::ProviderResponse::prepare_history(&mut request.chat_history);
+        super::ProviderResponse::validate_history(&request.chat_history)?;
+        let text_protocol = self.uses_text_tool_protocol();
+        let tools = request.available_tools.clone();
+        let stream = super::ProviderResponse::scope_response(self.send_provider_message(request).await?);
+        if text_protocol {
+            Ok(super::ProviderResponse::normalize_text_protocol(stream, tools))
+        } else {
+            Ok(stream)
+        }
+    }
+
+    /// Decodes the vendor protocol into semantic events before exposing provider output.
+    async fn send_provider_message(
         &mut self,
         _request: SendMessageRequest,
-    ) -> Result<Box<dyn RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         Err(AiServiceError::ProviderNotImplemented(
             self.provider_model(),
         ))

@@ -1,12 +1,13 @@
 [package]
 name = "operit-runtime"
-version = "2.0.0-preview.34"
+version = "2.0.0-preview.51"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [features]
 default = ["javascript"]
+embedded-plugin-assets = []
 javascript = ["dep:operit-js-bridge", "operit-tools/javascript"]
 
 [dependencies]
@@ -32,6 +33,7 @@ operit-model = { path = "../../foundation/model" }
 operit-plugin-sdk = { path = "../../plugin/sdk" }
 operit-providers = { path = "../../provider/services" }
 operit-store = { path = "../../persistence/store" }
+operit-data-rescue = { path = "../../persistence/rescue" }
 operit-plugin-theme = { path = "../../plugin/theme" }
 operit-tools = { path = "../../tool/services", default-features = false }
 operit-util = { path = "../../foundation/util" }
@@ -54,14 +56,13 @@ zip.workspace = true
 [dev-dependencies]
 rusqlite.workspace = true
 operit-host-native-storage = { path = "../../../../hosts/common/operit-host-native-storage" }
-operit-host-native-scheduler = { path = "../../../../hosts/common/operit-host-native-scheduler", default-features = false }
+operit-host-native-scheduler = { path = "../../../../hosts/common/operit-host-native-scheduler" }
 operit-host-native-filesystem = { path = "../../../../hosts/common/operit-host-native-filesystem" }
 
 [build-dependencies]
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-zip.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

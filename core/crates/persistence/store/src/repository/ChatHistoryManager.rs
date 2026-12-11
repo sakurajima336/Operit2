@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::CoreNodeBindingStore::CoreNodeBindingStore;
 use crate::PreferencesDataStore::{
-    combine2, stringPreferencesKey, CoroutineScope, CoreNodeStateStore, PreferencesDataStoreError,
+    combine3, stringPreferencesKey, CoroutineScope, CoreNodeStateStore, PreferencesDataStoreError,
     PreferencesKey, SharingStarted, StateFlow,
 };
+use operit_host_api::RuntimeStorageHost;
 use crate::RuntimeStorePaths::RuntimeStorePaths;
 use thiserror::Error;
 use uuid::Uuid;
@@ -36,6 +37,57 @@ use serde::{Deserialize, Serialize};
 
 const LOCATOR_PREVIEW_CHAR_COUNT: i32 = 48;
 
+// CROSS JOIN keeps the single summary lookup outside the ordered message scan.
+const MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL: &str = r#"
+            WITH latest AS (
+                SELECT MAX(timestamp) AS timestamp FROM messages
+                WHERE chatId = ?1 AND sender = 'summary'
+                    AND (?2 IS NULL OR timestamp < ?2)
+                    AND (?2 IS NOT NULL OR ?3 IS NULL OR timestamp <= ?3)
+            )
+            SELECT messages.* FROM latest CROSS JOIN messages
+            WHERE chatId = ?1
+                AND (latest.timestamp IS NULL OR messages.timestamp > latest.timestamp)
+                AND (?2 IS NULL OR messages.timestamp < ?2)
+                AND (?3 IS NULL OR messages.timestamp <= ?3)
+            ORDER BY messages.timestamp ASC
+            "#;
+
+const RUNTIME_CHAT_MESSAGES_SQL: &str = r#"
+            WITH latest AS (
+                SELECT MAX(timestamp) AS timestamp FROM messages WHERE chatId = ?1 AND sender = 'summary'
+            )
+            SELECT messages.* FROM latest CROSS JOIN messages
+            WHERE chatId = ?1 AND (latest.timestamp IS NULL OR messages.timestamp >= latest.timestamp)
+            ORDER BY messages.timestamp ASC
+            "#;
+
+const RUNTIME_CHAT_MESSAGES_UP_TO_SQL: &str = r#"
+            WITH latest AS (
+                SELECT MAX(timestamp) AS timestamp FROM messages
+                WHERE chatId = ?1 AND sender = 'summary' AND timestamp <= ?2
+            )
+            SELECT messages.* FROM latest CROSS JOIN messages
+            WHERE chatId = ?1
+                AND (latest.timestamp IS NULL OR messages.timestamp >= latest.timestamp)
+                AND messages.timestamp <= ?2
+            ORDER BY messages.timestamp ASC
+            "#;
+
+/// Compares the source revision of a summary while allowing later messages to be appended.
+pub fn summarySnapshotStillCurrent(snapshot: &[ChatMessage], current: &[ChatMessage]) -> bool {
+    snapshot.len() <= current.len()
+        && snapshot.iter().zip(current).all(|(captured, live)| {
+            captured.timestamp == live.timestamp
+                && captured.sender == live.sender
+                && captured.roleName == live.roleName
+                && captured.parts == live.parts
+                && captured.pluginExtensions == live.pluginExtensions
+                && captured.selectedVariantIndex == live.selectedVariantIndex
+                && captured.displayMode == live.displayMode
+        })
+}
+
 /// Builds persistence rows for every part in one message revision.
 fn messagePartEntities(
     chatId: &str,
@@ -43,6 +95,8 @@ fn messagePartEntities(
     variantIndex: i32,
     parts: &[MessagePart],
 ) -> Vec<MessagePartEntity> {
+    let empty = [MessagePart::markdown("part-0".to_string(), 0, String::new())];
+    let parts = if parts.is_empty() { &empty } else { parts };
     parts
         .iter()
         .cloned()
@@ -215,10 +269,35 @@ pub struct ChatHistoryManager {
     bindingStore: CoreNodeBindingStore,
     chatHistoriesFlow: StateFlow<Vec<ChatHistory>>,
     currentChatIdDataStore: CoreNodeStateStore,
+    storageHost: Arc<dyn RuntimeStorageHost>,
     pub currentChatIdFlow: StateFlow<Option<String>>,
 }
 
-static INSTANCE: Mutex<Option<ChatHistoryManager>> = Mutex::new(None);
+/// Identifies one shared chat-history manager by its runtime storage host, so runtimes
+/// bound to distinct identity roots never share one manager.
+struct ChatHistoryManagerRegistryKey {
+    storageHost: Weak<dyn RuntimeStorageHost>,
+}
+
+impl PartialEq for ChatHistoryManagerRegistryKey {
+    /// Compares registry keys by storage-host identity.
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.storageHost, &other.storageHost)
+    }
+}
+
+impl Eq for ChatHistoryManagerRegistryKey {}
+
+impl std::hash::Hash for ChatHistoryManagerRegistryKey {
+    /// Hashes registry keys by storage-host identity.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Weak::as_ptr(&self.storageHost) as *const () as usize).hash(state);
+    }
+}
+
+static INSTANCES: std::sync::OnceLock<
+    Mutex<HashMap<ChatHistoryManagerRegistryKey, ChatHistoryManager>>,
+> = std::sync::OnceLock::new();
 
 /// Preference keys used by chat history state.
 pub struct PreferencesKeys;
@@ -238,53 +317,73 @@ struct ImportCounters {
 }
 
 impl ChatHistoryManager {
-    /// Returns the shared chat history manager for the supplied runtime paths.
-    pub fn getInstance(paths: RuntimeStorePaths) -> ChatHistoryManagerResult<Self> {
-        let mut instance = INSTANCE
+    /// Returns (or creates) the shared manager bound to one explicit host pair.
+    ///
+    /// Managers are keyed by storage-host identity, so hosts bound to different identity
+    /// roots each own a separate manager.
+    pub fn getInstanceWithStorage(
+        storageHost: Arc<dyn RuntimeStorageHost>,
+        sqliteHost: Arc<dyn operit_host_api::RuntimeSqliteHost>,
+        paths: RuntimeStorePaths,
+    ) -> ChatHistoryManagerResult<Self> {
+        let key = ChatHistoryManagerRegistryKey {
+            storageHost: Arc::downgrade(&storageHost),
+        };
+        let mut instances = INSTANCES
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .expect("ChatHistoryManager.INSTANCE mutex must not be poisoned");
-        if let Some(manager) = instance.as_ref() {
+            .expect("ChatHistoryManager.INSTANCES mutex must not be poisoned");
+        if let Some(manager) = instances.get(&key) {
             return Ok(manager.clone());
         }
-        let manager = Self::create(paths)?;
-        *instance = Some(manager.clone());
+        let manager = Self::createWithStorage(storageHost, sqliteHost, paths)?;
+        instances.insert(key, manager.clone());
         Ok(manager)
     }
 
-    /// Returns the shared chat history manager for default runtime paths.
-    pub fn default() -> ChatHistoryManagerResult<Self> {
-        Self::getInstance(RuntimeStorePaths::default())
-    }
-
-    /// Creates or returns the shared manager for the supplied runtime paths.
-    pub fn new(paths: RuntimeStorePaths) -> ChatHistoryManagerResult<Self> {
-        Self::getInstance(paths)
+    /// Opens database handles and the persisted current-chat selection flow.
+    ///
+    /// Process-default entry retained for in-crate tests; see [`Self::getInstanceWithStorage`].
+    #[cfg(test)]
+    fn create(paths: RuntimeStorePaths) -> ChatHistoryManagerResult<Self> {
+        Self::createWithStorage(
+            crate::RuntimeStorageHost::defaultRuntimeStorageHost(),
+            crate::RuntimeStorageHost::defaultRuntimeSqliteHost(),
+            paths,
+        )
     }
 
     /// Opens database handles and the persisted current-chat selection flow.
-    fn create(paths: RuntimeStorePaths) -> ChatHistoryManagerResult<Self> {
+    fn createWithStorage(
+        storageHost: Arc<dyn RuntimeStorageHost>,
+        sqliteHost: Arc<dyn operit_host_api::RuntimeSqliteHost>,
+        paths: RuntimeStorePaths,
+    ) -> ChatHistoryManagerResult<Self> {
         let currentChatIdDataStore = CoreNodeStateStore::newWithStorage(
-            crate::RuntimeStorageHost::defaultRuntimeStorageHost(),
+            storageHost.clone(),
             crate::RuntimeStorageHost::runtimeStoragePath(&paths.current_chat_id_preferences_path()),
         );
-        let database = AppDatabase::getDatabase(paths.clone())?;
+        let database = AppDatabase::getDatabaseWithStorage(sqliteHost, paths.clone())?;
         let chatDao = database.chatDao();
-        let workspaceStore = WorkspacePreferenceStore::new(paths.clone());
+        let workspaceStore = WorkspacePreferenceStore::withStorage(storageHost.clone());
         let messageDao = database.messageDao();
         let messageVariantDao = database.messageVariantDao();
-        let syncStore = SqlChatSyncStore::new(paths.clone(), &database)?;
+        let syncStore = SqlChatSyncStore::newWithStorage(storageHost.clone(), paths.clone(), &database)?;
         let bindingStore =
-            CoreNodeBindingStore::default().map_err(ChatHistoryManagerError::IllegalState)?;
+            CoreNodeBindingStore::new(storageHost.clone()).map_err(ChatHistoryManagerError::IllegalState)?;
         let workspacesFlow = workspaceStore.allWorkspacesFlow();
         let workspaceStateFlow = workspacesFlow.stateIn(
             CoroutineScope,
             SharingStarted::Lazily,
             workspacesFlow.first()?,
         );
-        let chatHistoriesFlow = combine2(
+        let chatHistoriesFlow = combine3(
             &chatDao.getAllChats()?,
             &workspaceStateFlow,
-            |chatEntities, workspaces| attachWorkspaceNames(workspaces, chatEntities),
+            &chatDao.getMessageCountsByChatId()?,
+            |chatEntities, workspaces, messageCounts| {
+                attachWorkspaceNames(workspaces, chatEntities, &messageCounts)
+            },
         );
         let currentChatIdFlow = currentChatIdDataStore
             .dataFlow()
@@ -308,6 +407,7 @@ impl ChatHistoryManager {
             bindingStore,
             chatHistoriesFlow,
             currentChatIdDataStore,
+            storageHost,
             currentChatIdFlow,
         })
     }
@@ -349,12 +449,7 @@ impl ChatHistoryManager {
             .map(|messageEntity| {
                 let baseParts = partsByRevision
                     .remove(&(messageEntity.timestamp, 0))
-                    .ok_or_else(|| {
-                        ChatHistoryManagerError::IllegalState(format!(
-                            "Missing base parts for message {}",
-                            messageEntity.timestamp
-                        ))
-                    })?;
+                    .unwrap_or_default();
                 let baseMessage = messageEntity.toChatMessage(baseParts);
                 let messageVariants = variantsByTimestamp
                     .remove(&messageEntity.timestamp)
@@ -378,12 +473,7 @@ impl ChatHistoryManager {
                         })?;
                     let selectedParts = partsByRevision
                         .remove(&(messageEntity.timestamp, selectedVariant.variantIndex))
-                        .ok_or_else(|| {
-                            ChatHistoryManagerError::IllegalState(format!(
-                                "Missing parts for message {} variant {}",
-                                messageEntity.timestamp, selectedVariant.variantIndex
-                            ))
-                        })?;
+                        .unwrap_or_default();
                     Ok(selectedVariant.applyTo(baseMessage, selectedParts, variantCount))
                 }
             })
@@ -399,30 +489,6 @@ impl ChatHistoryManager {
     ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
         let snapshot = self.messageDao.getSnapshot(chatId, sql, params)?;
         self.hydrateMessages(snapshot.messages, snapshot.variants, snapshot.parts)
-    }
-
-    /// Loads a chat history row with display-ready messages.
-    fn loadDisplayHistory(
-        &self,
-        chatHistory: ChatHistory,
-    ) -> ChatHistoryManagerResult<ChatHistory> {
-        let messages = self.loadChatMessages(&chatHistory.id)?;
-        Ok(ChatHistory {
-            messages,
-            ..chatHistory
-        })
-    }
-
-    /// Loads display-ready histories for a list of chat entities.
-    fn loadDisplayHistories(
-        &self,
-        chatHistories: Vec<ChatHistory>,
-    ) -> ChatHistoryManagerResult<Vec<ChatHistory>> {
-        let mut completeHistories = Vec::new();
-        for chatHistory in chatHistories {
-            completeHistories.push(self.loadDisplayHistory(chatHistory)?);
-        }
-        Ok(completeHistories)
     }
 
     /// Converts one chat and its messages into an archive entry.
@@ -470,7 +536,7 @@ impl ChatHistoryManager {
                     .expect("every archived message must initialize a variant list");
                 let baseParts = partsByRevision
                     .remove(&(messageEntity.timestamp, 0))
-                    .expect("every archived message must have base parts");
+                    .unwrap_or_default();
                 OperitArchivedMessage {
                     baseMessage: ChatMessage {
                         variantCount: messageVariants.len() as i32 + 1,
@@ -481,7 +547,7 @@ impl ChatHistoryManager {
                         .map(|variant| {
                             let parts = partsByRevision
                                 .remove(&(messageEntity.timestamp, variant.variantIndex))
-                                .expect("every archived variant must have parts");
+                                .unwrap_or_default();
                             OperitArchivedMessageVariant::fromEntity(variant, parts)
                         })
                         .collect(),
@@ -496,11 +562,19 @@ impl ChatHistoryManager {
         chatEntity.toChatHistory(Vec::new())
     }
 
+    /// Returns the runtime storage host backing this manager, so callers in
+    /// higher crates can open their own stores against the same identity root.
+    pub fn storageHost(&self) -> Arc<dyn RuntimeStorageHost> {
+        self.storageHost.clone()
+    }
+
     /// Loads the current chat history list directly from persistent storage.
     pub fn loadChatHistories(&self) -> ChatHistoryManagerResult<Vec<ChatHistory>> {
+        let messageCounts = self.chatDao.getMessageCountsByChatIdDirectly()?;
         Ok(attachWorkspaceNames(
             self.workspaceStore.getAll()?,
             self.chatDao.getAllChatsDirectly()?,
+            &messageCounts,
         ))
     }
 
@@ -520,7 +594,7 @@ impl ChatHistoryManager {
 
     /// Persists inherited output bindings independently of mutable parent links.
     pub fn ensureOutputDirectory(&self, chatId: &str) -> ChatHistoryManagerResult<String> {
-        let outputs = crate::ChatOutputStore::ChatOutputStore::new(crate::RuntimeStorageHost::defaultRuntimeStorageHost());
+        let outputs = crate::ChatOutputStore::ChatOutputStore::new(self.storageHost.clone());
         let mut chain = Vec::new();
         let mut visited = HashSet::new();
         let mut current = chatId.to_string();
@@ -544,15 +618,15 @@ impl ChatHistoryManager {
         if let Some(id) = chat.workspaceId.as_deref() {
             if let Some(workspace) = self.getWorkspace(id)? {
                 let path = workspace.primaryFolder().path.clone();
-                if let Some(relative) = path.strip_prefix("/operitapp/workspaces/").or_else(|| path.strip_prefix("/app/workspaces/")) {
-                    crate::FileSyncPolicy::FileSyncPolicy::ensure(crate::RuntimeStorageHost::defaultRuntimeStorageHost().as_ref(), &format!("workspaces/{relative}"))
+                if let Some(storage) = operit_vfs::VfsPath::managedStoragePath(&path) {
+                    crate::FileSyncPolicy::FileSyncPolicy::ensure(self.storageHost.as_ref(), &storage)
                         .map_err(ChatHistoryManagerError::IllegalState)?;
                 }
                 return Ok(path);
             }
         }
         let directory = self.ensureOutputDirectory(chatId)?;
-        crate::ChatOutputStore::ChatOutputStore::new(crate::RuntimeStorageHost::defaultRuntimeStorageHost()).prepare(chatId)
+        crate::ChatOutputStore::ChatOutputStore::new(self.storageHost.clone()).prepare(chatId)
             .map_err(ChatHistoryManagerError::IllegalState)?;
         Ok(directory)
     }
@@ -606,6 +680,11 @@ impl ChatHistoryManager {
     /// Reads the persisted current chat id.
     pub fn currentChatIdFlow(&self) -> ChatHistoryManagerResult<Option<String>> {
         Ok(self.currentChatIdFlow.first()?)
+    }
+
+    /// Reads the most recently updated remaining conversation without loading message histories.
+    pub fn mostRecentChatId(&self) -> ChatHistoryManagerResult<Option<String>> {
+        Ok(self.chatDao.getMostRecentChatId()?)
     }
 
     /// Saves host metadata and message edits without overwriting live namespaces or deleting independent variants.
@@ -827,7 +906,7 @@ impl ChatHistoryManager {
         let base = oldContext.and_then(|p| p.attributes.get("file_base_path")).cloned()
             .map(Ok).unwrap_or_else(|| self.fileDirectoryForChat(chatId))?;
         let node = oldContext.and_then(|p| p.attributes.get("file_node_id")).cloned()
-            .or_else(|| crate::CoreNodeIdentityStore::CoreNodeIdentityStore::localNodeId());
+            .or_else(|| crate::CoreNodeIdentityStore::CoreNodeIdentityStore::new(self.storageHost.clone()).identity().ok().map(|identity| identity.nodeId));
         for part in &mut messageToPersist.parts {
             if matches!(part.kind, operit_model::MessagePart::MessagePartKind::Markdown | operit_model::MessagePart::MessagePartKind::Thinking) {
                 part.attributes.entry("file_base_path".into()).or_insert_with(|| base.clone());
@@ -838,11 +917,18 @@ impl ChatHistoryManager {
     }
 
     /// Persists message metadata, revision parts, chat ordering, and sync state atomically.
-    fn persistMessageLocked(
+    fn persistMessageLocked(&self, chatId: &str, message: ChatMessage) -> ChatHistoryManagerResult<ChatMessage> {
+        self.persistMessageIfHistoryUnchanged(chatId, message, None)?
+            .ok_or_else(|| ChatHistoryManagerError::IllegalState("Unconditional message persistence was skipped".into()))
+    }
+
+    /// Persists message metadata, revision parts, chat ordering, and sync state atomically.
+    fn persistMessageIfHistoryUnchanged(
         &self,
         chatId: &str,
         mut messageToPersist: ChatMessage,
-    ) -> ChatHistoryManagerResult<ChatMessage> {
+        expectedHistory: Option<&[ChatMessage]>,
+    ) -> ChatHistoryManagerResult<Option<ChatMessage>> {
         if messageToPersist.selectedVariantIndex < 0 {
             return Err(ChatHistoryManagerError::IllegalArgument(
                 "Variant index must be nonnegative".to_string(),
@@ -852,11 +938,24 @@ impl ChatHistoryManager {
         let variantIndex = messageToPersist.selectedVariantIndex;
         self.bindMessageFileContext(chatId, &mut messageToPersist)?;
         let updatedAt = currentTimeMillis();
-        self.syncStore.mutateMessage(chatId, timestamp, |transaction| {
+        let persisted = self.syncStore.mutateMessage(chatId, timestamp, |transaction| {
             let existing = transaction.queryOne(
                 "SELECT * FROM messages WHERE chatId = ?1 AND timestamp = ?2",
                 sqliteParams![chatId, timestamp],
             )?.as_ref().map(mapMessageEntity).transpose()?;
+            if let Some(expected) = expectedHistory {
+                let snapshot = MessageDao::getSnapshotInTransaction(
+                    transaction, chatId, RUNTIME_CHAT_MESSAGES_SQL, sqliteParams![chatId],
+                )?;
+                let current = self.hydrateMessages(snapshot.messages, snapshot.variants, snapshot.parts)
+                    .map_err(|error| SqliteStoreError::Message(error.to_string()))?
+                    .into_iter()
+                    .filter(|message| message.displayMode != operit_model::ChatMessageDisplayMode::ChatMessageDisplayMode::HIDDEN_PLACEHOLDER)
+                    .collect::<Vec<_>>();
+                if !summarySnapshotStillCurrent(expected, &current) || existing.is_some() {
+                    return Ok(None);
+                }
+            }
             if variantIndex > 0 {
                 transaction.queryOne(
                     "SELECT variantId FROM message_variants WHERE chatId = ?1 AND messageTimestamp = ?2 AND variantIndex = ?3",
@@ -890,9 +989,9 @@ impl ChatHistoryManager {
             } else if existing.is_none() || messageToPersist.sender != "ai" || messageToPersist.completedAt > 0 || variantIndex > 0 {
                 transaction.execute("UPDATE chats SET updatedAt = ?2 WHERE id = ?1", sqliteParams![chatId, updatedAt])?;
             }
-            Ok(())
+            Ok(Some(()))
         })?;
-        Ok(messageToPersist)
+        Ok(persisted.map(|()| messageToPersist))
     }
 
     /// Resolves an anchored message timestamp against the current stored neighbors.
@@ -981,13 +1080,14 @@ impl ChatHistoryManager {
         Ok(Some(message))
     }
 
-    /// Inserts a summary message between two neighboring slice anchors.
+    /// Inserts a summary between slice anchors, validating any source snapshot in the write transaction.
     pub fn addSummaryMessageBetweenSliceNeighbors(
         &self,
         chatId: String,
         message: ChatMessage,
         beforeTimestamp: Option<i64>,
         afterTimestamp: Option<i64>,
+        expectedHistory: Option<&[ChatMessage]>,
     ) -> ChatHistoryManagerResult<Option<ChatMessage>> {
         let beforeMessage = if let Some(beforeTimestamp) = beforeTimestamp {
             self.messageDao
@@ -1028,7 +1128,7 @@ impl ChatHistoryManager {
         let messageToPersist =
             self.resolveAnchoredMessageLocked(&chatId, message, beforeTimestamp, afterTimestamp)?;
         if let Some(messageToPersist) = messageToPersist {
-            Ok(Some(self.persistMessageLocked(&chatId, messageToPersist)?))
+            self.persistMessageIfHistoryUnchanged(&chatId, messageToPersist, expectedHistory)
         } else {
             Ok(None)
         }
@@ -1220,8 +1320,8 @@ impl ChatHistoryManager {
                 sqliteParams![chatId, messageTimestamp, nextVariantIndex],
             )?;
             transaction.execute("UPDATE chats SET updatedAt = ?2 WHERE id = ?1", sqliteParams![chatId, updatedAt])?;
-            Ok(nextVariantIndex)
-        })?)
+            Ok(Some(nextVariantIndex))
+        })?.ok_or_else(|| ChatHistoryManagerError::IllegalState("Variant insertion was skipped".into()))?)
     }
 
     /// Selects the active variant for one message.
@@ -1250,7 +1350,7 @@ impl ChatHistoryManager {
             if changed != 1 {
                 return Err(SqliteStoreError::Message(format!("Message {chatId}:{messageTimestamp} does not exist")));
             }
-            Ok(())
+            Ok(Some(()))
         })?;
         Ok(())
     }
@@ -1364,6 +1464,23 @@ impl ChatHistoryManager {
         Ok(true)
     }
 
+    /// Reuses message-free drafts with blank or default titles in the requested workspace.
+    pub fn reuseEmptyChat(&self, currentChatId: Option<&str>, workspaceId: Option<&str>) -> ChatHistoryManagerResult<Option<String>> {
+        let messageCounts = self.chatDao.getMessageCountsByChatIdDirectly()?;
+        let candidate = self.chatDao.getAllChatsDirectly()?.into_iter()
+            .filter(|chat| matches!(chat.title.trim(), "" | "New Chat") && !messageCounts.contains_key(&chat.id) && chat.workspaceId.as_deref() == workspaceId)
+            .max_by_key(|chat| (Some(chat.id.as_str()) == currentChatId, chat.updatedAt));
+        let Some(chat) = candidate else { return Ok(None); };
+        self.moveChatToFront(&chat.id)?;
+        Ok(Some(chat.id))
+    }
+
+    /// Publishes a single chat's new activity and sidebar position without rewriting its contents.
+    pub fn moveChatToFront(&self, chatId: &str) -> ChatHistoryManagerResult<()> {
+        self.chatDao.moveChatToFront(chatId, currentTimeMillis())?;
+        self.recordChatMetadata(chatId)
+    }
+
     /// Builds an unpersisted chat draft with explicit plugin namespace objects.
     pub fn newChatDraft(
         &self,
@@ -1396,7 +1513,7 @@ impl ChatHistoryManager {
         self.syncStore.commitChatDraft(&draft, source)?;
         let inherited = draft.parentChatId.as_deref().or_else(|| source.map(|(id, _)| id));
         let directory = inherited.map(|id| self.ensureOutputDirectory(id)).transpose()?;
-        crate::ChatOutputStore::ChatOutputStore::new(crate::RuntimeStorageHost::defaultRuntimeStorageHost())
+        crate::ChatOutputStore::ChatOutputStore::new(self.storageHost.clone())
             .bind(&draft.id, draft.createdAt.parse().map_err(|_| ChatHistoryManagerError::IllegalArgument("Invalid creation time".into()))?, directory.as_deref())
             .map_err(ChatHistoryManagerError::IllegalState)?;
         self.createBinding(&draft.id)?;
@@ -1572,6 +1689,35 @@ impl ChatHistoryManager {
         Ok(self.workspaceStore.upsert(workspace)?)
     }
 
+    /// Selects the first working directory without changing folder identities or mounts.
+    pub fn setPrimaryWorkspaceFolder(
+        &self,
+        workspaceId: String,
+        folderName: String,
+    ) -> ChatHistoryManagerResult<Workspace> {
+        let mut workspace = self.workspaceStore.getById(&workspaceId)?.ok_or_else(|| {
+            ChatHistoryManagerError::IllegalArgument(format!(
+                "workspace does not exist: {workspaceId}"
+            ))
+        })?;
+        let index = workspace
+            .folders
+            .iter()
+            .position(|folder| folder.name == folderName)
+            .ok_or_else(|| {
+                ChatHistoryManagerError::IllegalArgument(format!(
+                    "workspace folder not found: {folderName}"
+                ))
+            })?;
+        if index == 0 {
+            return Ok(workspace);
+        }
+        let folder = workspace.folders.remove(index);
+        workspace.folders.insert(0, folder);
+        workspace.updatedAt = currentTimeMillis();
+        self.upsertWorkspace(workspace)
+    }
+
     /// Deletes a workspace that is not bound to any chat.
     pub fn deleteWorkspace(&self, workspaceId: String) -> ChatHistoryManagerResult<()> {
         let bound = self
@@ -1591,34 +1737,6 @@ impl ChatHistoryManager {
     /// Loads the title for a chat id.
     pub fn getChatTitle(&self, chatId: String) -> ChatHistoryManagerResult<Option<String>> {
         Ok(self.chatDao.getChatById(&chatId)?.map(|chat| chat.title))
-    }
-
-    /// Loads all hydrated messages for one chat.
-    pub fn loadChatMessages(&self, chatId: &str) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
-        self.loadMessagesSnapshot(
-            chatId,
-            "SELECT * FROM messages WHERE chatId = ?1 ORDER BY timestamp ASC",
-            sqliteParams![chatId],
-        )
-    }
-
-    /// Loads hydrated messages with optional summary-message filtering.
-    pub fn loadChatMessagesWithOptions(
-        &self,
-        chatId: String,
-        order: Option<String>,
-        limit: Option<i32>,
-    ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
-        let normalizedOrder = order.map(|order| order.trim().to_lowercase());
-        let direction = match normalizedOrder.as_deref() {
-            Some("desc") => "DESC",
-            _ => "ASC",
-        };
-        let (sql, params) = match limit {
-            Some(limit) => (format!("SELECT * FROM messages WHERE chatId = ?1 ORDER BY timestamp {direction} LIMIT ?2"), sqliteParams![chatId, limit.max(1)]),
-            None => (format!("SELECT * FROM messages WHERE chatId = ?1 ORDER BY timestamp {direction}"), sqliteParams![chatId]),
-        };
-        self.loadMessagesSnapshot(&chatId, &sql, params)
     }
 
     /// Loads hydrated messages inside an inclusive zero-based index range.
@@ -1710,20 +1828,7 @@ impl ChatHistoryManager {
     ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
         self.loadMessagesSnapshot(
             &chatId,
-            r#"
-            WITH latest AS (
-                SELECT MAX(timestamp) AS timestamp FROM messages
-                WHERE chatId = ?1 AND sender = 'summary'
-                    AND (?2 IS NULL OR timestamp < ?2)
-                    AND (?2 IS NOT NULL OR ?3 IS NULL OR timestamp <= ?3)
-            )
-            SELECT messages.* FROM messages, latest
-            WHERE chatId = ?1
-                AND (latest.timestamp IS NULL OR messages.timestamp > latest.timestamp)
-                AND (?2 IS NULL OR messages.timestamp < ?2)
-                AND (?3 IS NULL OR messages.timestamp <= ?3)
-            ORDER BY messages.timestamp ASC
-            "#,
+            MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL,
             sqliteParams![chatId, beforeTimestampExclusive, upToTimestampInclusive],
         )
     }
@@ -1733,72 +1838,53 @@ impl ChatHistoryManager {
         Ok(self.messageDao.existsUserMessage(&chatId)?)
     }
 
+    /// Checks for a newer committed user turn without loading conversation messages.
+    pub fn hasUserMessageAfter(&self, chatId: &str, timestamp: i64) -> ChatHistoryManagerResult<bool> {
+        Ok(self.messageDao.existsUserMessageAfterTimestamp(chatId, timestamp)?)
+    }
+
     /// Loads runtime-visible messages for model context.
     pub fn loadRuntimeChatMessages(
         &self,
         chatId: String,
     ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
         self.loadMessagesSnapshot(&chatId,
-            r#"
-            WITH latest AS (
-                SELECT MAX(timestamp) AS timestamp FROM messages WHERE chatId = ?1 AND sender = 'summary'
-            )
-            SELECT messages.* FROM messages, latest
-            WHERE chatId = ?1 AND (latest.timestamp IS NULL OR messages.timestamp >= latest.timestamp)
-            ORDER BY messages.timestamp ASC
-            "#,
+            RUNTIME_CHAT_MESSAGES_SQL,
             sqliteParams![chatId])
+    }
+
+    /// Loads model context through a historical message, including the summary at that point.
+    pub fn loadRuntimeChatMessagesUpTo(
+        &self,
+        chatId: String,
+        upToTimestampInclusive: i64,
+    ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
+        self.loadMessagesSnapshot(&chatId,
+            RUNTIME_CHAT_MESSAGES_UP_TO_SQL,
+            sqliteParams![chatId, upToTimestampInclusive])
     }
 
     /// Counts later persisted messages without hydrating previews, parts or variants.
     pub fn loadChatMessageDepths(&self, chatId: &str, timestamps: &[i64]) -> ChatHistoryManagerResult<Vec<i32>> {
-        let Some(first) = timestamps.iter().min() else { return Ok(Vec::new()); };
-        let later = self.messageDao.getMessageTimestampsAfter(chatId, *first)?;
-        Ok(timestamps.iter().map(|timestamp| (later.len() - later.partition_point(|value| value <= timestamp)) as i32).collect())
+        timestamps.iter().map(|timestamp| {
+            Ok(self.messageDao.countMessagesAfterTimestamp(chatId, *timestamp)?)
+        }).collect()
     }
 
-    /// Loads lightweight message previews for locator search UI.
+    /// Reads the global message index with bounded previews and no hydrated message bodies.
     pub fn loadChatMessageLocatorPreviews(
         &self,
         chatId: String,
         query: String,
     ) -> ChatHistoryManagerResult<Vec<ChatMessageLocatorPreview>> {
-        if !query.trim().is_empty() {
-            return Ok(self.messageDao.searchLocatorPreviewsForChat(
-                &chatId,
-                query.trim(),
-                LOCATOR_PREVIEW_CHAR_COUNT,
-            )?);
-        }
-
-        Ok(self
-            .messageDao
-            .getLocatorPreviewsForChat(&chatId, LOCATOR_PREVIEW_CHAR_COUNT)?)
+        Ok(self.messageDao.getMessageLocatorIndex(
+            &chatId, query.trim(), LOCATOR_PREVIEW_CHAR_COUNT,
+        )?)
     }
 
-    /// Loads hydrated messages starting at a timestamp.
-    pub fn loadChatMessagesFromTimestamp(
-        &self,
-        chatId: String,
-        startTimestampInclusive: i64,
-    ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
-        self.loadMessagesSnapshot(
-            &chatId,
-            "SELECT * FROM messages WHERE chatId = ?1 AND timestamp >= ?2 ORDER BY timestamp ASC",
-            sqliteParams![chatId, startTimestampInclusive],
-        )
-    }
-
-    /// Loads hydrated messages inside an inclusive timestamp window.
-    pub fn loadChatMessagesWindow(
-        &self,
-        chatId: String,
-        startTimestampInclusive: i64,
-        endTimestampInclusive: i64,
-    ) -> ChatHistoryManagerResult<Vec<ChatMessage>> {
-        self.loadMessagesSnapshot(&chatId,
-            "SELECT * FROM messages WHERE chatId = ?1 AND timestamp >= ?2 AND timestamp <= ?3 ORDER BY timestamp ASC",
-            sqliteParams![chatId, startTimestampInclusive, endTimestampInclusive])
+    /// Resolves one exact persisted message position without reading its body.
+    pub fn loadChatMessageIndexPosition(&self, chatId: &str, timestamp: i64) -> ChatHistoryManagerResult<Option<i32>> {
+        Ok(self.messageDao.getMessageIndexPosition(chatId, timestamp)?)
     }
 
     /// Loads hydrated messages after a timestamp in ascending order.
@@ -1887,6 +1973,14 @@ impl ChatHistoryManager {
         Ok(self.messageDao.renameRoleName(&oldName, &newName)?)
     }
 
+    /// Sums persisted input and cached input tokens across measured messages in a chat.
+    pub fn getChatCachedTokenTotals(
+        &self,
+        chatId: &str,
+    ) -> ChatHistoryManagerResult<(i64, i64)> {
+        Ok(self.messageDao.getChatCachedTokenTotals(chatId)?)
+    }
+
     fn touchChatMetadata(&self, chatId: &str) -> ChatHistoryManagerResult<()> {
         if let Some(chat) = self.chatDao.getChatById(chatId)? {
             self.chatDao.updateChatMetadata(
@@ -1957,6 +2051,7 @@ fn currentTimeMillis() -> i64 {
 fn attachWorkspaceNames(
     workspaces: Vec<Workspace>,
     chatEntities: Vec<ChatEntity>,
+    messageCounts: &HashMap<String, i64>,
 ) -> Vec<ChatHistory> {
     let workspaces = workspaces
         .into_iter()
@@ -1972,6 +2067,7 @@ fn attachWorkspaceNames(
             let mut history = chatEntity.toChatHistory(Vec::new());
             history.workspaceName = workspace.map(|item| item.name.clone());
             history.workspacePrimaryPath = workspace.map(|item| item.primaryFolder().path.clone());
+            history.messageCount = messageCounts.get(&chatEntity.id).copied().unwrap_or(0);
             history
         })
         .collect()

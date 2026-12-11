@@ -5,7 +5,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'SpaceJoinWidgets.dart';
 import 'PeerQrCodeDialog.dart';
+import 'PairingErrorText.dart';
+import 'PeerErrorText.dart';
 import 'package:flutter/services.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../core/logging/ClientLogger.dart';
 import '../../core/proxy/generated/CoreProxyClients.g.dart';
@@ -207,10 +210,11 @@ class _AddDeviceDialog extends StatefulWidget {
 }
 
 class _AddDeviceDialogState extends State<_AddDeviceDialog> {
+  Timer? _refresh;
   bool _busy = false;
   bool _scanning = false;
-  String? _error;
-  String? _discoveryError;
+  Object? _error;
+  Object? _discoveryError;
   List<generated.DiscoveredPeer> _peers = [];
 
   /// Starts discovery after the dialog has entered the widget tree.
@@ -224,6 +228,12 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
     }
   }
 
+  @override
+  void dispose() {
+    _refresh?.cancel();
+    super.dispose();
+  }
+
   /// Updates action availability and the explicit discovery status.
   void _setBusy(bool busy) {
     if (!mounted) return;
@@ -234,15 +244,18 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
   }
 
   /// Refreshes nearby devices without displaying a progress bar.
-  Future<void> _scan() async {
+  Future<void> _scan({bool background = false}) async {
     if (_busy || _scanning) return;
+    _refresh ??= Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted) unawaited(_scan(background: true));
+    });
     setState(() {
       _scanning = true;
-      _discoveryError = null;
+      if (!background) _discoveryError = null;
     });
     try {
       final peers = await widget.clients.server.runtimeRemoteLinkService
-          .discoverPeers(timeoutMs: 5000);
+          .discoverPeers(timeoutMs: background ? 3000 : 5000);
       final onlyNodeId = widget.onlyNodeId;
       if (mounted) {
         setState(() {
@@ -255,7 +268,12 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
         });
       }
     } catch (error) {
-      if (mounted) setState(() => _discoveryError = error.toString());
+      if (mounted) {
+        setState(() {
+          _peers = [];
+          _discoveryError = error;
+        });
+      }
     } finally {
       if (mounted) setState(() => _scanning = false);
     }
@@ -265,13 +283,16 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
   Future<void> _pair([
     generated.DiscoveredPeer? peer,
     String? connectionCode,
+    generated.PairedPeer? icePeer,
   ]) async {
     if (_busy) return;
     final l10n = AppLocalizations.of(context)!;
     _setBusy(true);
     try {
       final _RemotePairResult? result;
-      if (connectionCode != null) {
+      if (icePeer != null) {
+        result = _RemotePairResult(peer: icePeer);
+      } else if (connectionCode != null) {
         final paired = await widget.clients.server.runtimeRemoteLinkService
             .startPairingFromCode(code: connectionCode);
         result = _RemotePairResult(peer: paired);
@@ -303,8 +324,8 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
       }
       if (result != null) {
         if (!mounted) return;
-        // An admitted member needs only the direct link: the join submission
-        // would be rejected as a duplicate membership, so pairing ends here.
+        // Pairing an admitted member establishes local trust. A join submission
+        // would be rejected as duplicate membership, so pairing ends here.
         if (await _isSpaceMember(result.peer.nodeId)) {
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
@@ -342,7 +363,7 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
           stackTrace: stackTrace,
         );
       }
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = error);
     } finally {
       _setBusy(false);
     }
@@ -352,17 +373,21 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
     if (_busy) return;
     _setBusy(true);
     String? code;
+    generated.PairedPeer? icePeer;
     try {
       code = await showPeerQrCodeDialog(
         context,
         clients: widget.clients,
         mode: mode,
         onlyNodeId: widget.onlyNodeId,
+        onIcePaired: (peer) => icePeer = peer,
       );
     } finally {
       _setBusy(false);
     }
-    if (mounted && code != null) await _pair(null, code);
+    if (mounted && (code != null || icePeer != null)) {
+      await _pair(null, code, icePeer);
+    }
   }
 
   Widget _qrActions(AppLocalizations l10n) {
@@ -457,6 +482,7 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
 
   /// Builds a compact device card with a single pairing action.
   Widget _buildDeviceCard(BuildContext context, generated.DiscoveredPeer peer) {
+    final l10n = AppLocalizations.of(context)!;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final radius = BorderRadius.circular(16);
@@ -496,12 +522,15 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
+                        fontWeight: OperitFontWeight.bold,
                       ),
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      peer.address,
+                      peerEndpointTransport(peer.address) ==
+                              generated.PeerTransport.relay
+                          ? l10n.peerRelayDevice
+                          : peer.address,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(
@@ -563,7 +592,7 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
   }
 
   /// Keeps discovery errors readable inside the scrollable device content.
-  Widget _buildError(BuildContext context, String error) {
+  Widget _buildError(BuildContext context, Object error) {
     final colors = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -580,8 +609,8 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
               Icon(Icons.error_outline_rounded, color: colors.onErrorContainer),
               const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  error,
+                child: PairingErrorText(
+                  error: error,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: colors.onErrorContainer,
                   ),
@@ -663,7 +692,9 @@ class _AddDeviceDialogState extends State<_AddDeviceDialog> {
             SliverToBoxAdapter(
               child: _buildError(
                 context,
-                l10n.devicePickerDiscoveryFailed(_discoveryError!),
+                l10n.devicePickerDiscoveryFailed(
+                  peerErrorText(_discoveryError!, l10n),
+                ),
               ),
             ),
           if (_peers.isEmpty && _error == null && _discoveryError == null)
@@ -772,7 +803,7 @@ class _RemotePairDialogState extends State<_RemotePairDialog> {
   generated.PeerTransport? _transport;
   generated.PendingPairing? _pairing;
   bool _busy = false;
-  String? _error;
+  Object? _error;
 
   /// Releases all dialog-owned text controllers.
   @override
@@ -804,7 +835,7 @@ class _RemotePairDialogState extends State<_RemotePairDialog> {
       }
     } catch (error) {
       if (mounted) {
-        setState(() => _error = error.toString());
+        setState(() => _error = error);
       }
     } finally {
       if (mounted) {
@@ -842,7 +873,7 @@ class _RemotePairDialogState extends State<_RemotePairDialog> {
       }
     } catch (error) {
       if (mounted) {
-        setState(() => _error = error.toString());
+        setState(() => _error = error);
       }
     } finally {
       if (mounted) {
@@ -905,8 +936,8 @@ class _RemotePairDialogState extends State<_RemotePairDialog> {
               const SizedBox(height: 10),
               Align(
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  _error!,
+                child: PairingErrorText(
+                  error: _error!,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),
@@ -959,7 +990,7 @@ class _RemotePairCodeDialog extends StatefulWidget {
 class _RemotePairCodeDialogState extends State<_RemotePairCodeDialog> {
   final TextEditingController _codeController = TextEditingController();
   bool _busy = false;
-  String? _error;
+  Object? _error;
 
   /// Releases the one-time pairing code controller.
   @override
@@ -993,7 +1024,7 @@ class _RemotePairCodeDialogState extends State<_RemotePairCodeDialog> {
       }
     } catch (error) {
       if (mounted) {
-        setState(() => _error = error.toString());
+        setState(() => _error = error);
       }
     } finally {
       if (mounted) {
@@ -1032,8 +1063,8 @@ class _RemotePairCodeDialogState extends State<_RemotePairCodeDialog> {
               const SizedBox(height: 10),
               Align(
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  _error!,
+                child: PairingErrorText(
+                  error: _error!,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),

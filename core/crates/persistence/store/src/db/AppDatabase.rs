@@ -14,7 +14,7 @@ use operit_model::MessagePartCodec::MessagePartCodec;
 use operit_model::MessagePartEntity::MessagePartEntity;
 
 /// Current SQLite schema version expected by the runtime.
-pub const DATABASE_VERSION: i32 = 29;
+pub const DATABASE_VERSION: i32 = 34;
 
 #[derive(Debug, Error)]
 /// Error surface for opening and migrating the application database.
@@ -33,7 +33,34 @@ pub struct AppDatabase {
     store: SqliteStore,
 }
 
-static INSTANCE: Mutex<Option<Arc<AppDatabase>>> = Mutex::new(None);
+/// Identifies one shared database by its SQLite host and resolved database path, so
+/// runtimes over distinct hosts (per-identity cores) never share one handle.
+struct AppDatabaseRegistryKey {
+    sqliteHost: std::sync::Weak<dyn operit_host_api::RuntimeSqliteHost>,
+    databasePath: String,
+}
+
+impl PartialEq for AppDatabaseRegistryKey {
+    /// Compares registry keys by SQLite-host identity and database path.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Weak::ptr_eq(&self.sqliteHost, &other.sqliteHost)
+            && self.databasePath == other.databasePath
+    }
+}
+
+impl Eq for AppDatabaseRegistryKey {}
+
+impl std::hash::Hash for AppDatabaseRegistryKey {
+    /// Hashes registry keys by SQLite-host identity and database path.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (std::sync::Weak::as_ptr(&self.sqliteHost) as *const () as usize).hash(state);
+        self.databasePath.hash(state);
+    }
+}
+
+static INSTANCES: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<AppDatabaseRegistryKey, Arc<AppDatabase>>>,
+> = std::sync::OnceLock::new();
 
 impl AppDatabase {
     /// Creates a DAO for chat metadata rows.
@@ -56,39 +83,59 @@ impl AppDatabase {
         MessageVariantDao::new(self.store.clone())
     }
 
-    /// Opens the shared database instance and applies required migrations.
-    pub fn getDatabase(paths: RuntimeStorePaths) -> Result<Arc<AppDatabase>, AppDatabaseError> {
-        let mut instance = INSTANCE
+    /// Opens (or returns) the shared database for one explicit SQLite host.
+    ///
+    /// Instances are keyed by host identity plus the resolved database path, so hosts
+    /// bound to different identity roots each own a separate handle.
+    pub fn getDatabaseWithStorage(
+        sqliteHost: Arc<dyn operit_host_api::RuntimeSqliteHost>,
+        paths: RuntimeStorePaths,
+    ) -> Result<Arc<AppDatabase>, AppDatabaseError> {
+        let databasePath = crate::RuntimeStorageHost::runtimeStoragePath(&paths.sqlite_database_path());
+        let key = AppDatabaseRegistryKey {
+            sqliteHost: Arc::downgrade(&sqliteHost),
+            databasePath: databasePath.clone(),
+        };
+        let mut instances = INSTANCES
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
             .lock()
-            .expect("AppDatabase.INSTANCE mutex must not be poisoned");
-        if let Some(database) = instance.as_ref() {
+            .expect("AppDatabase.INSTANCES mutex must not be poisoned");
+        if let Some(database) = instances.get(&key) {
             return Ok(database.clone());
         }
 
         let database = Arc::new(AppDatabase {
-            store: SqliteStore::open(paths.sqlite_database_path())?,
+            store: {
+                let mut store = SqliteStore::openWithHost(sqliteHost, &databasePath)?;
+                store.path = paths.sqlite_database_path();
+                store
+            },
         });
         database.openWithMigrations()?;
-        *instance = Some(database.clone());
+        instances.insert(key, database.clone());
         Ok(database)
     }
 
-    /// Opens the shared database using default runtime paths.
-    pub fn default() -> Result<Arc<AppDatabase>, AppDatabaseError> {
-        Self::getDatabase(RuntimeStorePaths::default())
-    }
-
-    /// Clears the process-wide database instance handle.
+    /// Clears every process-wide database instance handle.
     pub fn closeDatabase() {
-        let mut instance = INSTANCE
+        let mut instances = INSTANCES
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
             .lock()
-            .expect("AppDatabase.INSTANCE mutex must not be poisoned");
-        *instance = None;
+            .expect("AppDatabase.INSTANCES mutex must not be poisoned");
+        instances.clear();
     }
 
     /// Returns the underlying SQLite store.
     pub fn store(&self) -> &SqliteStore {
         &self.store
+    }
+
+    /// Replaces the closed database file, then opens its schema and refreshes live readers.
+    pub fn restoreDatabaseFile(&self, copy: impl FnOnce() -> Result<(), SqliteStoreError>) -> Result<(), AppDatabaseError> {
+        self.store.withIdleConversations(|| self.store.withDatabaseFile(copy))?;
+        self.openWithMigrations()?;
+        self.store.notifyInvalidated()?;
+        Ok(())
     }
 
     /// Opens the canonical schema and applies each required physical migration before publishing the database.
@@ -138,6 +185,11 @@ impl AppDatabase {
             26 => MIGRATION_26_27(self)?,
             27 => MIGRATION_27_28(self)?,
             28 => MIGRATION_28_29(self)?,
+            29 => MIGRATION_29_30(self)?,
+            30 => MIGRATION_30_31(self)?,
+            31 => MIGRATION_31_32(self)?,
+            32 => MIGRATION_32_33(self)?,
+            33 => MIGRATION_33_34(self)?,
             version => {
                 return Err(AppDatabaseError::MissingMigration {
                     from: version,
@@ -162,6 +214,7 @@ impl AppDatabase {
             DROP TABLE IF EXISTS messages;
             DROP TABLE IF EXISTS chats;
             DROP TABLE IF EXISTS usage_request_records;
+            DROP TABLE IF EXISTS usage_reset_watermark;
             DROP TABLE IF EXISTS token_usage_records;
             DROP TABLE IF EXISTS token_stats_models;
             DROP TABLE IF EXISTS sync_sql_versions;
@@ -889,7 +942,7 @@ fn parseLegacyMessageParts(
     content: String,
 ) -> Result<Vec<MessagePartEntity>, SqliteStoreError> {
     let parts = match sender.as_str() {
-        "ai" => MessagePartCodec::parseAssistantMarkupForImport(&content),
+        "ai" => MessagePartCodec::parseLegacyAssistantMarkupForImport(&content),
         "user" | "summary" => vec![MessagePart::markdown("part-0".to_string(), 0, content)],
         unsupported => {
             return Err(SqliteStoreError::Message(format!(
@@ -1065,6 +1118,9 @@ pub fn createAllTables(store: &SqliteStore) -> Result<(), SqliteStoreError> {
             toolCallId TEXT,
             toolName TEXT,
             attributesJson TEXT NOT NULL,
+            argumentsJson TEXT,
+            providerDataJson TEXT NOT NULL DEFAULT '{}',
+            incomplete INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(chatId, messageTimestamp, variantIndex, partId),
             UNIQUE(chatId, messageTimestamp, variantIndex, sequence),
             FOREIGN KEY(chatId) REFERENCES chats(id) ON DELETE CASCADE
@@ -1075,6 +1131,7 @@ pub fn createAllTables(store: &SqliteStore) -> Result<(), SqliteStoreError> {
     )?;
     createUsageRequestRecordsTable(store)?;
     createTokenStatisticsTables(store)?;
+    createUsageResetTable(store)?;
     createSyncTables(store)
 }
 
@@ -1093,7 +1150,21 @@ fn createUsageRequestRecordsTable(store: &SqliteStore) -> Result<(), SqliteStore
             chatId TEXT,
             inputTokens INTEGER NOT NULL,
             outputTokens INTEGER NOT NULL,
-            cachedInputTokens INTEGER NOT NULL
+            cachedInputTokens INTEGER NOT NULL,
+            reportedUsage TEXT,
+            cacheWriteTokens INTEGER NOT NULL DEFAULT 0,
+            reasoningTokens INTEGER NOT NULL DEFAULT 0,
+            waitDurationMs INTEGER NOT NULL DEFAULT 0,
+            outputDurationMs INTEGER NOT NULL DEFAULT 0,
+            totalDurationMs INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'COMPLETED',
+            originNodeId TEXT NOT NULL DEFAULT '',
+            providerId TEXT NOT NULL DEFAULT '',
+            keyId TEXT NOT NULL DEFAULT '',
+            keyFingerprint TEXT NOT NULL DEFAULT '',
+            estimatedCost REAL NOT NULL DEFAULT 0.0,
+            currency TEXT NOT NULL DEFAULT '',
+            stream INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS index_usage_request_records_createdAtMs
             ON usage_request_records(createdAtMs);
@@ -1109,6 +1180,8 @@ fn createUsageRequestRecordsTable(store: &SqliteStore) -> Result<(), SqliteStore
             ON usage_request_records(source);
         CREATE INDEX IF NOT EXISTS index_usage_request_records_chatId
             ON usage_request_records(chatId);
+        CREATE INDEX IF NOT EXISTS index_usage_request_records_originNodeId ON usage_request_records(originNodeId);
+        CREATE INDEX IF NOT EXISTS index_usage_request_records_providerId ON usage_request_records(providerId);
         "#,
     )
 }
@@ -1280,6 +1353,9 @@ pub fn createSyncTables(store: &SqliteStore) -> Result<(), SqliteStoreError> {
             toolCallId TEXT,
             toolName TEXT,
             attributesJson TEXT NOT NULL,
+            argumentsJson TEXT,
+            providerDataJson TEXT NOT NULL DEFAULT '{}',
+            incomplete INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(opId, chatId, messageTimestamp, variantIndex, partId),
             UNIQUE(opId, chatId, messageTimestamp, variantIndex, sequence),
             FOREIGN KEY(opId) REFERENCES sync_sql_operations(opId) ON DELETE CASCADE
@@ -1342,6 +1418,218 @@ fn MIGRATION_28_29(database: &AppDatabase) -> Result<(), SqliteStoreError> {
     })
 }
 
+/// Some version-29 databases omitted the optional sidebar
+/// group on both live and synchronized chat rows. Restore the nullable columns
+/// without overwriting group values in databases that already have them.
+fn MIGRATION_29_30(database: &AppDatabase) -> Result<(), SqliteStoreError> {
+    database.store.transaction(|transaction| {
+        for table in ["chats", "sync_sql_chat_rows"] {
+            let rows = transaction.queryRows(&format!("PRAGMA table_info(\"{table}\")"), Vec::new())?;
+            let mut has_group = false;
+            for row in rows {
+                if row.get::<_, String>("name")? == "group" { has_group = true; break; }
+            }
+            if !has_group {
+                transaction.execute(&format!("ALTER TABLE \"{table}\" ADD COLUMN \"group\" TEXT"), Vec::new())?;
+            }
+        }
+        transaction.execute("PRAGMA user_version = 30", Vec::new())?;
+        Ok(())
+    })
+}
+
+#[allow(non_snake_case)]
+fn MIGRATION_30_31(database: &AppDatabase) -> Result<(), SqliteStoreError> {
+    database.store.transaction(|transaction| {
+        let rows = transaction.queryRows("PRAGMA table_info(\"usage_request_records\")", Vec::new())?;
+        let existing: std::collections::HashSet<String> = rows
+            .into_iter()
+            .map(|row| row.get::<_, String>("name"))
+            .collect::<Result<_, _>>()?;
+        for (column, ddl) in [
+            ("cacheWriteTokens", "ALTER TABLE usage_request_records ADD COLUMN cacheWriteTokens INTEGER NOT NULL DEFAULT 0"),
+            ("reasoningTokens", "ALTER TABLE usage_request_records ADD COLUMN reasoningTokens INTEGER NOT NULL DEFAULT 0"),
+            ("waitDurationMs", "ALTER TABLE usage_request_records ADD COLUMN waitDurationMs INTEGER NOT NULL DEFAULT 0"),
+            ("outputDurationMs", "ALTER TABLE usage_request_records ADD COLUMN outputDurationMs INTEGER NOT NULL DEFAULT 0"),
+            ("totalDurationMs", "ALTER TABLE usage_request_records ADD COLUMN totalDurationMs INTEGER NOT NULL DEFAULT 0"),
+            ("status", "ALTER TABLE usage_request_records ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED'"),
+            ("originNodeId", "ALTER TABLE usage_request_records ADD COLUMN originNodeId TEXT NOT NULL DEFAULT ''"),
+            ("providerId", "ALTER TABLE usage_request_records ADD COLUMN providerId TEXT NOT NULL DEFAULT ''"),
+            ("keyId", "ALTER TABLE usage_request_records ADD COLUMN keyId TEXT NOT NULL DEFAULT ''"),
+            ("keyFingerprint", "ALTER TABLE usage_request_records ADD COLUMN keyFingerprint TEXT NOT NULL DEFAULT ''"),
+            ("estimatedCost", "ALTER TABLE usage_request_records ADD COLUMN estimatedCost REAL NOT NULL DEFAULT 0.0"),
+            ("currency", "ALTER TABLE usage_request_records ADD COLUMN currency TEXT NOT NULL DEFAULT ''"),
+            ("stream", "ALTER TABLE usage_request_records ADD COLUMN stream INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !existing.contains(column) {
+                transaction.execute(ddl, Vec::new())?;
+            }
+        }
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS index_usage_request_records_originNodeId ON usage_request_records(originNodeId)",
+            Vec::new(),
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS index_usage_request_records_providerId ON usage_request_records(providerId)",
+            Vec::new(),
+        )?;
+        transaction.execute("PRAGMA user_version = 31", Vec::new())?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 #[path = "AppDatabaseMigrationTests.rs"]
 mod migration_tests;
+
+/// Persists the Space-wide deletion boundary so late records cannot resurrect cleared usage.
+fn createUsageResetTable(store: &SqliteStore) -> Result<(), SqliteStoreError> {
+    store.executeBatch("CREATE TABLE IF NOT EXISTS usage_reset_watermark (id INTEGER PRIMARY KEY CHECK(id = 1), beforeMs INTEGER NOT NULL)")
+}
+
+/// Adds a durable reset boundary without rewriting existing telemetry.
+fn MIGRATION_31_32(database: &AppDatabase) -> Result<(), SqliteStoreError> {
+    database.store.transaction(|transaction| {
+        transaction.execute("CREATE TABLE IF NOT EXISTS usage_reset_watermark (id INTEGER PRIMARY KEY CHECK(id = 1), beforeMs INTEGER NOT NULL)", sqliteParams![])?;
+        transaction.execute("PRAGMA user_version = 32", sqliteParams![])?;
+        Ok(())
+    })
+}
+
+/// Preserves legacy telemetry without claiming its estimated counters were server reports.
+fn MIGRATION_32_33(database: &AppDatabase) -> Result<(), SqliteStoreError> {
+    addColumnIfMissing(database.store(), "usage_request_records", "reportedUsage",
+        "ALTER TABLE usage_request_records ADD COLUMN reportedUsage TEXT")?;
+    database.store.transaction(|transaction| {
+        transaction.execute("PRAGMA user_version = 33", sqliteParams![])?;
+        Ok(())
+    })
+}
+
+/// Adds typed arguments, opaque protocol metadata and part lifecycle to local and sync rows.
+#[allow(non_snake_case)]
+fn MIGRATION_33_34(database: &AppDatabase) -> Result<(), SqliteStoreError> {
+    database.store.transaction(|transaction| {
+        migrateMessagePartTables(transaction, &[("message_parts", "''"), ("sync_sql_message_part_rows", "opId")])?;
+        transaction.execute("UPDATE sync_sql_operations SET schemaVersion=9 WHERE domain='chat' AND schemaVersion IN (7,8)", sqliteParams![])?;
+        transaction.execute("PRAGMA user_version = 34", sqliteParams![])?;
+        Ok(())
+    })
+}
+
+/// Applies the same semantic conversion to stored rows and validated historical SQL initializers.
+pub(crate) fn migrateMessagePartTables(transaction: &mut crate::SqliteStore::SqliteTransaction<'_>, tables: &[(&str, &str)]) -> Result<(), SqliteStoreError> {
+    use base64::Engine;
+    use operit_model::MessagePartData::{MessageProviderData, ToolArgumentValue, ToolCallArguments};
+    use operit_util::ChatMarkupRegex::{attr_value, tag_body, tag_ranges};
+    use serde_json::Value;
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+
+    /// Tracks actual old identities without inventing results or pairing ambiguous records.
+    struct LegacyCall {
+        row: i64,
+        oldId: Option<String>,
+        name: Option<String>,
+        id: String,
+        incomplete: bool,
+    }
+
+    for (table, op) in tables {
+        transaction.execute(&format!("ALTER TABLE {table} ADD COLUMN argumentsJson TEXT"), sqliteParams![])?;
+        transaction.execute(&format!("ALTER TABLE {table} ADD COLUMN providerDataJson TEXT NOT NULL DEFAULT '{{}}'"), sqliteParams![])?;
+        transaction.execute(&format!("ALTER TABLE {table} ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0"), sqliteParams![])?;
+        let rows = transaction.queryRows(&format!("SELECT rowid AS rowKey, *, {op} AS operationId FROM {table} ORDER BY operationId, chatId, messageTimestamp, variantIndex, sequence"), sqliteParams![])?;
+        let mut pending = HashMap::<String, VecDeque<LegacyCall>>::new();
+        for row in rows {
+            let rowKey = row.get::<_, i64>("rowKey")?;
+            let group = serde_json::to_string(&(row.get::<_, String>("operationId")?, row.get::<_, String>("chatId")?, row.get::<_, i64>("messageTimestamp")?, row.get::<_, i32>("variantIndex")?))
+                .map_err(|error| SqliteStoreError::Message(error.to_string()))?;
+            let mut kind: String = row.get("kind")?;
+            let mut content: String = row.get("content")?;
+            let name: Option<String> = row.get("toolName")?;
+            let mut id: Option<String> = row.get("toolCallId")?;
+            let rawAttributes: String = row.get("attributesJson")?;
+            let parsedAttributes = serde_json::from_str::<BTreeMap<String, String>>(&rawAttributes);
+            let invalidAttributes = parsedAttributes.is_err();
+            let mut attributes = match parsedAttributes {
+                Ok(attributes) => attributes,
+                Err(_) => {
+                    if !content.is_empty() && !rawAttributes.is_empty() { content.push('\n'); }
+                    content.push_str(&rawAttributes);
+                    BTreeMap::new()
+                }
+            };
+            let mut arguments = None;
+            let mut data = MessageProviderData::default();
+            let mut incomplete = kind == "tool_call" && !content.is_empty();
+            if kind == "tool_call" {
+                incomplete |= invalidAttributes || name.as_ref().is_none_or(|name| name.trim().is_empty());
+                let mut values = ToolCallArguments { values: attributes.iter().map(|(key, value)| (key.clone(), ToolArgumentValue::String { text: MessagePartCodec::decodeProtocolText(value) })).collect() };
+                if !incomplete && name.as_deref() == Some("package_proxy") {
+                    let parsed = values.string("params").ok_or("Missing historical package arguments".to_string())
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).map_err(|error| error.to_string()))
+                        .and_then(ToolCallArguments::from_provider);
+                    match parsed {
+                        Ok(fields) => { values.values.insert("params".into(), ToolArgumentValue::Object { fields }); }
+                        Err(_) => incomplete = true,
+                    }
+                }
+                let executable = if name.as_deref() == Some("package_proxy") { values.string("tool_name").map(str::to_string) } else { name.clone() };
+                if executable.as_ref().is_none_or(|name| name.trim().is_empty()) {
+                    incomplete = true;
+                }
+                let identity = serde_json::to_string(&(row.get::<_, String>("chatId")?, row.get::<_, i64>("messageTimestamp")?, row.get::<_, i32>("variantIndex")?, row.get::<_, String>("partId")?))
+                    .map_err(|error| SqliteStoreError::Message(error.to_string()))?;
+                let next = format!("legacy:{identity}");
+                pending.entry(group).or_default().push_back(LegacyCall { row: rowKey, oldId: id.clone(), name: executable, id: next.clone(), incomplete });
+                id = Some(next);
+                arguments = Some(values);
+                attributes.clear();
+            } else if kind == "tool_result" {
+                let queue = pending.entry(group).or_default();
+                let candidates: Vec<_> = queue.iter().enumerate().filter(|(_, call)| match &id {
+                    Some(id) => call.oldId.as_ref() == Some(id),
+                    None => name.is_some() && call.name == name,
+                }).map(|(index, _)| index).collect();
+                if candidates.len() == 1 {
+                    let call = queue.remove(candidates[0]).expect("matched legacy call exists");
+                    id = Some(call.id);
+                    incomplete = call.incomplete || invalidAttributes;
+                    if incomplete { transaction.execute(&format!("UPDATE {table} SET incomplete=1 WHERE rowid=?1"), sqliteParams![call.row])?; }
+                } else {
+                    incomplete = true;
+                }
+            } else if kind == "markdown" {
+                for (start, end) in tag_ranges(&content, "meta").into_iter().rev() {
+                    let tag = &content[start..end];
+                    let Some(provider) = attr_value(tag, "provider") else { continue; };
+                    if !matches!(provider.as_str(), "openai:responses_reasoning" | "openai:responses_output_item" | "gemini:thought_signature") { continue; }
+                    let decoded = tag_body(tag, "meta").ok_or("Historical provider metadata has no body".to_string())
+                        .and_then(|raw| base64::engine::general_purpose::STANDARD.decode(raw.trim()).map_err(|error| error.to_string()));
+                    let converted = decoded.and_then(|decoded| {
+                        match provider.as_str() {
+                            "gemini:thought_signature" if data.geminiThoughtSignature.is_none() => data.geminiThoughtSignature = Some(String::from_utf8(decoded).map_err(|error| error.to_string())?),
+                            "gemini:thought_signature" => return Err("Multiple historical thought signatures".into()),
+                            "openai:responses_reasoning" => data.responsesReasoning.insert(0, serde_json::from_slice(&decoded).map_err(|error| error.to_string())?),
+                            "openai:responses_output_item" => data.responsesOutputItems.insert(0, serde_json::from_slice(&decoded).map_err(|error| error.to_string())?),
+                            _ => unreachable!("provider metadata was selected above"),
+                        }
+                        Ok(())
+                    });
+                    if converted.is_ok() { content.replace_range(start..end, ""); }
+                }
+            } else if !matches!(kind.as_str(), "thinking" | "status") {
+                kind = "markdown".into();
+            }
+            transaction.execute(&format!("UPDATE {table} SET kind=?2, content=?3, toolCallId=?4, attributesJson=?5, argumentsJson=?6, providerDataJson=?7, incomplete=?8 WHERE rowid=?1"), sqliteParams![
+                rowKey, kind, content, id,
+                serde_json::to_string(&attributes).map_err(|error| SqliteStoreError::Message(error.to_string()))?,
+                arguments.as_ref().map(serde_json::to_string).transpose().map_err(|error| SqliteStoreError::Message(error.to_string()))?, serde_json::to_string(&data).map_err(|error| SqliteStoreError::Message(error.to_string()))?, incomplete,
+            ])?;
+        }
+        for call in pending.values().flatten() {
+            transaction.execute(&format!("UPDATE {table} SET incomplete=1 WHERE rowid=?1"), sqliteParams![call.row])?;
+        }
+    }
+    Ok(())
+}

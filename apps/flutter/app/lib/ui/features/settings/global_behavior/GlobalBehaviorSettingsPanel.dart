@@ -6,13 +6,15 @@ import 'package:flutter/material.dart';
 
 import '../../../../data/preferences/UserPreferencesManager.dart';
 import '../../../../l10n/generated/app_localizations.dart';
+import '../../../main/layout/NavigationLayoutMetrics.dart';
 import '../../../theme/OperitGlassSurface.dart';
 import '../components/SettingsControlStyles.dart';
+import 'AppLanguageControl.dart';
 
 class GlobalBehaviorSettingsPanel extends StatelessWidget {
   const GlobalBehaviorSettingsPanel({super.key});
 
-  /// Builds global chat input behavior settings.
+  /// Builds application language and global chat behavior settings.
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
@@ -20,10 +22,48 @@ class GlobalBehaviorSettingsPanel extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
       children: <Widget>[
         _GlobalBehaviorSectionCard(
+          title: l10n.settingsAppLanguageTitle,
+          children: const <Widget>[AppLanguageControl()],
+        ),
+        _GlobalBehaviorSectionCard(
+          title: l10n.settingsGlobalBehaviorChatLayoutSection,
+          children: const <Widget>[_ChatScrollNavigatorSideControl()],
+        ),
+        _GlobalBehaviorSectionCard(
           title: l10n.settingsGlobalBehaviorChatInputSection,
-          children: const <Widget>[_LongPastedTextBehaviorControl()],
+          children: const <Widget>[
+            _EnterSendsMessageControl(),
+            _LongPastedTextBehaviorControl(),
+          ],
         ),
       ],
+    );
+  }
+}
+
+class _ChatScrollNavigatorSideControl extends StatelessWidget {
+  const _ChatScrollNavigatorSideControl();
+
+  /// Changes the physical side of the message rail independently of the theme.
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    return ValueListenableBuilder<bool>(
+      valueListenable: UserPreferencesManager.chatScrollNavigatorOnLeft,
+      builder: (context, enabled, _) => SwitchListTile(
+        key: const ValueKey('settings.chatScrollNavigatorOnLeft'),
+        contentPadding: EdgeInsets.zero,
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        title: Text(l10n.settingsGlobalBehaviorChatScrollNavigatorOnLeft),
+        subtitle: Text(
+          l10n.settingsGlobalBehaviorChatScrollNavigatorOnLeftDescription,
+        ),
+        value: enabled,
+        onChanged: (value) => unawaited(
+          const UserPreferencesManager().saveChatScrollNavigatorOnLeft(value),
+        ),
+      ),
     );
   }
 }
@@ -91,6 +131,31 @@ class _GlobalBehaviorSettingSwitch extends StatelessWidget {
       title: Text(title),
       value: value,
       onChanged: onChanged,
+    );
+  }
+}
+
+class _EnterSendsMessageControl extends StatelessWidget {
+  const _EnterSendsMessageControl();
+
+  /// Builds the shared Enter switch using the existing layout default if unset.
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    return ValueListenableBuilder<bool?>(
+      valueListenable: UserPreferencesManager.enterSendsMessage,
+      builder: (context, enabled, _) => SwitchListTile(
+        key: const ValueKey('settings.enterSendsMessage'),
+        contentPadding: EdgeInsets.zero,
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        title: Text(l10n.settingsGlobalBehaviorEnterSendsMessage),
+        subtitle: Text(l10n.settingsGlobalBehaviorEnterSendsMessageDescription),
+        value: enabled ?? useTabletLayoutForContext(context),
+        onChanged: (value) => unawaited(
+          const UserPreferencesManager().saveEnterSendsMessage(value),
+        ),
+      ),
     );
   }
 }

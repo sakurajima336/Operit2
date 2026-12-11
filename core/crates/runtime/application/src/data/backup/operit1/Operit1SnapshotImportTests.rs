@@ -31,6 +31,70 @@ fn snapshotImportManager(root: &std::path::Path) -> (Operit1SnapshotImportManage
     (Operit1SnapshotImportManager::new(paths, host.clone(), host.clone(), host.clone()), host)
 }
 
+/// Confirms that a legacy character import selects characters and suspends the coding workspace.
+#[test]
+fn imported_characters_select_the_character_plugin_environment() {
+    let root = std::env::temp_dir().join(format!("operit1-plugin-state-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (_manager, host) = snapshotImportManager(&root);
+    crate::data::preferences::BuiltinPluginPreferences::enableImportedCharacters(host.clone()).unwrap();
+    let records = operit_store::ExtensionStore::ExtensionStore::new(host.clone()).records("package").unwrap();
+    for (id, expectedEnabled) in [
+        ("com.operit.character_cards", true),
+        ("com.operit.coding_suite", false),
+    ] {
+        let settings = &records.iter().find(|record| record.id == id).unwrap().settings;
+        let enabled: Vec<String> = serde_json::from_value(settings["enabledNames"].clone()).unwrap();
+        let disabled: Vec<String> = serde_json::from_value(settings["disabledNames"].clone()).unwrap();
+        assert_eq!(enabled.iter().any(|name| name == id), expectedEnabled, "{id}");
+        assert_eq!(disabled.iter().any(|name| name == id), !expectedEnabled, "{id}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Seeds new users with coding enabled while preserving installations that already have package settings.
+#[test]
+fn first_plugin_start_selects_coding_only_after_onboarding() {
+    use operit_store::PreferencesDataStore::{stringPreferencesKey, PreferencesDataStore};
+    for (completed, existingSettings, expectedRecords) in [(false, false, false), (true, false, true), (true, true, true)] {
+        let root = std::env::temp_dir().join(format!("new-user-plugin-state-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (_manager, host) = snapshotImportManager(&root);
+        if completed {
+            let onboarding = crate::data::preferences::OnboardingPreferences::OnboardingPreferences::store(host.clone());
+            onboarding.edit(|preferences| {
+                preferences.set(&stringPreferencesKey("ai_setup_guide_seen"), true);
+            }).unwrap();
+        }
+        if existingSettings {
+            crate::data::preferences::BuiltinPluginPreferences::enableImportedCharacters(host.clone()).unwrap();
+        }
+        crate::data::preferences::BuiltinPluginPreferences::initialize(host.clone()).unwrap();
+        let records = operit_store::ExtensionStore::ExtensionStore::new(host.clone()).records("package").unwrap();
+        assert_eq!(
+            records.iter().any(|record| record.id == "com.operit.character_cards"),
+            expectedRecords,
+            "completed={completed}, existingSettings={existingSettings}",
+        );
+        if completed && !existingSettings {
+            let coding = records.iter().find(|record| record.id == "com.operit.coding_suite").unwrap();
+            let enabled: Vec<String> = serde_json::from_value(coding.settings["enabledNames"].clone()).unwrap();
+            assert!(enabled.iter().any(|name| name == "com.operit.coding_suite"));
+            let characters = records.iter().find(|record| record.id == "com.operit.character_cards").unwrap();
+            let disabled: Vec<String> = serde_json::from_value(characters.settings["disabledNames"].clone()).unwrap();
+            assert!(disabled.iter().any(|name| name == "com.operit.character_cards"));
+        } else if existingSettings {
+            let characters = records.iter().find(|record| record.id == "com.operit.character_cards").unwrap();
+            let enabled: Vec<String> = serde_json::from_value(characters.settings["enabledNames"].clone()).unwrap();
+            assert!(enabled.iter().any(|name| name == "com.operit.character_cards"));
+            let coding = records.iter().find(|record| record.id == "com.operit.coding_suite").unwrap();
+            let disabled: Vec<String> = serde_json::from_value(coding.settings["disabledNames"].clone()).unwrap();
+            assert!(disabled.iter().any(|name| name == "com.operit.coding_suite"));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// Runs a supplied snapshot through the full importer and retains isolated output for plugin diagnostics.
 #[test]
 #[ignore]
@@ -51,7 +115,7 @@ fn diagnose_external_operit1_snapshot() {
     let imported = manager.importSnapshotSource(fixture).expect("full snapshot import");
     assert_eq!(preview.modelConfig.chatModelId.as_deref(), Some(imported.modelConfig.modelId.as_str()));
     themes.watch().first().expect("imported appearance and saved theme selection must be consistent");
-    let providers = ModelConfigManager::default().getProviderProfiles().unwrap();
+    let providers = ModelConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).getProviderProfiles().unwrap();
     for config in &expected.configs {
         let provider = providers.iter().find(|provider| provider.id == operit1ProviderId(&config.id)).expect("every source API configuration must be imported");
         assert!(provider.apiKey == config.apiKey, "Imported API key differs from source");
@@ -296,7 +360,7 @@ fn memory_space_import_preserves_fixed_bindings_without_registry_metadata() {
     writeArchiveEntryToStorage(host.as_ref(), &parsed, &entry, "runtime/orphan.mdb").unwrap();
     let mut connection = TestSqliteConnection::open(&fixture.databasePath);
     let bridge = prepareOperit1RoomImport(&mut connection).unwrap();
-    let archive = buildChatArchiveFromOperit1ToOperit2DatabaseBridge(bridge, &mut connection,
+    let archive = buildChatArchiveFromOperit1Database(bridge, &mut connection,
         &SnapshotFileImportPlan::new(), &mut |_| {}).unwrap();
     assert!(buildOperit1PluginMemoryRecords(host.as_ref(), "runtime/orphan.mdb",
         parsed.archive.entries[&entry].uncompressedSize, "shared:orphan", &SnapshotFileImportPlan::new(),
@@ -373,7 +437,7 @@ fn full_model_import_preserves_all_providers_and_function_bindings() {
     let result = manager.importAllModelConfigsFromParsed(&parsed).unwrap();
     assert_eq!(result.importedModelCount, 3);
     assert_eq!(result.modelId, "second");
-    let providers = ModelConfigManager::default().getProviderProfiles().unwrap();
+    let providers = ModelConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).getProviderProfiles().unwrap();
     assert_eq!(providers.len(), 3);
     for config in &parsed.configs {
         let provider = providers.iter().find(|provider| provider.id == operit1ProviderId(&config.id)).unwrap();
@@ -382,7 +446,7 @@ fn full_model_import_preserves_all_providers_and_function_bindings() {
         assert_eq!(provider.apiKeyPool.len(), config.apiKeyPool.len());
         assert_eq!(provider.models.iter().map(|model| model.id.clone()).collect::<Vec<_>>(), splitModelIds(&config.modelName));
     }
-    let bindings = FunctionalConfigManager::default().functionModelBindingFlow().unwrap().first().unwrap();
+    let bindings = FunctionalConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).functionModelBindingFlow().unwrap().first().unwrap();
     assert_eq!(bindings[&FunctionType::CHAT].modelId, "second");
     assert_eq!(bindings[&FunctionType::IMAGE_RECOGNITION].providerId, "vision-provider");
     let cards = parsed.archive.datastorePreferences.get_mut(ENTRY_CHARACTER_CARDS).unwrap();
@@ -398,7 +462,7 @@ fn full_model_import_preserves_all_providers_and_function_bindings() {
 fn full_model_import_renames_duplicate_provider_names_without_changing_bindings() {
     let root = std::env::temp_dir().join(format!("operit1-duplicate-names-{}", Uuid::new_v4()));
     let (manager, _) = snapshotImportManager(&root);
-    let configs = ModelConfigManager::default();
+    let configs = ModelConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost());
     let retainedId = configs.createProvider(
         "Same name".to_string(), "OPENAI".to_string(), "https://retained.invalid/v1".to_string(),
     ).unwrap();
@@ -427,7 +491,7 @@ fn full_model_import_renames_duplicate_provider_names_without_changing_bindings(
         assert_eq!(provider.apiKey, source.apiKey);
         assert_eq!(provider.models[0].id, source.modelName);
     }
-    let bindings = FunctionalConfigManager::default().functionModelBindingFlow().unwrap().first().unwrap();
+    let bindings = FunctionalConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).functionModelBindingFlow().unwrap().first().unwrap();
     assert_eq!(bindings[&FunctionType::CHAT].providerId, ModelConfigDefaults::DEFAULT_PROVIDER_ID);
     assert_eq!(bindings[&FunctionType::CHAT].modelId, "chat-model");
     assert_eq!(bindings[&FunctionType::IMAGE_RECOGNITION].providerId, "vision");
@@ -477,7 +541,7 @@ fn model_index_migration_matches_kotlin_for_all_binding_paths() {
         let result = manager.importAllModelConfigsFromParsed(&parsed).unwrap();
         assert_eq!(result.modelId, expectedModel);
         assert_eq!(result.importedModelCount, 4);
-        let bindings = FunctionalConfigManager::default().functionModelBindingFlow().unwrap().first().unwrap();
+        let bindings = FunctionalConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).functionModelBindingFlow().unwrap().first().unwrap();
         assert_eq!(bindings.len(), 11);
         for (function, binding) in &bindings {
             if *function == FunctionType::UI_CONTROLLER {
@@ -498,9 +562,73 @@ fn model_index_migration_matches_kotlin_for_all_binding_paths() {
     }
 }
 
-/// Rejects absent configurations and empty model bindings instead of inventing an imported model.
+/// Uses source order for broken function and character bindings without filtering model capabilities.
 #[test]
-fn model_index_migration_rejects_missing_and_empty_bound_configs() {
+fn model_binding_import_uses_first_configured_model_for_missing_and_empty_configs() {
+    let root = std::env::temp_dir().join(format!("operit1-model-rebinding-{}", Uuid::new_v4()));
+    let (manager, _) = snapshotImportManager(&root);
+    let mut parsed = ParsedOperit1Snapshot::fromSource(completeSnapshotFixture(21)).unwrap();
+    parsed.configs = serde_json::from_value(serde_json::json!([
+        {"id":"draft","name":"Empty draft","modelName":" , , "},
+        {"id":"z-first","name":"First configured","modelName":" first-model,second-model "},
+        {"id":"a-later","name":"Later configured","modelName":"later-first,later-second"}
+    ])).unwrap();
+    let missing = "f815b541-8014-48c8-bd4c-0d135f98426a";
+    parsed.chatMapping = decodeFunctionMapping(serde_json::json!({"configId":missing,"modelIndex":1})).unwrap();
+    parsed.archive.datastorePreferences.get_mut(ENTRY_FUNCTIONAL_CONFIGS).unwrap().insert(
+        KEY_FUNCTION_CONFIG_MAPPING.to_string(), Operit1PreferenceValue::String(serde_json::json!({
+            "CHAT":{"configId":missing,"modelIndex":1},
+            "SUMMARY":{"configId":"draft","modelIndex":1},
+            "IMAGE_RECOGNITION":{"configId":missing},
+            "AUDIO_RECOGNITION":{"configId":missing},
+            "VIDEO_RECOGNITION":{"configId":missing},
+            "MEMORY":{"configId":"a-later","modelIndex":1}
+        }).to_string()),
+    );
+    let preview = parsed.modelConfigPreview().unwrap();
+    assert_eq!(preview.chatConfigId.as_deref(), Some("z-first"));
+    assert_eq!(preview.chatModelId.as_deref(), Some("first-model"));
+    assert_eq!(preview.chatModelIndex, Some(0));
+    assert_eq!(preview.configs[1].selectedModelIndex, Some(0));
+    assert_eq!(parsed.selectedChatConfig().unwrap().configId, "z-first");
+    assert_eq!(parsed.chatMapping.configId, missing, "Resolution must not rewrite source metadata");
+    let result = manager.importAllModelConfigsFromParsed(&parsed).unwrap();
+    assert_eq!(result.providerId, "z-first");
+    assert_eq!(result.modelId, "first-model");
+    assert_eq!(result.importedModelCount, 4);
+    let bindings = FunctionalConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).functionModelBindingFlow().unwrap().first().unwrap();
+    for function in [FunctionType::CHAT, FunctionType::SUMMARY, FunctionType::IMAGE_RECOGNITION,
+        FunctionType::AUDIO_RECOGNITION, FunctionType::VIDEO_RECOGNITION, FunctionType::MEMORY] {
+        let binding = &bindings[&function];
+        if function == FunctionType::MEMORY {
+            assert_eq!(binding.providerId, "a-later");
+            assert_eq!(binding.modelId, "later-second");
+        } else {
+            assert_eq!(binding.providerId, "z-first");
+            assert_eq!(binding.modelId, "first-model");
+        }
+    }
+    let providers = ModelConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()).getProviderProfiles().unwrap();
+    for id in ["draft", "z-first", "a-later"] {
+        assert!(providers.iter().any(|provider| provider.id == id));
+    }
+    for configId in [Some(missing), Some("draft"), None] {
+        let cards = parsed.archive.datastorePreferences.get_mut(ENTRY_CHARACTER_CARDS).unwrap();
+        cards.insert("character_card_card-1_chat_model_binding_mode".to_string(), Operit1PreferenceValue::String("FIXED_CONFIG".to_string()));
+        cards.insert("character_card_card-1_chat_model_index".to_string(), Operit1PreferenceValue::Int(1));
+        cards.remove("character_card_card-1_chat_model_config_id");
+        if let Some(id) = configId {
+            cards.insert("character_card_card-1_chat_model_config_id".to_string(), Operit1PreferenceValue::String(id.to_string()));
+        }
+        let card = &buildOperit2CharacterCards(&parsed, &SnapshotFileImportPlan::new()).unwrap()[0];
+        assert_eq!(card.chatProviderId.as_deref(), Some("z-first"));
+        assert_eq!(card.chatModelId.as_deref(), Some("first-model"));
+    }
+}
+
+/// Rejects snapshots that have no actual model to bind, including empty draft-only configurations.
+#[test]
+fn model_binding_import_rejects_snapshots_without_any_models() {
     let root = std::env::temp_dir().join(format!("operit1-invalid-model-binding-{}", Uuid::new_v4()));
     let (manager, _) = snapshotImportManager(&root);
     let mut parsed = ParsedOperit1Snapshot::fromSource(completeSnapshotFixture(21)).unwrap();
@@ -508,14 +636,15 @@ fn model_index_migration_rejects_missing_and_empty_bound_configs() {
     cards.insert("character_card_card-1_chat_model_binding_mode".to_string(), Operit1PreferenceValue::String("FIXED_CONFIG".to_string()));
     cards.insert("character_card_card-1_chat_model_config_id".to_string(), Operit1PreferenceValue::String("test-model".to_string()));
     parsed.configs[0].modelName = " , , ".to_string();
-    assert!(manager.importAllModelConfigsFromParsed(&parsed).unwrap_err().starts_with("Operit1 功能绑定的配置没有模型：CHAT/"));
-    assert!(buildOperit2CharacterCards(&parsed, &SnapshotFileImportPlan::new()).unwrap_err().starts_with("Operit1 角色卡绑定的配置没有模型：card-1/"));
+    assert!(manager.importAllModelConfigsFromParsed(&parsed).unwrap_err().starts_with("Operit1 快照中没有配置任何模型"));
+    assert!(buildOperit2CharacterCards(&parsed, &SnapshotFileImportPlan::new()).unwrap_err().starts_with("Operit1 快照中没有配置任何模型"));
     parsed.configs.clear();
-    assert!(manager.importAllModelConfigsFromParsed(&parsed).unwrap_err().starts_with("快照里没有模型配置：test-model"));
-    assert!(buildOperit2CharacterCards(&parsed, &SnapshotFileImportPlan::new()).unwrap_err().starts_with("快照里没有模型配置：test-model"));
+    assert!(parsed.modelConfigPreview().unwrap_err().starts_with("Operit1 快照中没有配置任何模型"));
+    assert!(manager.importAllModelConfigsFromParsed(&parsed).unwrap_err().starts_with("Operit1 快照中没有配置任何模型"));
+    assert!(buildOperit2CharacterCards(&parsed, &SnapshotFileImportPlan::new()).unwrap_err().starts_with("Operit1 快照中没有配置任何模型"));
 }
 
-/// Executes the production source bridge and target projection using the same database bytes retained in the ZIP.
+/// Projects original Room rows into the current archive while preserving the source schema.
 fn verifySourceProjection(version: i32, expectedPinned: bool) {
     let fixture = completeSnapshotFixture(version);
     let parsed = ParsedOperit1Snapshot::fromSource(fixture.clone()).unwrap();
@@ -525,8 +654,12 @@ fn verifySourceProjection(version: i32, expectedPinned: bool) {
     let mut connection = TestSqliteConnection::open(&fixture.databasePath);
     let bridge = prepareOperit1RoomImport(&mut connection).unwrap();
     let mut messageCount = 0;
-    let archive = buildChatArchiveFromOperit1ToOperit2DatabaseBridge(bridge, &mut connection,
+    let archive = buildChatArchiveFromOperit1Database(bridge, &mut connection,
         &SnapshotFileImportPlan::new(), &mut |_| messageCount += 1).unwrap();
+    assert_eq!(archive.archiveType, ARCHIVE_TYPE);
+    assert_eq!(archive.formatVersion, CURRENT_FORMAT_VERSION);
+    let sourceVersion = connection.query("PRAGMA user_version", Vec::new()).unwrap();
+    assert_eq!(sourceVersion[0].valueAt(0).unwrap().asI64().unwrap(), i64::from(version));
     assert_eq!(operit1ChatDatabaseCounts(&mut connection).unwrap(), (1, 1));
     assert_eq!(messageCount, 1);
     assert_eq!(archive.chats.len(), 1);
@@ -564,7 +697,7 @@ fn room_v10_complete_snapshot_projects_chats_without_legacy_associations() { ver
 #[test]
 fn room_v20_complete_snapshot_projects_chats_without_legacy_associations() { verifySourceProjection(20, true); }
 
-/// Accepts the original v21 source version against the explicit new target schema without changing the source version.
+/// Projects the original v21 source into the current archive without changing the source version.
 #[test]
 fn room_v21_complete_snapshot_projects_chats_without_legacy_associations() { verifySourceProjection(21, true); }
 
@@ -613,7 +746,7 @@ fn importChatsWithWorkspacePaths(
     connection.executeBatch("DELETE FROM messages WHERE chatId = 'source-chat'; DELETE FROM chats WHERE id = 'source-chat';");
     let bridge = prepareOperit1RoomImport(&mut connection)?;
     let mut parsed = 0;
-    let archive = buildChatArchiveFromOperit1ToOperit2DatabaseBridge(
+    let archive = buildChatArchiveFromOperit1Database(
         bridge,
         &mut connection,
         &SnapshotFileImportPlan::new(),
@@ -845,7 +978,7 @@ fn custom_http_tts_import_preserves_request_and_validation() {
 fn unconfigured_http_tts_import_preserves_target_speech_configuration() {
     let root = std::env::temp_dir().join(format!("operit1-empty-tts-{}", Uuid::new_v4()));
     let (manager, _) = snapshotImportManager(&root);
-    let target = TtsConfigManager::new(RuntimeStorePaths::default());
+    let target = TtsConfigManager::newWithStorage(RuntimeStorePaths::default(), operit_store::RuntimeStorageHost::defaultRuntimeStorageHost());
     let configured = target
         .createTtsConfig(
             legacyTtsConfig("HTTP_TTS", "https://target.invalid/tts?text={text}", "target-voice")
@@ -1070,7 +1203,7 @@ fn custom_model_parameters_reject_mismatched_scalar_values() {
     }
 }
 
-/// Runs the actual preference importer and reads signed ARGB colors through the current theme schema.
+/// Imports legacy font bounds and skips unsupported appearance while retaining other preferences.
 #[test]
 fn user_preference_import_completes_theme_migrations_after_native_values() {
     use crate::data::preferences::ThemePreferenceSnapshot::readThemePreferenceSnapshot;
@@ -1079,7 +1212,7 @@ fn user_preference_import_completes_theme_migrations_after_native_values() {
 
     let root = std::env::temp_dir().join(format!("operit1-theme-import-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
-    {
+    for (font, expected) in [(Operit1PreferenceValue::Float(0.8), f64::from(0.8f32)), (Operit1PreferenceValue::Float(1.5), 1.5), (Operit1PreferenceValue::Float(9.0), 1.0), (Operit1PreferenceValue::String("broken".into()), 1.0)] {
         let paths = RuntimeStorePaths::default();
         let host = Arc::new(NativeRuntimeStorageHost::new(
             root.join("runtime"), root.join("workspaces"),
@@ -1103,9 +1236,11 @@ fn user_preference_import_completes_theme_migrations_after_native_values() {
                 ("background_image_opacity".to_string(), Operit1PreferenceValue::Float(0.5)),
                 ("app_language".to_string(), Operit1PreferenceValue::String("zh-CN".to_string())),
                 ("use_custom_colors".to_string(), Operit1PreferenceValue::Boolean(true)),
+                ("font_scale".to_string(), font),
+                ("avatar_shape".to_string(), Operit1PreferenceValue::String("unsupported".into())),
             ]),
         );
-        assert_eq!(manager.importDataStorePreferences(&parsed, &SnapshotFileImportPlan::new()).unwrap(), (1, 7));
+        assert_eq!(manager.importDataStorePreferences(&parsed, &SnapshotFileImportPlan::new()).unwrap(), (1, 9));
         assert_eq!(themes.watch().first().unwrap().activeThemeConfigId, None);
         assert_eq!(themes.get(saved.id.clone()).unwrap(), saved);
         let preferences = UserPreferencesManager::store(host).data().unwrap();
@@ -1115,8 +1250,13 @@ fn user_preference_import_completes_theme_migrations_after_native_values() {
         assert_eq!(snapshot["customSecondaryColor"], serde_json::json!(u32::MAX));
         assert_eq!(snapshot["themeMode"], "dark");
         assert_eq!(snapshot["backgroundImageOpacity"], serde_json::json!(0.5));
+        assert_eq!(snapshot["fontScale"].as_f64(), Some(expected));
+        assert_eq!(snapshot["avatarShape"], initial["avatarShape"]);
         assert_eq!(snapshot["useCustomColors"], true);
         assert_eq!(preferences.getTyped::<String>(&stringPreferencesKey("app_language")).unwrap().as_deref(), Some("zh-CN"));
+        parsed.archive.datastorePreferences.get_mut(ENTRY_USER_PREFERENCES).unwrap().insert("font_type".into(), Operit1PreferenceValue::String("device".into()));
+        manager.importDataStorePreferences(&parsed, &SnapshotFileImportPlan::new()).unwrap();
+        themes.watch().first().expect("unsupported device font metadata must not corrupt imported appearance");
     }
     assert_eq!(root.parent().unwrap(), std::env::temp_dir());
     std::fs::remove_dir_all(&root).unwrap();
@@ -1348,7 +1488,7 @@ fn archive_binding_migration_cleans_unresolved_references_without_replacing_them
             let fixture = completeSnapshotFixture(10);
             let mut connection = TestSqliteConnection::open(&fixture.databasePath);
             let bridge = prepareOperit1RoomImport(&mut connection).unwrap();
-            let mut archive = buildChatArchiveFromOperit1ToOperit2DatabaseBridge(
+            let mut archive = buildChatArchiveFromOperit1Database(
                 bridge,
                 &mut connection,
                 &SnapshotFileImportPlan::new(),

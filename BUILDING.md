@@ -23,7 +23,7 @@ Common tools:
 Rust stable toolchain with rustup
 Python virtual environment at .venv
 Node.js 24 with Corepack enabled
-pnpm 10.7.0 for plugins/packages/buildin/workflow
+pnpm 12.23.0 for plugins/packages/buildin/workflow
 Git
 ```
 
@@ -33,6 +33,9 @@ Windows desktop CLI builds:
 Visual Studio 2022 C++ build tools
 MSVC x64 and ARM64 components
 LLVM clang at C:\Program Files\LLVM\bin\clang.exe
+CMake and Ninja
+Perl (Git for Windows ships one on PATH), NASM and libclang from
+`tools/build_scripts/prepare_tls_toolchain.py` (the `tls-profiles` host feature, see below)
 ```
 
 The GNU toolchain is not a supported alternative; see
@@ -42,10 +45,59 @@ Linux desktop App builds:
 
 ```text
 CMake, Ninja, pkg-config, clang, and GTK development headers
+Perl and libclang (the `tls-profiles` host feature, see below; the distribution's `perl` and
+`libclang-dev` packages cover both)
 GStreamer development headers exposing gstreamer-1.0, gstreamer-app-1.0, and
 gstreamer-audio-1.0 through pkg-config
 WebKitGTK 4.1 development headers exposing pkg-config package webkit2gtk-4.1
 ```
+
+### TLS profiles for packages (`tls-profiles`)
+
+Desktop hosts (Windows, Linux, macOS) and the Android bridge build
+`operit-host-native-http` with its `tls-profiles` feature, which lets a package that declares
+`network.tls_profiles` in its manifest present another program's TLS client
+(`RequestBuilder.tlsProfile`). The client is BoringSSL, built from source by `boring-sys`, so
+the build needs:
+
+```text
+CMake and Ninja (BoringSSL's build)
+Perl (BoringSSL generates its assembly with it on every platform)
+NASM on x86_64 Windows (assembles the generated files there)
+libclang (bindgen)
+```
+
+Windows ships neither NASM nor libclang, so `tools/build_scripts/prepare_tls_toolchain.py`
+installs NASM 2.16.03 under `.ci-tools/nasm` and a libclang under `.ci-tools/libclang`:
+
+```powershell
+.venv\Scripts\python.exe tools\build_scripts\prepare_tls_toolchain.py
+```
+
+Nothing else needs configuring: every Windows cargo build goes through
+`tools/build_scripts/cargo_build.py`, which puts `.ci-tools/nasm` on `PATH` and that
+libclang into `LIBCLANG_PATH` when these managed tools are installed, preserving an explicit `LIBCLANG_PATH`.
+It does not infer enabled Cargo features from manifest text or require TLS tools for ordinary builds;
+BoringSSL checks its toolchain when Cargo actually builds `tls-profiles`. Linux and macOS use the distribution's `perl` and
+`libclang-dev`; the script still provides a libclang where the distribution has none.
+
+Android builds the feature through the toolchain Gradle already passes to cargo
+(`ANDROID_NDK_HOME`, which `boring-sys` turns into the NDK's CMake toolchain, and
+`LIBCLANG_PATH` for bindgen); its trust roots are Android's own CA store, the PEM files under
+`/system/etc/security/cacerts` and the Conscrypt module. iOS and OpenHarmony hosts are built
+without the feature and answer
+"This host does not present TLS profiles" to such requests; the Windows desktop CLI, the
+Flutter bridge (`apps/flutter/native/operit-flutter-bridge/Cargo.toml`, desktop and Android
+targets) and `hosts/{windows,linux,apple}` enable it. Without the toolchain pieces above,
+build only the targets that need them: `cargo check -p operit-host-native-http` without
+`--features tls-profiles` never builds BoringSSL.
+
+TLS profiles configure the BoringSSL handshake; Hyper handles HTTP/1.1 encoding and
+decoding. Header values are preserved, while header casing and ordering follow the
+HTTP library. Profiled requests share ordinary requests' body encoding (including
+multipart), response consumers, cancellation and file downloads. Redirects use URL
+resolution and remove credentials when the destination origin changes. Profiles
+remain direct connections without proxy support or connection pooling.
 
 Flutter app builds:
 
@@ -134,14 +186,14 @@ the referenced source files and CI workflows when changing a build dependency.
 
 | Input | Version or pin | Source of truth |
 | --- | --- | --- |
-| Flutter SDK | AAswordman/flutter-ohos, 3.41.10-ohos-0.0.2-beta.operit.1 | `apps/flutter/app/.fvmrc`, installed through FVM |
+| Flutter SDK | AAswordman/flutter-ohos, 3.41.10-ohos-0.0.2-beta.operit.16 | `apps/flutter/app/.fvmrc`, installed through FVM |
 | FVM | 4.3.0 | `FVM_VERSION` in the Flutter CI workflows; Dart pub global package |
 | Dart SDK | `^3.10.8` | `apps/flutter/app/pubspec.yaml`; supplied by the pinned Flutter SDK |
 | Rust toolchain | 1.95.0 | `RUST_TOOLCHAIN_VERSION` in `.github/workflows/`; rustup |
 | Node.js | 24 | `actions/setup-node` in the CI workflows |
 | Java | Temurin 17 | `actions/setup-java` in `.github/workflows/android-flutter-build.yml` |
 | Gradle | 8.14 | `apps/flutter/app/android/gradle/wrapper/gradle-wrapper.properties` |
-| Workflow package manager | pnpm 10.7.0 | `plugins/packages/buildin/workflow/package.json` |
+| Workflow package manager | pnpm 12.23.0 | `plugins/packages/buildin/workflow/package.json` |
 
 Dependency source rules:
 
@@ -178,19 +230,19 @@ on those hosts; CI configuration alone cannot upgrade an end user's machine.
 
 The iOS runtime is built from the independent C++ sources under
 `hosts/ios/linux-runtime`. It has no iSH or external ARM64 emulator dependency.
-`tools/ios-runtime/arm64/build.sh` builds the host CLI, iOS device/simulator static
+`tools/runtime/ios/arm64/build.sh` builds the host CLI, iOS device/simulator static
 libraries and `OperitArm64.xcframework`. Runner invokes the same build through
 `apps/flutter/app/ios/build_arm64_runtime.sh`.
 
 | Component | Pin | Source and integrity |
 | --- | --- | --- |
 | Runtime | Repository sources, C++17 | `hosts/ios/linux-runtime/CMakeLists.txt` |
-| Alpine minirootfs | 3.23.6, aarch64 | Archive URL and SHA-256 in `tools/ios-runtime/arm64/rootfs.json` |
-| Alpine packages | v3.23 main/community, aarch64 | Signed APK packages installed by `tools/ios-runtime/arm64/build_rootfs_linux.sh` |
-| Node.js | Major 24 | Installed APK database checked by `tools/runtime/verify_alpine_node24.py` |
+| Alpine minirootfs | 3.23.6, aarch64 | Archive URL and SHA-256 in `tools/runtime/ios/arm64/rootfs.json` |
+| Alpine packages | v3.23 main/community, aarch64 | Signed APK packages installed by `tools/runtime/ios/arm64/build_rootfs_linux.sh` |
+| Node.js | Major 24 | Installed APK database checked by `tools/runtime/node24/verify_alpine_node24.py` |
 
 Build the complete development root on Linux using
-`sudo bash tools/ios-runtime/arm64/build_rootfs_linux.sh`. The script supports
+`sudo bash tools/runtime/ios/arm64/build_rootfs_linux.sh`. The script supports
 native AArch64 Linux and x86_64 Linux with qemu-user-static/binfmt configured for
 the build. QEMU is a build tool and is not embedded in the iOS app. The resulting
 `Runner/arm64-rootfs.tar.gz` and SHA-256 sidecar are consumed by the iOS workflow.
@@ -224,7 +276,7 @@ binary whose plugin set silently differs from the source tree.
 ## Built-In Workflow Plugin
 
 The workflow plugin is a pnpm project. Its `package.json` pins the package
-manager to pnpm 10.7.0; use Corepack so local commands honor that pin. The
+manager to pnpm 12.23.0; use Corepack so local commands honor that pin. The
 pnpm lockfile is the dependency source of truth. Do not use npm in this package.
 
 From the workflow package directory:
@@ -272,7 +324,8 @@ assets, and artifact naming match `build_cli_linux.py`; the release-standard
 x86_64 musl build stays available there. The driver rejects a packaged
 binary that references glibc symbols newer than 2.36.
 
-Prerequisites: `podman` (rootless, preferred) or `docker`. The image is
+Prerequisites: `git`, Python 3, and `podman` (rootless, preferred) or
+`docker`; nothing else has to be installed on the host. The image is
 provisioned by running `containers/debian12/image-setup.sh` in a scratch
 container and committing it, so kernels without the overlayfs module (where
 `podman build` cannot mount its build context) are supported; container
@@ -298,13 +351,18 @@ python3 tools/build_scripts/build_cli_linux_debian12.py \
   --env npm_config_registry=https://registry.npmmirror.com
 ```
 
-Rust is not baked into the image. The driver provisions rustup (toolchain
-version from `RUST_TOOLCHAIN_VERSION`, defaulting to the release-pinned
-1.95.0), the cargo cache, and the pnpm store under the git-ignored
-`tools/release/work/debian12/`, so image rebuilds do not re-download the
-toolchain or crates. The aarch64 target cross-compiles with
-`gcc-aarch64-linux-gnu` and needs no additional sysroot. `--shell` opens the
-container with the same mounts for debugging.
+The container builds a copy of tracked sources, including uncommitted edits,
+under `tools/release/work/debian12/workspace/`. Stage new files with `git add`
+to include them. Host virtualenvs, tool installations and generated assets are
+excluded; the container prepares its own pinned tools and keeps its own caches.
+The driver checks GLIBC symbols using the container's `objdump`.
+Emscripten has no Linux arm64 binaries: build x86_64 first (`--arches all`
+already does this) to populate the shared USearch module before an arm64 build.
+
+Rustup, the pinned toolchain (`RUST_TOOLCHAIN_VERSION`, default `1.95.0`),
+Cargo downloads and pnpm caches live under `tools/release/work/debian12/`.
+Each build explicitly selects the pin. aarch64 uses `gcc-aarch64-linux-gnu` and needs no additional
+sysroot. `--shell` opens the container with the same mounts for debugging.
 
 ## Local CLI Checks
 
@@ -605,8 +663,8 @@ provide implicitly:
    `scoop install mingw-winlibs`) or MSVC Build Tools, and make sure it is on `PATH`
    **before** the Gradle daemon starts — the daemon caches the environment it was
    launched with, so restart it (`Stop-Process` on `java`) after changing `PATH`.
-3. **pnpm 10.7.0 via corepack**. The plugin sync hook invokes `corepack pnpm`, and
-   the project pins `packageManager: pnpm@10.7.0`; other pnpm installations on
+3. **pnpm 12.23.0 via corepack**. The plugin sync hook invokes `corepack pnpm`, and
+   the project pins `packageManager: pnpm@12.23.0`; other pnpm installations on
    `PATH` (scoop/npm shims) shadow corepack and abort with a version check. Remove
    or align those shims. The workflow plugin dependencies must be installed
    before the Gradle plugin-sync hook runs:
@@ -618,7 +676,7 @@ provide implicitly:
    ```
 
 4. **Android runtime (rootfs) artifacts**. `liboperit_busybox.so`, `liboperit_proot.so`,
-   and `rootfs.tar.gz.bin` are produced on CI by `tools/android-runtime/build_alpine_rootfs_wsl.sh`
+   and `rootfs.tar.gz.bin` are produced on CI by `tools/runtime/android/build_alpine_rootfs_wsl.sh`
    and require WSL. Without them the Gradle check
    (`requiredOperitAndroidRuntimeLibraries`) fails.
 
@@ -665,7 +723,7 @@ Linux hosts build the same chain with the NDK's `linux-x86_64` prebuilt toolchai
 bridge binds `LIBCLANG_PATH` to `/usr/lib` by default, where most distributions
 install `libclang.so`; set `OPERIT_LIBCLANG_DIR` to override it when libclang
 lives elsewhere. All other prerequisites are shared with the Windows list above:
-host C compiler, pnpm 10.7.0 via corepack, Web Access bundle, plugin packaging,
+host C compiler, pnpm 12.23.0 via corepack, Web Access bundle, plugin packaging,
 and the Android runtime (rootfs) artifacts.
 
 The source-built V8 from item 6 also applies here: install libclang 21.1+ and
@@ -685,10 +743,12 @@ OpenHarmony builds require the OpenHarmony Flutter SDK maintained at:
 https://github.com/AAswordman/flutter-ohos.git
 ```
 
-All platforms use the pinned Operit fork release **3.41.10-ohos-0.0.2-beta.operit.1** configured in
+All platforms use the pinned Operit fork release **3.41.10-ohos-0.0.2-beta.operit.16** configured in
 `apps/flutter/app/.fvmrc`. FVM installs the tagged source at
-`.fvm/flutter_sdk`. The Windows engine cache uses the same version and downloads
-the Debug, Profile, and Release archives from the matching GitHub Release.
+`.fvm/flutter_sdk`. Android resolves the Java embedding and arm64 engine for
+Debug, Profile, and Release from Maven version `1.0.0-42d3d75a-operit.16-8d20ffc7c`.
+The SDK's Windows engine cache downloads its Debug, Profile, and Release
+archives from the `operit.14` release.
 After checkout, run `fvm install --skip-pub-get` and
 `fvm flutter precache --web --ohos` from `apps/flutter/app`.
 
@@ -860,6 +920,63 @@ The signed build output is copied to:
 ```text
 tools/release/dist/operit2-app-ohos-arm64-<release-version>.hap
 ```
+
+### Huawei developer-center upload
+
+The registered HarmonyOS application uses `app.operit.hm` (APP ID
+`6917623922565826197`). The developer center requires an `.app` bundle for
+invitation testing and store submission. Use a Huawei-issued release certificate
+and release Profile for this bundle name; the locally issued OpenHarmony
+Profile above is for OpenHarmony distribution.
+
+Keep the Huawei signing properties outside git. They take the same
+`OHOS_APP_STORE_FILE`, `OHOS_APP_STORE_PASSWORD`, `OHOS_APP_KEY_ALIAS`,
+`OHOS_APP_KEY_PASSWORD`, and `OHOS_APP_CERT_FILE` properties as developer
+signing, plus `OHOS_PROFILE_FILE` pointing to the Huawei release `.p7b`.
+Relative file paths resolve against the properties file.
+
+```powershell
+.\.venv\Scripts\python.exe tools\build_scripts\build_flutter_ohos.py --enforce-lockfile --release-signing-properties tools\release\secrets\harmonyos-signing\harmonyos-signing.properties --app-output tools\release\dist\operit2-harmonyos-upload.app
+```
+
+This builds the release HAP, includes the terminal packages, signs the HAP with
+the supplied Huawei Profile, and packages it with its generated `pack.info`
+using the SDK's `app_packing_tool.jar`, preserves the signed HAP, and signs the
+resulting `.app` with the same release certificate. Upload the `.app` to the
+application's software-package manager or test-version form.
+
+The OHOS JavaScript Host uses OpenHarmony's `chromium_v8` behind its own C ABI.
+Application builds use the matching prebuilt indexed in `v8_prebuilts.json`,
+from `AAswordman/OperitNativePrebuilts`. The downloader checks the configuration,
+compressed size, SHA-256 and both static archives before exposing them to Cargo.
+An unpublished configuration stops the build explicitly.
+
+Maintainers can compile an updated engine with:
+
+```sh
+python tools/build_scripts/prepare_ohos_v8.py --target arm64 --from-source
+```
+
+Source builds use a Linux host with Python, Git, Ninja and the OHOS native SDK
+5.1.0.107. On Linux, set `OHOS_NATIVE_HOME` to its `native` directory. On Windows,
+set `OPERIT_OHOS_V8_WSL` to the build distribution and
+`OPERIT_OHOS_V8_LINUX_SDK` to that SDK's Linux path. A single installed Linux
+distribution is selected automatically. The source builder downloads the pinned
+V8, GN, Clang and engine dependencies into the per-user `Operit/ohos-v8` cache
+outside the repository. It compiles V8 and the C ABI with the same C++ standard
+library and embeds the startup snapshot. The OHOS Host starts V8 with `--jitless --wasm-jitless` and builds its WebAssembly
+interpreter to avoid requesting executable writable memory on phones. Verify plugin
+compatibility and engine initialization on a HarmonyOS device before distribution.
+
+Package a verified source build and its upstream notices with
+`package_v8_prebuilt.py`, upload the immutable archive and checksum to the
+prebuilt repository, and add its generated index entry to `v8_prebuilts.json`.
+`OPERIT_OHOS_V8_BUILD` names the prepared build directory for direct Cargo use;
+the application build script sets it automatically.
+
+No V8 submodule or V8 source copy is kept under `core/thirdparty`.
+`core/thirdparty/webrtc-util` remains the sole vendored dependency because its
+Unix manifest needs the OHOS-compatible `nix` version and feature selection.
 
 If the Flutter command reports `Can't load Kernel binary`, clear stale FVM or
 Flutter snapshot state for this app, run `fvm install --skip-pub-get` from

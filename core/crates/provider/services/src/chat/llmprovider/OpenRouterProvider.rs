@@ -1,3 +1,4 @@
+use super::ApiKeyProvider::KeyGetter;
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -5,7 +6,7 @@ use super::OpenAIProvider::OpenAIProvider;
 use super::ThinkingDialect::ThinkingDialect;
 use crate::chat::llmprovider::AIService::{AIService, AiServiceError, SendMessageRequest};
 use crate::runtime_support::ProviderRuntimeContext;
-use operit_util::stream::RevisableTextStream::RevisableTextStreamLike;
+use operit_model::AiResponseStream::AiResponseStream;
 
 pub struct OpenRouterProvider {
     inner: OpenAIProvider,
@@ -17,7 +18,7 @@ impl OpenRouterProvider {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         api_endpoint: String,
-        api_key: String,
+        key_getter: KeyGetter,
         model_name: String,
         provider_type: String,
         custom_headers: Vec<(String, String)>,
@@ -47,7 +48,7 @@ impl OpenRouterProvider {
         Self {
             inner: OpenAIProvider::new_with_capabilities(
                 api_endpoint,
-                api_key,
+                key_getter,
                 model_name,
                 "OPENROUTER_PARENT".to_string(),
                 merged_headers,
@@ -73,6 +74,11 @@ impl OpenRouterProvider {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for OpenRouterProvider {
+    /// Forwards server usage independently of the live display counters.
+    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+        self.inner.reported_token_usage()
+    }
+
     fn input_token_count(&self) -> i64 {
         self.inner.input_token_count()
     }
@@ -81,6 +87,12 @@ impl AIService for OpenRouterProvider {
     }
     fn output_token_count(&self) -> i64 {
         self.inner.output_token_count()
+    }
+    fn cache_write_input_token_count(&self) -> i64 {
+        self.inner.cache_write_input_token_count()
+    }
+    fn reasoning_token_count(&self) -> i64 {
+        self.inner.reasoning_token_count()
     }
     fn provider_model(&self) -> String {
         self.inner.provider_model()
@@ -91,10 +103,13 @@ impl AIService for OpenRouterProvider {
     fn cancel_streaming(&mut self) {
         self.inner.cancel_streaming();
     }
-    async fn send_message(
+    /// Selects the same protocol as the underlying request serializer.
+    fn uses_text_tool_protocol(&self) -> bool { self.inner.uses_text_tool_protocol() }
+
+    async fn send_provider_message(
         &mut self,
         request: SendMessageRequest,
-    ) -> Result<Box<dyn RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         self.inner.reset_token_counts();
         let request_body = self.create_request_body(&request)?;
         self.inner

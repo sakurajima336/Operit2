@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../common/components/PageActivityMixin.dart';
 
@@ -12,6 +13,8 @@ import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as generated;
 import '../../../../core/runtime/RuntimeBootstrapManager.dart';
 import '../../../../l10n/generated/app_localizations.dart';
 import '../../../common/DeviceSpaceDiscoveryPanel.dart';
+import '../../../common/PeerErrorText.dart';
+import '../../../common/device/DeviceSphere.dart';
 import '../../../common/SpaceJoinWidgets.dart';
 import '../../../common/components/M3LoadingIndicator.dart';
 import '../../../theme/OperitGlassSurface.dart';
@@ -19,6 +22,7 @@ import '../../../theme/OperitTheme.dart';
 import '../components/SettingsControlStyles.dart';
 import '../profile/UserProfileSummaryTile.dart';
 import 'DeviceSpaceGraph.dart';
+import 'DeviceSpaceConnectionLabels.dart';
 import 'NetworkControlPanel.dart';
 import 'SpaceIdentityLabels.dart';
 
@@ -66,7 +70,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   bool _busy = false;
   int _pageGeneration = 0;
   Map<String, generated.SpaceJoinRequest> _spaceJoins = {};
-  String? _connectionMessage;
+  Object? _connectionMessage;
   bool _connectionFailed = false;
   generated.CoreSpace? _currentDeviceSpace;
   generated.RuntimeDeviceSpaceTopology? _topology;
@@ -158,7 +162,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
       onError: (Object error) {
         if (!mounted || !isPageActive) return;
         setState(() {
-          _connectionMessage = error.toString();
+          _connectionMessage = error;
           _connectionFailed = true;
         });
         scheduleRetry();
@@ -222,7 +226,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     } catch (error) {
       if (mounted && isPageActive && generation == _pageGeneration) {
         setState(() {
-          _connectionMessage = error.toString();
+          _connectionMessage = error;
           _connectionFailed = true;
         });
       }
@@ -269,7 +273,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
           setState(() => apply(value));
         }
       } catch (error) {
-        errors.add('$name: $error');
+        errors.add('$name: ${peerErrorText(error, l10n)}');
         if (mounted && isPageActive && generation == _pageGeneration) {
           setState(() {
             _connectionMessage = errors.join('\n');
@@ -333,10 +337,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   /// visible here even though this device never paired with it.
   List<Widget> _deviceRows(AppLocalizations l10n) {
     final names = _deviceNames();
-    return <Widget>[
-      ..._pairedRows(l10n, names),
-      ..._memberRows(l10n, names),
-    ];
+    return <Widget>[..._pairedRows(l10n, names), ..._memberRows(l10n, names)];
   }
 
   /// Renders the device section content, or the empty hint without any device.
@@ -364,8 +365,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   Map<String, String> _deviceNames() {
     return <String, String>{
       for (final device
-          in _topology?.devices ??
-              const <generated.RuntimeDeviceSpaceDevice>[])
+          in _topology?.devices ?? const <generated.RuntimeDeviceSpaceDevice>[])
         device.deviceId: device.deviceName,
     };
   }
@@ -384,7 +384,8 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   /// Builds one row per device with a local pairing record.
   List<Widget> _pairedRows(AppLocalizations l10n, Map<String, String> names) {
     return <Widget>[
-      for (final device in _pairedDevices.values) _pairedRow(l10n, names, device),
+      for (final device in _pairedDevices.values)
+        _pairedRow(l10n, names, device),
     ];
   }
 
@@ -406,20 +407,47 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     final projected = _projectedDevice(deviceId);
     final displayState = _pairedDisplayState(probeState, projected);
     final name = _pairedDeviceName(device, projected);
-    final status =
-        '${_remoteProbeLabel(displayState, l10n)}'
-        '${_reachabilitySuffix(l10n, projected)}';
+    final incompatible = deviceSpaceVersionMismatch(_topology, projected);
+    final status = deviceSpaceConnectionLabel(
+      l10n,
+      paired: true,
+      reachable:
+          projected?.online ??
+          switch (probeState) {
+            _PairedRemoteProbeState.online => true,
+            _PairedRemoteProbeState.offline => false,
+            _ => null,
+          },
+      hops: projected?.relayHops,
+      connecting: _connectingTo(deviceId),
+      issue: incompatible
+          ? deviceCompatibilityLabel(context)
+          : switch (probeState) {
+              _PairedRemoteProbeState.invalid ||
+              _PairedRemoteProbeState.removedFromSpace ||
+              _PairedRemoteProbeState.error => _remoteProbeLabel(
+                probeState,
+                l10n,
+              ),
+              _ => null,
+            },
+    );
     final path = _relayPathText(l10n, names, projected);
     return _DeviceSpaceRow(
-      leading: _pairedLeading(displayState),
+      leading: incompatible
+          ? Icon(
+              Icons.link_off_outlined,
+              color: deviceCompatibilityColor(Theme.of(context).colorScheme),
+            )
+          : _pairedLeading(displayState),
       title: name,
       identity: _identityLabel(l10n, projected),
       status: status,
       tag: pendingJoin
           ? '${spaceJoinStatusText(request, l10n)}${request.reviewerName == null ? '' : ' · ${request.reviewerName}'}'
           : member
-          ? l10n.deviceSpaceMemberPaired
-          : l10n.deviceSpacePairedOnly,
+          ? l10n.deviceSpaceMember
+          : l10n.deviceSpaceNonMember,
       path: path,
       actions: _pairedActions(
         l10n,
@@ -479,9 +507,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
           onPressed: _busy ? null : _handleRemovedFromSpace,
           child: Text(l10n.settingsRuntimeRemovedFromSpaceConfirm),
         ),
-      // A failing direct link is what this fixes; relay reachability does not
-      // matter because the operator address replaces the stored one outright.
-      if (probeState == _PairedRemoteProbeState.offline)
+      // Only the pairing initiator owns a dial record. Relay reachability does
+      // not affect whether that outbound record can be updated.
+      if (device.outbound && probeState == _PairedRemoteProbeState.offline)
         MenuItemButton(
           onPressed: _busy
               ? null
@@ -507,7 +535,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     }
   }
 
-  /// Builds one row per Space member without a direct pairing.
+  /// Builds one row per Space member without a local pairing record.
   List<Widget> _memberRows(AppLocalizations l10n, Map<String, String> names) {
     final topology = _topology;
     if (topology == null) {
@@ -521,7 +549,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     ];
   }
 
-  /// Builds the row of one relayed Space member.
+  /// Builds one unpaired member row, including automatic one-hop connections.
   Widget _memberRow(
     AppLocalizations l10n,
     Map<String, String> names,
@@ -529,18 +557,31 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   ) {
     final scheme = Theme.of(context).colorScheme;
     final icon = device.online ? Icons.lan_outlined : Icons.link_off_outlined;
-    final status =
-        '${_onlineText(l10n, device.online)}'
-        '${_reachabilitySuffix(l10n, device)}';
+    final incompatible = deviceSpaceVersionMismatch(_topology, device);
+    final status = deviceSpaceConnectionLabel(
+      l10n,
+      paired: false,
+      reachable: device.online,
+      hops: device.relayHops,
+      connecting: _connectingTo(device.deviceId),
+      issue: incompatible ? deviceCompatibilityLabel(context) : null,
+    );
     final path = _relayPathText(l10n, names, device);
     return _DeviceSpaceRow(
-      leading: Icon(icon, color: device.online ? scheme.primary : scheme.error),
+      leading: Icon(
+        icon,
+        color: incompatible
+            ? deviceCompatibilityColor(scheme)
+            : device.online
+            ? scheme.primary
+            : scheme.error,
+      ),
       title: device.deviceName,
       identity: _identityLabel(l10n, device),
       status: status,
-      tag: l10n.deviceSpaceMemberNotPaired,
+      tag: l10n.deviceSpaceMember,
       path: path,
-      actions: _managedDeviceActions(l10n, device, offerDirectLink: true),
+      actions: _managedDeviceActions(l10n, device, offerPairing: true),
       onTap: () => _showDeviceDetails(
         icon: icon,
         name: device.deviceName,
@@ -559,9 +600,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   /// Command entries appear only when the synchronized policy grants the
   /// matching capability; an identity without any of them gets no menu unless a
   /// link-layer entry below applies. Pairing is irrelevant here: a paired member
-  /// and a relayed member are managed alike. `offerDirectLink` adds the
-  /// link-layer entry a relayed member can always run: pairing it adds this
-  /// device's own edge and needs no Space capability, which is why it stays
+  /// and an unpaired member are managed alike. `offerPairing` adds the
+  /// trust action for members without a local pairing record, even when an
+  /// automatic link already exists. It needs no Space capability and stays
   /// outside the capability gates below.
   ///
   /// Isolation is a single slot derived from `disconnectedNodeIds`, matching
@@ -570,15 +611,13 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   List<Widget> _managedDeviceActions(
     AppLocalizations l10n,
     generated.RuntimeDeviceSpaceDevice device, {
-    bool offerDirectLink = false,
+    bool offerPairing = false,
   }) {
     final isolated = _disconnectedDeviceIds.contains(device.deviceId);
     return <Widget>[
-      if (offerDirectLink && !isolated)
+      if (offerPairing && !isolated)
         MenuItemButton(
-          onPressed: _busy
-              ? null
-              : () => unawaited(_connectDirectly(device, l10n)),
+          onPressed: _busy ? null : () => unawaited(_pairMember(device, l10n)),
           child: Text(l10n.deviceSpaceConnectDirect),
         ),
       if (isolated && _localHasCapability('network.members.join'))
@@ -636,12 +675,12 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     return const <String>{};
   }
 
-  /// Pairs one relayed member directly without joining the Space again.
+  /// Pairs one member with this device without joining the Space again.
   ///
   /// The shared pairing dialog owns the whole link-level flow - scanning or an
   /// explicit address plus the receiver's token, then its six-digit code - and
   /// completes without a join request because the device is already a member.
-  Future<void> _connectDirectly(
+  Future<void> _pairMember(
     generated.RuntimeDeviceSpaceDevice device,
     AppLocalizations l10n,
   ) async {
@@ -681,7 +720,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
           if (identityLabel != null)
             Text(
               '${l10n.settingsRuntimeControlCurrentIdentity}: $identityLabel',
-              style: textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700),
+              style: textTheme.bodyMedium?.copyWith(
+                fontWeight: OperitFontWeight.bold,
+              ),
             ),
           if (capabilityLabels.isNotEmpty)
             Text(
@@ -692,7 +733,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
             ),
           Text(
             statusText,
-            style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+            style: textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
           ),
           if (pathText != null)
             Text(
@@ -710,7 +753,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
             ),
           Text(
             '${l10n.settingsRuntimeControlDeviceId}: $deviceId',
-            style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+            style: textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
           ),
         ];
         return AlertDialog(
@@ -719,11 +764,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
               Icon(icon, color: scheme.primary),
               const SizedBox(width: 10),
               Flexible(
-                child: Text(
-                  name,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
+                child: Text(name, maxLines: 2, overflow: TextOverflow.ellipsis),
               ),
             ],
           ),
@@ -754,22 +795,18 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     );
   }
 
-  /// Names one device state.
-  String _onlineText(AppLocalizations l10n, bool online) => online
-      ? l10n.settingsRuntimePairedOnline
-      : l10n.settingsRuntimePairedOffline;
-
-  /// Describes how one member is currently reached: directly or through relays.
-  String _reachabilitySuffix(
-    AppLocalizations l10n,
-    generated.RuntimeDeviceSpaceDevice? device,
-  ) {
-    if (device == null || !device.online) {
-      return '';
-    }
-    final hops = device.relayHops;
-    return ' · ${hops == null ? l10n.deviceSpaceDirectLink : l10n.deviceSpaceRelayHops(hops)}';
-  }
+  /// A connection attempt can coexist with an already usable multi-hop route.
+  bool _connectingTo(String deviceId) =>
+      _topology?.connections.any(
+        (edge) =>
+            edge.status ==
+                generated.RuntimeDeviceSpaceConnectionStatus.connecting &&
+            ((edge.firstDeviceId == _topology?.currentDeviceId &&
+                    edge.secondDeviceId == deviceId) ||
+                (edge.secondDeviceId == _topology?.currentDeviceId &&
+                    edge.firstDeviceId == deviceId)),
+      ) ??
+      false;
 
   /// Renders the planned relay path from this device through every hop to the member.
   String? _relayPathText(
@@ -781,10 +818,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     if (path.isEmpty) {
       return null;
     }
-    return '${l10n.deviceSpaceRelayPath}: ${[
-      l10n.deviceSpaceLocalDevice,
-      for (final hop in path) names[hop] ?? hop,
-    ].join(' → ')}';
+    return '${l10n.deviceSpaceRelayPath}: ${[l10n.deviceSpaceLocalDevice, for (final hop in path) names[hop] ?? hop].join(' → ')}';
   }
 
   /// Names the Space identity of one member, when the projection carries it.
@@ -807,9 +841,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     if (identity == null) {
       return const <String>[];
     }
-    return spaceCapabilityValues(identity.capabilities)
-        .map((value) => spaceCapabilityLabel(value, l10n))
-        .toList(growable: false);
+    return spaceCapabilityValues(
+      identity.capabilities,
+    ).map((value) => spaceCapabilityLabel(value, l10n)).toList(growable: false);
   }
 
   /// Describes platform and Core version of one device for the details view.
@@ -820,9 +854,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     final values = device != null
         ? <String>[device.platform, device.coreVersion ?? '']
         : <String>[fallback?.platform ?? '', fallback?.model ?? ''];
-    final text = values
-        .where((value) => value.trim().isNotEmpty)
-        .join(' · ');
+    final text = values.where((value) => value.trim().isNotEmpty).join(' · ');
     return text.isEmpty ? null : text;
   }
 
@@ -869,9 +901,8 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     }
     return control.roles.values
         .where(
-          (role) => _capabilityValues(
-            role.capabilities,
-          ).every(_localHasCapability),
+          (role) =>
+              _capabilityValues(role.capabilities).every(_localHasCapability),
         )
         .toList(growable: false);
   }
@@ -889,7 +920,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
       }
     } catch (error) {
       if (mounted) {
-        _showDeviceFeedback(error.toString());
+        _showDeviceFeedback(error);
       }
     }
   }
@@ -931,10 +962,12 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   }
 
   /// Surfaces one device-management outcome without leaving the settings page.
-  void _showDeviceFeedback(String message) {
-    ScaffoldMessenger.maybeOf(
-      context,
-    )?.showSnackBar(SnackBar(content: Text(message)));
+  void _showDeviceFeedback(Object message) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(peerErrorText(message, AppLocalizations.of(context)!)),
+      ),
+    );
   }
 
   /// Normalizes the generated identity capability container into plain strings.
@@ -1021,7 +1054,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     } catch (error) {
       if (mounted) {
         setState(() {
-          _connectionMessage = error.toString();
+          _connectionMessage = error;
           _connectionFailed = true;
         });
       }
@@ -1043,7 +1076,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
         );
       }
     } catch (error) {
-      if (mounted) _showDeviceFeedback(error.toString());
+      if (mounted) _showDeviceFeedback(error);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -1073,7 +1106,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     } catch (error) {
       if (mounted) {
         setState(() {
-          _connectionMessage = error.toString();
+          _connectionMessage = error;
           _connectionFailed = true;
         });
       }
@@ -1122,7 +1155,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     } catch (error) {
       if (mounted) {
         setState(() {
-          _connectionMessage = error.toString();
+          _connectionMessage = error;
           _connectionFailed = true;
         });
       }
@@ -1156,7 +1189,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     } catch (error) {
       if (mounted) {
         setState(() {
-          _connectionMessage = error.toString();
+          _connectionMessage = error;
           _connectionFailed = true;
         });
       }
@@ -1170,9 +1203,8 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
   /// Collects an operator-supplied address and repoints the paired device's
   /// dial record at it: the runtime validates, saves, and probes the new
   /// address immediately. Offered only while the direct link is failing —
-  /// a live link never needs its endpoint rewritten by hand. Works the same
-  /// for either pairing direction because the runtime updates whichever
-  /// dialable record this side holds.
+  /// a live link never needs its endpoint rewritten by hand. Requires an
+  /// outbound pairing record owned by this device.
   Future<void> _updateDeviceEndpoint(
     generated.RuntimePairedDevice device,
     AppLocalizations l10n,
@@ -1194,8 +1226,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
         actions: <Widget>[
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child:
-                Text(MaterialLocalizations.of(dialogContext).cancelButtonLabel),
+            child: Text(
+              MaterialLocalizations.of(dialogContext).cancelButtonLabel,
+            ),
           ),
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(controller.text),
@@ -1213,8 +1246,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     }
     setState(() => _busy = true);
     try {
-      await _clients.server.runtimeRemoteLinkService
-          .updatePairedDeviceEndpoint(
+      await _clients.server.runtimeRemoteLinkService.updatePairedDeviceEndpoint(
         deviceId: device.deviceId,
         endpoint: address,
         transport: null,
@@ -1225,7 +1257,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
       }
     } catch (error) {
       if (mounted) {
-        _showDeviceFeedback(error.toString());
+        _showDeviceFeedback(error);
       }
     } finally {
       if (mounted) {
@@ -1299,7 +1331,9 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
         onResetTransactions: _resetTransactions,
         onOpenProfile: widget.onOpenProfile,
         onDisconnectDevice: _disconnectDeviceSpaceConnection,
-        connectionMessage: _connectionMessage,
+        connectionMessage: _connectionMessage == null
+            ? null
+            : peerErrorText(_connectionMessage!, l10n),
         connectionFailed: _connectionFailed,
       ),
       _SectionCard(
@@ -1312,9 +1346,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
           onBusyChanged: _handleDiscoveryBusyChanged,
           onRequestsChanged: _applySpaceJoins,
         ),
-        children: <Widget>[
-          ..._deviceSectionChildren(l10n),
-        ],
+        children: <Widget>[..._deviceSectionChildren(l10n)],
       ),
       _SectionCard(
         title: l10n.settingsRuntimeIdentitiesAndPermissions,
@@ -1572,8 +1604,12 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
                                 enabled: !busy,
                                 child: ListTile(
                                   contentPadding: EdgeInsets.zero,
-                                  leading: const Icon(Icons.restart_alt_rounded),
-                                  title: Text(l10n.settingsRuntimeResetTransactions),
+                                  leading: const Icon(
+                                    Icons.restart_alt_rounded,
+                                  ),
+                                  title: Text(
+                                    l10n.settingsRuntimeResetTransactions,
+                                  ),
                                 ),
                               ),
                               PopupMenuItem<_DeviceSpaceMenuAction>(
@@ -1695,6 +1731,7 @@ class _DeviceSpaceIdentityChipState extends State<_DeviceSpaceIdentityChip> {
       builder: (context, constraints) {
         return InkWell(
           onTap: widget.onTap,
+          mouseCursor: SystemMouseCursors.click,
           borderRadius: BorderRadius.circular(20),
           child: ConstrainedBox(
             constraints: BoxConstraints(
@@ -1727,7 +1764,7 @@ class _DeviceSpaceIdentityChipState extends State<_DeviceSpaceIdentityChip> {
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.titleSmall?.copyWith(
                           color: scheme.primary,
-                          fontWeight: FontWeight.w800,
+                          fontWeight: OperitFontWeight.bold,
                         ),
                       ),
                     ),
@@ -1740,9 +1777,16 @@ class _DeviceSpaceIdentityChipState extends State<_DeviceSpaceIdentityChip> {
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.titleSmall?.copyWith(
                           color: scheme.onSurface,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: OperitFontWeight.bold,
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: scheme.onSurfaceVariant,
+                      semanticLabel: l10n.runtimeIdentityManage,
                     ),
                   ],
                 ),
@@ -1983,7 +2027,7 @@ class _DeviceSpaceRow extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: textTheme.labelLarge?.copyWith(
-                              fontWeight: FontWeight.w700,
+                              fontWeight: OperitFontWeight.bold,
                             ),
                           ),
                         ),
@@ -2075,7 +2119,7 @@ class _IdentityBadge extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
               color: scheme.onSecondaryContainer,
-              fontWeight: FontWeight.w700,
+              fontWeight: OperitFontWeight.bold,
             ),
           ),
         ),
@@ -2097,7 +2141,7 @@ class _InlineStatus extends StatelessWidget {
       message,
       style: Theme.of(context).textTheme.bodySmall?.copyWith(
         color: failed ? colorScheme.error : colorScheme.primary,
-        fontWeight: FontWeight.w700,
+        fontWeight: OperitFontWeight.bold,
       ),
     );
   }

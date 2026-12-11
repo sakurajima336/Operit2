@@ -8,6 +8,13 @@ pub(crate) const NODE_SYNC_TARGET: &str = "$node.sync";
 #[serde(deny_unknown_fields)]
 pub(crate) struct SyncRequest { pub limit: usize, pub force: bool }
 
+/// Requests a bounded file stream back to the authenticated route origin.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendBlobs {
+    pub references: Vec<operit_store::RuntimeFileSyncStore::RuntimeFileSyncReference>,
+}
+
 /// The complete remote call surface. Unknown methods fail deserialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +26,7 @@ pub(crate) enum PeerSyncMethod {
     SyncClockDigest,
     SyncRequest,
     SyncProgress,
+    ObservedSyncProgress,
     SyncConsistency,
     SyncReadSnapshot,
     SyncReadCoverage,
@@ -27,7 +35,10 @@ pub(crate) enum PeerSyncMethod {
     SyncApplyOperations,
     SyncBlobExists,
     SyncReadBlobChunk,
+    SyncSendBlobs,
     SyncApplyImmediateBindingOperation,
+    SyncPrepareChatFiles,
+    SyncChatFileBoundary,
 }
 
 impl PeerSyncMethod {
@@ -35,8 +46,8 @@ impl PeerSyncMethod {
     /// calls, not an invitation to replicate persistent business data.
     pub(crate) fn requiresStorageProvider(self) -> bool {
         matches!(self, Self::SyncClock | Self::SyncClockDigest | Self::SyncOperationsSince
-            | Self::SyncApplyOperations | Self::SyncBlobExists | Self::SyncReadBlobChunk
-            | Self::SyncConsistency | Self::SyncReadSnapshot | Self::SyncReadCoverage | Self::SyncRepairSnapshot | Self::SyncRequest | Self::SyncProgress)
+            | Self::SyncApplyOperations | Self::SyncBlobExists | Self::SyncReadBlobChunk | Self::SyncSendBlobs
+            | Self::SyncConsistency | Self::SyncReadSnapshot | Self::SyncReadCoverage | Self::SyncRepairSnapshot | Self::SyncRequest | Self::SyncProgress | Self::SyncPrepareChatFiles | Self::SyncChatFileBoundary)
     }
 
     pub(crate) fn request(self, requestId: String, args: CoreValue) -> CoreCallRequest {
@@ -72,6 +83,14 @@ impl PeerSyncMethod {
             let _operations = args.operations;
         }
         match method {
+            Self::SyncSendBlobs => {
+                let args: SendBlobs = operit_link::fromCoreValue(request.args.clone())
+                    .map_err(|e| CoreLinkError::new("PEER_SYNC_INVALID_BLOBS", e.to_string()))?;
+                if args.references.len() > 512 {
+                    return Err(CoreLinkError::new("PEER_SYNC_INVALID_BLOBS", "Blob manifest exceeds 512 files"));
+                }
+            },
+            Self::SyncPrepareChatFiles | Self::SyncChatFileBoundary => { let _: PrepareChatFiles = operit_link::fromCoreValue(request.args.clone()).map_err(|e| CoreLinkError::new("PEER_SYNC_INVALID_CHAT", e.to_string()))?; },
             Self::SyncReadSnapshot | Self::SyncReadCoverage => { let _: ReadSnapshot = operit_link::fromCoreValue(request.args.clone()).map_err(|e| CoreLinkError::new("PEER_SYNC_INVALID_SNAPSHOT", e.to_string()))?; },
             Self::SyncRepairSnapshot => { let _: RepairSnapshot = operit_link::fromCoreValue(request.args.clone()).map_err(|e| CoreLinkError::new("PEER_SYNC_INVALID_SNAPSHOT", e.to_string()))?; },
             _ => {},
@@ -79,6 +98,11 @@ impl PeerSyncMethod {
         Ok(method)
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(non_snake_case, dead_code)]
+struct PrepareChatFiles { chatId: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +125,7 @@ struct ApplyOperations {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum PeerSyncPushMethod {
     SyncReceiveBlob,
+    SyncReceiveBlobs,
 }
 
 impl PeerSyncPushMethod {
@@ -149,6 +174,18 @@ mod tests {
     }
 
     #[test]
+    fn chat_file_preparation_requires_storage_and_a_typed_chat_argument() {
+        for method in [PeerSyncMethod::SyncPrepareChatFiles, PeerSyncMethod::SyncChatFileBoundary] {
+        assert!(method.requiresStorageProvider());
+        for (args, valid) in [(json!({"chatId":"chat"}), true), (json!({}), false),
+            (json!({"chatId":"chat", "roots":["workspaces/other"]}), false)] {
+            let request = method.request("test".into(), toCoreValue(args).unwrap());
+            assert_eq!(PeerSyncMethod::fromRequest(&request).is_ok(), valid);
+        }
+        }
+    }
+
+    #[test]
     fn coverage_reads_use_the_snapshot_token_and_storage_permission() {
         let owner = json!({"backend":"DataStore","path":"runtime/config/test.preferences.json","format":1,"layout":1});
         for method in [PeerSyncMethod::SyncReadSnapshot, PeerSyncMethod::SyncReadCoverage] {
@@ -192,5 +229,17 @@ mod tests {
         );
         let request = operit_link::CorePushRequest::new("test", NODE_SYNC_TARGET, "startListening");
         assert!(PeerSyncPushMethod::fromRequest(&request).is_err());
+    }
+
+    /// A transfer can only return a bounded manifest to its authenticated origin.
+    #[test]
+    fn blob_requests_cannot_override_the_recipient() {
+        assert!(PeerSyncMethod::SyncSendBlobs.requiresStorageProvider());
+        for (args, valid) in [(json!({"references": []}), true),
+            (json!({"references": [], "targetNodeId": "other"}), false),
+            (json!({"references": vec![json!({"contentHash":"a", "size":0}); 513]}), false)] {
+            let request = PeerSyncMethod::SyncSendBlobs.request("test".into(), toCoreValue(args).unwrap());
+            assert_eq!(PeerSyncMethod::fromRequest(&request).is_ok(), valid);
+        }
     }
 }

@@ -1,8 +1,10 @@
 //! Engine-owned WebSocket sessions using the cross-platform networking Host.
 #![allow(non_snake_case)]
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::ToolArguments::{decodeArguments, RequestArguments};
 use crate::tools::ToolInvocation::prepareInvocation;
@@ -18,9 +20,23 @@ const MAX_EVENTS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKETS: usize = 16;
 
+fn messageEvent(bytes: Vec<u8>, binary: bool) -> NetWebSocketEvent {
+    if binary {
+        return NetWebSocketEvent::Binary {
+            base64: STANDARD.encode(bytes),
+        };
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => NetWebSocketEvent::Message { text },
+        Err(error) => NetWebSocketEvent::Error {
+            message: format!("WebSocket text is not UTF-8: {error}"),
+        },
+    }
+}
+
 /// Holds sockets for exactly one authenticated JavaScript engine.
 #[derive(Clone, Default)]
-pub(crate) struct WebSocketSession(Arc<Mutex<BTreeMap<String, Socket>>>);
+pub(crate) struct WebSocketSession(Arc<AsyncMutex<BTreeMap<String, Socket>>>);
 
 /// Owns one Host connection and the bounded events awaiting its consumer.
 struct Socket {
@@ -46,6 +62,7 @@ impl SocketState {
         }
         let size = match &event {
             NetWebSocketEvent::Message { text } => text.len(),
+            NetWebSocketEvent::Binary { base64 } => base64.len(),
             _ => 0,
         };
         if self.events.len() >= MAX_EVENTS || self.bytes + size > MAX_BYTES {
@@ -97,7 +114,7 @@ impl SharedToolExecutor for WebSocketToolExecutor {
                 let result = context
                     .host()
                     .webSocketSession
-                    .request(args.request, context)?;
+                    .request(args.request, &context.host().getContext()).await?;
                 Ok(ToolResultData::WebSocketResultData(result))
             },
         ))
@@ -105,15 +122,21 @@ impl SharedToolExecutor for WebSocketToolExecutor {
 }
 
 impl WebSocketSession {
-    /// Opens, reads, writes or disposes one engine-local socket handle.
-    fn request(
+    /// Serializes engine-owned socket operations without blocking tasks waiting for the registry.
+    async fn request(
         &self,
         request: NetWebSocketRequest,
-        context: &ToolInvocationContext,
+        context: &operit_host_api::HostManager::HostManager,
     ) -> Result<WebSocketResultData, String> {
-        let mut sockets = self.0.lock().map_err(|error| error.to_string())?;
+        let mut sockets = self.0.lock().await;
+        let binary = matches!(&request, NetWebSocketRequest::OpenBinary { .. });
+        let sendBinary = matches!(&request, NetWebSocketRequest::SendBinary { .. });
         match request {
             NetWebSocketRequest::Open {
+                url,
+                connect_timeout_seconds,
+            }
+            | NetWebSocketRequest::OpenBinary {
                 url,
                 connect_timeout_seconds,
             } => {
@@ -129,10 +152,7 @@ impl WebSocketSession {
                 if sockets.len() >= MAX_SOCKETS {
                     return Err("WebSocket engine connection limit exceeded".into());
                 }
-                let host = context
-                    .host()
-                    .getContext()
-                    .webSocketHost
+                let host = context.webSocketHost.clone()
                     .ok_or("WebSocketHost is not registered")?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let state = Arc::new(Mutex::new(SocketState::default()));
@@ -156,12 +176,7 @@ impl WebSocketSession {
                             .push(NetWebSocketEvent::Opened);
                     }),
                     Arc::new(move |bytes| {
-                        let event = match String::from_utf8(bytes) {
-                            Ok(text) => NetWebSocketEvent::Message { text },
-                            Err(error) => NetWebSocketEvent::Error {
-                                message: format!("WebSocket text is not UTF-8: {error}"),
-                            },
-                        };
+                        let event = messageEvent(bytes, binary);
                         let mustClose = {
                             let mut state = messages.lock().expect("WebSocket state poisoned");
                             state.push(event);
@@ -208,10 +223,15 @@ impl WebSocketSession {
                 state.bytes = 0;
                 Ok(WebSocketResultData::Read { events })
             }
-            NetWebSocketRequest::Send { handle, text } => {
+            NetWebSocketRequest::Send { handle, text }
+            | NetWebSocketRequest::SendBinary { handle, base64: text } => {
                 if text.len() > MAX_BYTES {
-                    return Err("WebSocket message exceeds 4 MiB".into());
+                    return Err(if sendBinary { "WebSocket binary payload exceeds the encoded size limit" }
+                        else { "WebSocket message exceeds 4 MiB" }.into());
                 }
+                let bytes = if sendBinary {
+                    Some(STANDARD.decode(&text).map_err(|_| "Invalid WebSocket base64")?)
+                } else { None };
                 let socket = sockets
                     .get(&handle)
                     .ok_or("Unknown WebSocket handle for this engine")?;
@@ -223,10 +243,10 @@ impl WebSocketSession {
                 {
                     return Err("WebSocket is closed".into());
                 }
-                socket
-                    .host
-                    .sendWebSocketText(&socket.id, text)
-                    .map_err(|error| error.to_string())?;
+                match bytes {
+                    Some(bytes) => socket.host.sendWebSocketMessage(&socket.id, bytes),
+                    None => socket.host.sendWebSocketText(&socket.id, text),
+                }.map_err(|error| error.to_string())?;
                 Ok(WebSocketResultData::Send)
             }
             NetWebSocketRequest::Close { handle } => {
@@ -253,5 +273,61 @@ impl WebSocketSession {
                 Ok(WebSocketResultData::Close)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Contended socket requests yield, and cancelling a waiter leaves later requests usable.
+    #[tokio::test]
+    async fn session_contention_and_cancellation_do_not_block_requests() {
+        let session = WebSocketSession::default();
+        let context = operit_host_api::HostManager::HostManager::new();
+        let guard = session.0.lock().await;
+        let mut request = Box::pin(session.request(NetWebSocketRequest::Read { handle: "missing".into() }, &context));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(request);
+        drop(guard);
+        assert!(session.request(NetWebSocketRequest::Read { handle: "missing".into() }, &context).await.is_err());
+    }
+
+    #[test]
+    fn text_sockets_keep_the_original_message_contract() {
+        let event = messageEvent("文本".as_bytes().to_vec(), false);
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"type":"message","text":"文本"})
+        );
+        assert!(matches!(
+            messageEvent(vec![255], false),
+            NetWebSocketEvent::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn binary_sockets_expose_lossless_frames_and_share_receive_limits() {
+        let input = vec![0, 128, 255];
+        let request = serde_json::from_value::<NetWebSocketRequest>(
+            json!({"op":"send_binary","handle":"h","base64":"AID/"}),
+        )
+        .unwrap();
+        let NetWebSocketRequest::SendBinary { base64, .. } = request else {
+            panic!("expected a binary write")
+        };
+        assert_eq!(STANDARD.decode(base64).unwrap(), input);
+        assert_eq!(
+            serde_json::to_value(messageEvent(input, true)).unwrap(),
+            json!({"type":"binary","base64":"AID/"})
+        );
+        let mut state = SocketState::default();
+        state.push(messageEvent(vec![0; MAX_BYTES], true));
+        assert!(state.terminal);
+        assert!(matches!(
+            state.events.front(),
+            Some(NetWebSocketEvent::Error { .. })
+        ));
     }
 }

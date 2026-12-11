@@ -6,6 +6,12 @@ import 'package:flutter/material.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart'
     show MessagePartKind;
 import 'package:operit2/l10n/generated/app_localizations.dart';
+import 'package:operit_ui/operit_ui.dart'
+    show
+        OperitFontWeight,
+        resolveThemeBubbleMaxWidth,
+        themeBubbleAvatarGap,
+        themeBubbleAvatarSize;
 
 import '../../../../../common/ChatAvatarImage.dart';
 import '../../../../../common/markdown/MarkdownImageRenderer.dart';
@@ -27,11 +33,11 @@ class BubbleAiMessageComposable extends StatefulWidget {
     required this.message,
     required this.backgroundColor,
     required this.textColor,
-    this.transparentSurface = false,
+    this.surfaceStyle = ThemeSurfaceStyle.normal,
     this.bubbleImageStyle,
     this.bubbleRoundedCornersEnabled = true,
-    this.bubbleContentPaddingLeft = 12,
-    this.bubbleContentPaddingRight = 12,
+    this.bubbleContentPaddingLeft = 8,
+    this.bubbleContentPaddingRight = 8,
     this.avatarImagePath,
     this.initialThinkingExpanded = false,
     this.allowExpandedThinkingFullHeight = false,
@@ -48,7 +54,7 @@ class BubbleAiMessageComposable extends StatefulWidget {
   final ChatUiMessage message;
   final Color backgroundColor;
   final Color textColor;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final BubbleImageStyle? bubbleImageStyle;
   final bool bubbleRoundedCornersEnabled;
   final double bubbleContentPaddingLeft;
@@ -178,6 +184,7 @@ class _BubbleAiMessageComposableState extends State<BubbleAiMessageComposable> {
           child: StreamingStructuredMessageRenderer(
             parts: widget.message.parts,
             contentStream: widget.message.contentStream,
+            isComplete: widget.message.completedAt > 0,
             textColor: textColor,
             backgroundColor: backgroundColor,
             nodeGrouper: nodeGrouper,
@@ -214,7 +221,8 @@ class _BubbleAiMessageComposableState extends State<BubbleAiMessageComposable> {
             backgroundColor: backgroundColor,
             textColor: textColor,
             imageStyle: effectiveBubbleImageStyle,
-            transparentSurface: widget.transparentSurface,
+
+            surfaceStyle: widget.surfaceStyle,
             contentPadding: contentPadding,
             forceExpandedWidth: _shouldUseExpandedBubbleLayout(_rendererState),
             messageBody: messageBody,
@@ -239,7 +247,8 @@ class _BubbleAiMessageComposableState extends State<BubbleAiMessageComposable> {
             backgroundColor: backgroundColor,
             textColor: textColor,
             imageStyle: effectiveBubbleImageStyle,
-            transparentSurface: widget.transparentSurface,
+
+            surfaceStyle: widget.surfaceStyle,
             contentPadding: contentPadding,
             forceExpandedWidth: _shouldUseExpandedBubbleLayout(_rendererState),
             messageBody: messageBody,
@@ -340,7 +349,7 @@ class _WideAiBubbleLayout extends StatelessWidget {
     required this.backgroundColor,
     required this.textColor,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.forceExpandedWidth,
     required this.messageBody,
@@ -362,7 +371,7 @@ class _WideAiBubbleLayout extends StatelessWidget {
   final Color backgroundColor;
   final Color textColor;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final bool forceExpandedWidth;
   final Widget messageBody;
@@ -371,7 +380,7 @@ class _WideAiBubbleLayout extends StatelessWidget {
   Widget build(BuildContext context) {
     final headerVisible = bubbleShowAvatar || roleNameText.isNotEmpty;
     return Padding(
-      padding: EdgeInsets.fromLTRB(bubbleShowAvatar ? 0 : 8, 4, 0, 4),
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -387,7 +396,7 @@ class _WideAiBubbleLayout extends StatelessWidget {
                     onLongPress: onAvatarLongPress,
                     onTap: onIdentityTap,
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: themeBubbleAvatarGap),
                 ],
                 Flexible(
                   child: Column(
@@ -401,7 +410,7 @@ class _WideAiBubbleLayout extends StatelessWidget {
                             softWrap: true,
                             style: Theme.of(context).textTheme.titleSmall
                                 ?.copyWith(
-                                  fontWeight: FontWeight.w600,
+                                  fontWeight: OperitFontWeight.bold,
                                   color: Theme.of(
                                     context,
                                   ).colorScheme.onSurface,
@@ -417,24 +426,29 @@ class _WideAiBubbleLayout extends StatelessWidget {
           ],
           LayoutBuilder(
             builder: (context, constraints) {
+              final maxBubbleWidth = resolveThemeBubbleMaxWidth(
+                constraints.maxWidth,
+                wideLayout: true,
+              );
               if (imageMarkdown != null) {
                 return _AiImageOnlyBubble(
                   imageMarkdown: imageMarkdown!,
                   textColor: textColor,
                   enablePreview: enableImagePreview,
-                  maxWidth: constraints.maxWidth,
+                  maxWidth: maxBubbleWidth,
                 );
               }
               return ConstrainedBox(
                 constraints: BoxConstraints(
-                  maxWidth: constraints.maxWidth,
+                  maxWidth: maxBubbleWidth,
                   minHeight: 44,
                 ),
                 child: _AiBubbleBody(
                   backgroundColor: backgroundColor,
                   bubbleShape: bubbleShape,
                   imageStyle: imageStyle,
-                  transparentSurface: transparentSurface,
+
+                  surfaceStyle: surfaceStyle,
                   contentPadding: contentPadding,
                   forceExpandedWidth: forceExpandedWidth,
                   messageBody: messageBody,
@@ -474,7 +488,7 @@ class _NormalAiBubbleLayout extends StatelessWidget {
     required this.backgroundColor,
     required this.textColor,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.forceExpandedWidth,
     required this.messageBody,
@@ -495,7 +509,7 @@ class _NormalAiBubbleLayout extends StatelessWidget {
   final Color backgroundColor;
   final Color textColor;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final bool forceExpandedWidth;
   final Widget messageBody;
@@ -516,17 +530,20 @@ class _NormalAiBubbleLayout extends StatelessWidget {
               onLongPress: onAvatarLongPress,
               onTap: onIdentityTap,
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: themeBubbleAvatarGap),
           ],
           Expanded(
             child: Padding(
-              padding: EdgeInsets.only(left: bubbleShowAvatar ? 0 : 8),
+              padding: EdgeInsets.zero,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      final maxBubbleWidth = constraints.maxWidth * 0.85;
+                      final maxBubbleWidth = resolveThemeBubbleMaxWidth(
+                        constraints.maxWidth,
+                        wideLayout: false,
+                      );
                       if (imageMarkdown != null) {
                         return _AiImageOnlyBubble(
                           imageMarkdown: imageMarkdown!,
@@ -546,7 +563,8 @@ class _NormalAiBubbleLayout extends StatelessWidget {
                             backgroundColor: backgroundColor,
                             bubbleShape: bubbleShape,
                             imageStyle: imageStyle,
-                            transparentSurface: transparentSurface,
+
+                            surfaceStyle: surfaceStyle,
                             contentPadding: contentPadding,
                             forceExpandedWidth: forceExpandedWidth,
                             messageBody: messageBody,
@@ -582,7 +600,7 @@ class _AiBubbleBody extends StatelessWidget {
     required this.backgroundColor,
     required this.bubbleShape,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.forceExpandedWidth,
     required this.messageBody,
@@ -591,7 +609,7 @@ class _AiBubbleBody extends StatelessWidget {
   final Color backgroundColor;
   final BorderRadius bubbleShape;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final bool forceExpandedWidth;
   final Widget messageBody;
@@ -611,7 +629,8 @@ class _AiBubbleBody extends StatelessWidget {
       color: backgroundColor,
       borderRadius: bubbleShape,
       imageStyle: imageStyle,
-      transparentSurface: transparentSurface,
+
+      surfaceStyle: surfaceStyle,
       child: body,
     );
   }
@@ -638,7 +657,6 @@ class _AiImageOnlyBubble extends StatelessWidget {
       child: MarkdownImageRenderer(
         imageMarkdown: imageMarkdown,
         textColor: textColor,
-        maxImageHeight: 320,
         enablePreview: enablePreview,
       ),
     );
@@ -668,8 +686,8 @@ class _MessageAvatar extends StatelessWidget {
       onLongPress: onLongPress,
       onTap: onTap,
       child: Container(
-        width: 32,
-        height: 32,
+        width: themeBubbleAvatarSize,
+        height: themeBubbleAvatarSize,
         decoration: BoxDecoration(
           shape: square ? BoxShape.rectangle : BoxShape.circle,
           borderRadius: square ? BorderRadius.circular(cornerRadius) : null,

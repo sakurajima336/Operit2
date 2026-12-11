@@ -47,7 +47,6 @@ struct GateTestApplicationClient {
     control: operit_store::NetworkControlStore::NetworkControlStore,
     storage: Arc<dyn operit_host_api::RuntimeStorageHost>,
     pendingFailure: Arc<std::sync::atomic::AtomicBool>,
-    consistencyVersion: Option<u64>,
 }
 
 impl GateTestApplicationClient {
@@ -66,7 +65,7 @@ impl GateTestApplicationClient {
     /// Uses the production boundary for both probe and final receipt acknowledgements.
     fn gateSummary(&self) -> Result<String,String> {
         operit_store::SyncOperationStore::SyncOperationStore::new(self.storage.clone(),operit_util::RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH)
-            .synchronizationSummary().map_err(|e|e.to_string())
+            .synchronizationSummary(Ok(operit_store::SyncOperationStore::SyncClock::empty())).map_err(|e|e.to_string())
     }
 
     /// Returns exact receipt intervals for the gate fixture.
@@ -89,14 +88,13 @@ impl operit_link::CoreLinkSharedClient for GateTestApplicationClient {
                 )
                 .map_err(|error| error.to_string()),
                 "syncClock" => operit_link::toCoreValue(
-                    serde_json::json!({"ranges":self.gateClock()?.ranges, "protocolVersion":1, "consistencyVersion":self.consistencyVersion, "stateSummary":format!("digest:{}",self.gateSummary()?), "pending":0, "pendingBlobs":[], "errors":self.gateErrors()}),
+                    serde_json::json!({"ranges":self.gateClock()?.ranges, "stateSummary":format!("digest:{}",self.gateSummary()?), "pending":0, "pendingBlobs":[], "errors":self.gateErrors()}),
                 )
                 .map_err(|error| error.to_string()),
                 "syncConsistency" => operit_link::toCoreValue(
                     serde_json::json!({"manifests":[], "errors":self.gateErrors(), "pendingOwners":[], "boundary":operit_store::Transaction::digest(&self.gateClock()?)?}),
                 ).map_err(|error| error.to_string()),
                 "syncClockDigest" => operit_link::toCoreValue(serde_json::json!({
-                    "protocolVersion": 1,
                     "digest": self.gateSummary()?,
                 }))
                 .map_err(|error| error.to_string()),
@@ -201,7 +199,6 @@ pub(super) fn installControlSyncTestApplication(router: &mut CoreNodeRouter) {
         control,
         storage: router.localCore.runtimeStorageHost(),
         pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        consistencyVersion: Some(7),
     }));
 }
 
@@ -230,7 +227,6 @@ fn gateMesh(
                 control,
                 storage: router.localCore.runtimeStorageHost(),
                 pendingFailure: pendingFailure.clone(),
-                consistencyVersion: Some(7),
             }));
         } else {
             installControlSyncTestApplication(router);
@@ -369,37 +365,19 @@ async fn idle_cycles_probe_clocks_without_repeating_full_exchanges() {
     );
 }
 
-/// Unsupported peers must upgrade before receiving initialization transactions.
+/// Admitted peers exchange and verify contents without a separate receipt protocol.
 #[tokio::test]
-async fn a_peer_without_consistency_support_cannot_complete_until_upgraded() {
+async fn the_unified_protocol_admits_receipts_without_secondary_versions() {
     let _guard = routeTestGlobalLock().lock().await;
     installTestRuntimeScheduler();
-    let (mut routers, _access, peers, _) = gateMesh("sync-old-consistency");
-    let control = routers[0].networkControlStore.clone();
-    let storage = routers[0].localCore.runtimeStorageHost();
-    routers[0].installTestApplicationClient(Arc::new(GateTestApplicationClient {
-        control, storage,
-        pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        consistencyVersion: None,
-    }));
-    peers[1].link(&routers[0]);
+    let (routers, _access, peers, _) = gateMesh("sync-unified-protocol");
     let observer = idleObserver(&routers[1]);
-    let error = observer.synchronizeOnce().await.unwrap_err();
-    assert!(error.contains("compatible version is required"), "{error}");
-    assert_eq!(synchronizedMethodCount(&peers[1], "syncApplyOperations"), 0);
-    assert_eq!(synchronizedMethodCount(&peers[1], "syncConsistency"), 0);
-    assert!(!observer.progressFlow().value().is_empty());
-    peers[1].disconnectPeer(&routers[0].localNodeId()).await.unwrap();
-    observer.synchronizeOnce().await.unwrap();
-    assert!(observer.progressFlow().value().is_empty(), "offline peers must not leave stale errors visible");
-    installControlSyncTestApplication(&mut routers[0]);
-    peers[1].link(&routers[0]);
-    observer.testExpirePeerSyncBackoff(&routers[0].localNodeId());
     observer.synchronizeOnce().await.unwrap();
     assert!(
         synchronizedMethodCount(&peers[1], "syncConsistency") > 0,
-        "upgraded peers must verify contents before the round completes"
+        "unified protocol admission must still require content verification"
     );
+    assert!(observer.progressFlow().value().is_empty());
 }
 
 /// Verifies a failed pass arms the exponential backoff: the immediate retry is
@@ -557,7 +535,6 @@ async fn preference_edits_reopen_a_settled_storage_provider_gate() {
                 control: router.networkControlStore.clone(),
                 storage: router.localCore.runtimeStorageHost(),
                 pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                consistencyVersion: Some(7),
             }
             .gateClock()
             .unwrap()
@@ -619,7 +596,6 @@ async fn preference_edits_reopen_a_settled_storage_provider_gate() {
                 control: router.networkControlStore.clone(),
                 storage: router.localCore.runtimeStorageHost(),
                 pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                consistencyVersion: Some(7),
             }
             .gateClock()
             .unwrap(),
@@ -758,6 +734,14 @@ struct CorrectionRaceApplication {
 impl operit_link::CoreLinkSharedClient for CorrectionRaceApplication {
     async fn call(&self, request: operit_link::CoreCallRequest) -> operit_link::CoreCallResponse {
         let result = match request.methodName.as_str() {
+            "syncClock" if self.fault == "metadata-relay" => {
+                operit_link::toCoreValue(serde_json::json!({
+                    "ranges": self.inner.gateClock().unwrap().ranges,
+                    "stateSummary": format!("digest:{}", self.inner.gateSummary().unwrap()),
+                    "pending": 0, "errors": [],
+                    "pendingBlobs": [{"contentHash": "a".repeat(64), "size": 1}],
+                })).map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))
+            }
             "syncConsistency" => {
                 let mut snapshot = self.snapshot.lock().unwrap();
                 let report = self.reports.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -765,14 +749,25 @@ impl operit_link::CoreLinkSharedClient for CorrectionRaceApplication {
                 if self.fault == "new-write" && report == 0 && snapshot.node == "z" {
                     self.inner.control.updatePolicy("async-boundary".into(), "new".into()).unwrap();
                 }
-                let content = operit_store::sync::SqlChatSyncStore::SqlChatSyncStore::snapshotContentDigest(&snapshot).unwrap();
-                let manifest = snapshot.manifest_with_digest(content).unwrap();
+                let content = operit_store::sync::SqlChatSyncStore::SqlChatSyncStore::snapshotContentSummary(&snapshot).unwrap();
+                let manifest = snapshot.manifest_with_content(content).unwrap();
                 let pending = self.fault == "pending" && self.faultPending.load(std::sync::atomic::Ordering::SeqCst);
                 operit_link::toCoreValue(serde_json::json!({"manifests":[manifest],"pendingOwners":if pending {vec![snapshot.data.owner.path.clone()]} else {vec![]},"errors":[],"boundary":operit_store::Transaction::digest(&self.inner.gateClock().unwrap()).unwrap()}))
                     .map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))
             }
             "syncOperationsSince" if self.fault == "incremental" && self.faultPending.swap(false, std::sync::atomic::Ordering::SeqCst) => {
                 Err(operit_link::CoreLinkError::internal("invalid incremental payload"))
+            }
+            "syncOperationsSince" if self.fault == "hydrate" && self.faultPending.load(std::sync::atomic::Ordering::SeqCst) => {
+                let path = self.snapshot.lock().unwrap().data.owner.path.clone();
+                operit_link::toCoreValue(serde_json::json!({"owners":{"broken:1":path},"errors":[],"operations":[{
+                    "opId":"broken:1","originDeviceId":"broken","sequence":1,"domain":"chat","entityType":"message","entityId":"chat",
+                    "operation":"upsert","semantics":"transaction","payload":{},"createdAt":1,"schemaVersion":1}]}))
+                    .map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))
+            }
+            "syncApplyOperations" if self.fault == "hydrate" && self.faultPending.load(std::sync::atomic::Ordering::SeqCst) => {
+                operit_link::toCoreValue(serde_json::json!({"failedOperationIds":["broken:1"],"errors":["transaction blob is missing"]}))
+                    .map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))
             }
             "syncReadSnapshot" | "syncReadCoverage" if request.methodName == self.fault && self.faultPending.swap(false, std::sync::atomic::Ordering::SeqCst) => {
                 Err(operit_link::CoreLinkError::internal("Snapshot changed; synchronize again"))
@@ -787,17 +782,19 @@ impl operit_link::CoreLinkSharedClient for CorrectionRaceApplication {
             }
             "syncBlobExists" => {
                 let args: serde_json::Value = operit_link::fromCoreValue(request.args).unwrap();
-                operit_link::toCoreValue(vec![Ok::<_,String>(true);args["references"].as_array().unwrap().len()])
+                operit_link::toCoreValue(vec![Ok::<_,String>(self.fault != "metadata-relay");args["references"].as_array().unwrap().len()])
             }
                 .map_err(|error| operit_link::CoreLinkError::internal(error.to_string())),
             "syncRepairSnapshot" => {
                 let args: serde_json::Value = operit_link::fromCoreValue(request.args).unwrap();
                 let mut snapshot = self.snapshot.lock().unwrap();
                 let applied = args["expected"] == snapshot.token().unwrap()
+                    && !(self.fault == "repeated-writes" && self.reports.load(std::sync::atomic::Ordering::SeqCst) <= 4)
                     && !(self.fault == "syncRepairSnapshot" && self.faultPending.swap(false, std::sync::atomic::Ordering::SeqCst));
                 if applied {
                     snapshot.data = self.authority.lock().unwrap().data.clone();
-                    if self.fault == "pending" { self.faultPending.store(false, std::sync::atomic::Ordering::SeqCst); }
+                    if self.fault == "hydrate" { assert_eq!(args["reference"]["skipped"], serde_json::json!(["broken:1"])); }
+                    if matches!(self.fault, "pending" | "hydrate") { self.faultPending.store(false, std::sync::atomic::Ordering::SeqCst); }
                 }
                 operit_link::toCoreValue(applied).map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))
             },
@@ -826,24 +823,28 @@ impl operit_link::CoreLinkSharedClient for CorrectionRaceApplication {
 
 #[tokio::test]
 async fn snapshot_changes_finish_in_the_same_pass_and_storage_errors_do_not_retry() {
-    use operit_store::Transaction::{Backend, Data, Owner, Snapshot};
+    use operit_store::Transaction::{Backend, Data, Owner, Revision, Snapshot};
     let _guard = routeTestGlobalLock().lock().await;
     installTestRuntimeScheduler();
-    for fault in ["syncReadSnapshot", "syncReadCoverage", "manifest", "syncRepairSnapshot", "incremental", "pending", "storage"] {
+    for fault in ["syncReadSnapshot", "syncReadCoverage", "manifest", "syncRepairSnapshot", "repeated-writes", "incremental", "hydrate", "pending", "storage", "larger-older"] {
         let (mut routers, _access, peers, _) = gateMesh(&format!("sync-quiet-{fault}"));
         let snapshots = ["z", "a"].map(|node| {
             let mut data = Data::empty(Owner { backend: Backend::Sql,
                 path: operit_util::RuntimeStorageLayout::SQLITE_DATABASE_PATH.into(), format: 1, layout: 1 });
-            data.values.insert("record".into(), serde_json::json!({"columns":["value"],"rows":[[{"Text":node}]]}));
+            data.values.insert("record".into(), serde_json::json!({"columns":["value"],"rows":[[{"Text":if fault == "hydrate" {"same"} else {node}}]]}));
+            if fault == "larger-older" {
+                if node == "a" { data.values.get_mut("record").unwrap()["rows"].as_array_mut().unwrap().push(serde_json::json!([{"Text":"phone-history"}])); }
+                data.revision = Some(Revision { createdAt: if node == "a" {10} else {999}, originDeviceId: node.into(), sequence: 1 });
+            }
             Arc::new(StdMutex::new(Snapshot { damage: None, node: node.into(), data, covered: BTreeSet::new(), generation: 0 }))
         });
         for (index, router) in routers.iter_mut().enumerate() {
             router.installTestApplicationClient(Arc::new(CorrectionRaceApplication {
                 inner: GateTestApplicationClient { control: router.networkControlStore.clone(),
                 storage: router.localCore.runtimeStorageHost(),
-                    pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)), consistencyVersion: Some(7) },
+                    pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)) },
                 snapshot: snapshots[index].clone(), fault, reports: std::sync::atomic::AtomicUsize::new(0),
-                authority: Arc::new(StdMutex::new(snapshots[0].lock().unwrap().clone())), faultPending: std::sync::atomic::AtomicBool::new(true),
+                authority: Arc::new(StdMutex::new(snapshots[usize::from(fault == "larger-older")].lock().unwrap().clone())), faultPending: std::sync::atomic::AtomicBool::new(true),
             }));
         }
         peers[1].link(&routers[0]);
@@ -859,6 +860,10 @@ async fn snapshot_changes_finish_in_the_same_pass_and_storage_errors_do_not_retr
             continue;
         }
         assert!(result.is_ok(), "{fault}: {result:?}");
+        if fault == "larger-older" {
+            assert_eq!(synchronizedMethodCount(&peers[1], "syncReadSnapshot"), 0, "the newer, smaller remote file must not be exported as authority");
+            assert!(synchronizedMethodCount(&peers[1], "syncReadCoverage") > 0, "only its covered history is imported");
+        }
         assert!(observer.progressFlow().value().is_empty(), "a snapshot race must stay quiet: {fault}");
         let before = synchronizedMethodCount(&peers[1], "syncConsistency");
         assert_eq!(snapshots[0].lock().unwrap().data, snapshots[1].lock().unwrap().data);
@@ -866,6 +871,41 @@ async fn snapshot_changes_finish_in_the_same_pass_and_storage_errors_do_not_retr
         assert_eq!(synchronizedMethodCount(&peers[1], "syncConsistency"), before, "a completed correction must idle: {fault}");
         assert!(observer.progressFlow().value().is_empty(), "{fault}");
     }
+}
+
+/// A metadata relay can settle its exchange while another Space member holds the requested body.
+#[tokio::test]
+async fn metadata_relays_do_not_claim_missing_bodies_or_repeat_business_exchange() {
+    use operit_store::Transaction::{Backend, Data, Owner, Snapshot};
+    let _guard = routeTestGlobalLock().lock().await;
+    installTestRuntimeScheduler();
+    let (mut routers, access, peers, _) = gateMesh("sync-body-relay");
+    for router in &mut routers {
+        let snapshot = Snapshot { damage: None, node: router.localNodeId(),
+            data: Data::empty(Owner { backend: Backend::DataStore, path: "files.preferences.json".into(), format: 1, layout: 1 }),
+            covered: BTreeSet::new(), generation: 0 };
+        router.installTestApplicationClient(Arc::new(CorrectionRaceApplication {
+            inner: GateTestApplicationClient { control: router.networkControlStore.clone(),
+                storage: router.localCore.runtimeStorageHost(), pendingFailure: Arc::new(false.into()) },
+            snapshot: Arc::new(StdMutex::new(snapshot.clone())), authority: Arc::new(StdMutex::new(snapshot)),
+            fault: "metadata-relay", reports: 0.into(), faultPending: false.into(),
+        }));
+    }
+    peers[0].link(&routers[1]);
+    peers[1].link(&routers[0]);
+    let workers = routers.iter().map(idleObserver).collect::<Vec<_>>();
+    for worker in &workers { worker.synchronizeOnce().await.unwrap(); }
+    let before = fullPassMarkers(&peers[1]);
+    assert!(before > 0);
+    for _ in 0..2 {
+        for worker in &workers { worker.synchronizeOnce().await.unwrap(); }
+    }
+    assert_eq!(fullPassMarkers(&peers[1]), before);
+    assert!(workers.iter().all(|worker| worker.progressFlow().value().is_empty()));
+    access[0].updateDeviceSpacePolicy("sync.body_relay".into(), "edit".into()).unwrap();
+    workers[1].synchronizeOnce().await.unwrap();
+    assert!(fullPassMarkers(&peers[1]) > before);
+    assert!(workers[1].progressFlow().value().is_empty());
 }
 
 
@@ -895,7 +935,7 @@ async fn metadata_differences_and_new_incremental_writes_never_start_a_full_tran
             router.installTestApplicationClient(Arc::new(CorrectionRaceApplication {
                 inner: GateTestApplicationClient { control: router.networkControlStore.clone(),
                 storage: router.localCore.runtimeStorageHost(),
-                    pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)), consistencyVersion: Some(7) },
+                    pendingFailure: Arc::new(std::sync::atomic::AtomicBool::new(false)) },
                 snapshot: snapshots[index].clone(),
                 fault: if scenario == "new-write" { "new-write" } else { "" },
                 reports: std::sync::atomic::AtomicUsize::new(0),

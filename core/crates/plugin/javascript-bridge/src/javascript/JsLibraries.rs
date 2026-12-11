@@ -461,8 +461,9 @@ fn assembleRuntimeBootstrapScript() -> String {
             return __operitNativeCompileModuleFactory(__operitNativePrepareJavaScript(source));
         }}
 
-        function __operitGetFactory(kind, identity, source, composeCompilation) {{
-            var key = __operitBuildFactoryKey(kind, identity, source) + ":compose=" + composeCompilation;
+        /** Keeps shared compiler identities stable and realm-local source revisions distinct. */
+        function __operitGetFactory(kind, identity, source, composeCompilation, sourceIdentity) {{
+            var key = __operitBuildFactoryKey(kind, identity, source) + ":compose=" + composeCompilation + ':source=' + sourceIdentity;
             var cache = __operitGetFactoryCache();
             if (typeof cache[key] === 'function') {{
                 return cache[key];
@@ -522,6 +523,8 @@ fn assembleRuntimeBootstrapScript() -> String {
                 return;
             }}
             var callState = registerCallSession(callId, params, toolPkgContext);
+            params = callState.arguments;
+            delete callState.arguments;
             callState.previousCallId = previousCallId;
             callState.previousCallRuntime = previousCallRuntime;
             globalThis.__operitCurrentCallId = callId;
@@ -585,9 +588,10 @@ fn assembleRuntimeBootstrapScript() -> String {
                 __operitNativeLogJsExecutionTrace(
                     callId,
                     'function=' + callState.lastExecFunction +
-                        ' package=' + __operitText(params && (params.__operit_ui_package_name || params.toolPkgId || params.__operit_package_name)) +
-                        ' screen=' + __operitText(params && params.__operit_script_screen) +
-                        ' context=' + __operitText(params && params.__operit_execution_context_key)
+                        ' package=' + __operitText(readCallValue('__operit_ui_package_name', '') || readCallValue('toolPkgId', '') || readCallValue('__operit_package_name', '')) +
+                        ' screen=' + __operitText(readCallValue('__operit_script_screen', '')) +
+                        ' context=' + __operitText(toolPkgContext && toolPkgContext.contextKey) +
+                        ' session=' + __operitText(params && params.__operit_compose_session_id)
                 );
             }}
             function markRequire(request, fromPath, resolvedPath) {{
@@ -895,7 +899,7 @@ fn assembleRuntimeBootstrapScript() -> String {
                     moduleCache[mainModuleKey] = module;
                     exports = module.exports;
                     markStage('compile_main_script');
-                    var mainFactory = __operitGetFactory('main', packageTarget + ':' + screenPath + ':' + sourceId, scriptText, structuredResult);
+                    var mainFactory = __operitGetFactory('main', packageTarget + ':' + screenPath + ':main', scriptText, structuredResult, sourceId);
                     markStage('execute_main_script');
                     var previousActiveModule = globalThis.__operitActiveModule;
                     globalThis.__operitActiveModule = module;
@@ -988,7 +992,7 @@ fn assembleRuntimeBootstrapScript() -> String {
         loadPluginConfigJs(),
         loadRuntimeContextJs(),
         buildLazyLibraryBootstrapScript(),
-        format!("{}\n{}\n__operitInstallV1Runtime(globalThis);", include_str!("../../../sdk/src/js_sdk/toolpkg_route_runtime.js"),
+        format!("{}\n{}\n__operitInstallV1Runtime(globalThis);\n__operitInstallComposeWebViewCompatibility(globalThis);", include_str!("../../../sdk/src/js_sdk/toolpkg_route_runtime.js"),
             JsExecutionScriptBuilder::buildExecutionRuntimeBridgeScript())
     );
     let compiled = crate::javascript::JsAsyncCompiler::compile(&source)

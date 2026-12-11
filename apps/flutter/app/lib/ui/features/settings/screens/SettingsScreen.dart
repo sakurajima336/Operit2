@@ -1,6 +1,7 @@
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart';
 
 import '../../../../l10n/generated/app_localizations.dart';
 import '../../../main/MainLayoutController.dart';
@@ -99,7 +100,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         themeSnapshot.useBackgroundImage &&
         themeSnapshot.backgroundImageUri != null &&
         themeSnapshot.backgroundImageUri!.isNotEmpty;
-    final transparentSurface = themeSnapshot.transparentSurfaceEnabled;
+    final transparentSurface =
+        (themeSnapshot.surfaceStyleFor(ThemeSurfaceRegion.panel) !=
+        ThemeSurfaceStyle.normal);
     final sidebarColor = backgroundVisible
         ? colorScheme.surface.withValues(alpha: 0.72)
         : transparentSurface
@@ -161,9 +164,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// Switches panes and removes report actions before the old pane animates out.
   void _selectWideCategory(SettingsCategory category) {
     if (_wideSelectedCategory == category) {
       return;
+    }
+    if (_isCurrentMainScreen &&
+        _wideSelectedCategory == SettingsCategory.usage) {
+      _topBarController?.clearActions();
     }
     setState(() {
       _wideSelectedCategory = category;
@@ -210,7 +218,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           overflow: TextOverflow.ellipsis,
           style: Theme.of(context).textTheme.titleSmall?.copyWith(
             color: Theme.of(context).colorScheme.onSurface,
-            fontWeight: FontWeight.w600,
+            fontWeight: OperitFontWeight.bold,
           ),
         ),
       ),

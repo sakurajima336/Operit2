@@ -26,6 +26,7 @@ void main() {
           'workspaceRoot': '/workspaces',
         };
       }
+      if (call.method == 'localRuntimeStoragePaths') return call.arguments;
       throw StateError('Unexpected host method: ${call.method}');
     });
   });
@@ -133,13 +134,64 @@ void main() {
     }
   });
 
+  testWidgets('picking the runtime directory leaves the workspace unchanged', (
+    tester,
+  ) async {
+    OperitFolderAccessPlatform.instance = _FolderAccess(() async => '/runtime/.');
+    final l10n = await _pumpStoragePage(tester);
+
+    await tester.tap(find.byTooltip('选择工作区目录'));
+    await tester.pumpAndSettle();
+
+    expect(find.text(l10n.storageDirectoriesMustDiffer), findsOneWidget);
+    expect(
+      tester.widget<TextField>(_pathField('工作区目录')).controller!.text,
+      '/workspaces',
+    );
+  });
+
+  testWidgets('manually entered duplicate roots are rejected on confirmation', (
+    tester,
+  ) async {
+    final l10n = await _pumpStoragePage(tester);
+
+    await tester.enterText(_pathField('工作区目录'), '/runtime');
+    await tester.tap(find.text(l10n.onboardingConfirm));
+    await tester.pumpAndSettle();
+
+    expect(find.text(l10n.storageDirectoriesMustDiffer), findsOneWidget);
+    expect(find.byTooltip('选择工作区目录'), findsOneWidget);
+  });
+
+  test('different paths to the same native directory are rejected', () async {
+    messenger.setMockMethodCallHandler(runtimeChannel, (call) async {
+      return <String, Object?>{
+        'runtimeRoot': '/runtime',
+        'workspaceRoot': '/alias',
+        'sameDirectory': true,
+      };
+    });
+
+    await expectLater(
+      RuntimeBootstrapManager.instance.localRuntimeStoragePathsForRoots(
+        '/runtime',
+        '/alias',
+      ),
+      throwsA(isA<SameStorageDirectoryException>()),
+    );
+  });
+
   testWidgets('a new identity skips path selection when roots are mounted', (
     tester,
   ) async {
+    var storedConfig = LocalRuntimeStorageConfig.platformDefault();
     messenger.setMockMethodCallHandler(runtimeChannel, (call) async {
       switch (call.method) {
         case 'runtimeBootstrapRead':
-          return jsonEncode(<String, Object?>{'ok': true, 'value': null});
+          return jsonEncode(<String, Object?>{
+            'ok': true,
+            'value': jsonEncode(storedConfig.toJson()),
+          });
         case 'runtimeBootstrapWrite':
           return jsonEncode(<String, Object?>{'ok': true});
         case 'localRuntimeStoragePaths':
@@ -153,14 +205,20 @@ void main() {
       }
     });
     addTearDown(() async {
-      await RuntimeBootstrapManager.instance.initialize();
+      storedConfig = LocalRuntimeStorageConfig.platformDefault();
+      await RuntimeBootstrapManager.instance.initializeForDetachedWindow();
     });
 
     await ClientLogger.initialize();
     final manager = RuntimeBootstrapManager.instance;
-    await manager.initialize();
+    await manager.initializeForDetachedWindow();
     final decision = await const OnboardingStartupRouteStrategy().resolve();
-    await manager.confirmLocalRuntimeStorage('/runtime', '/workspaces');
+    storedConfig = storedConfig.copyWith(
+      confirmed: true,
+      runtimeRoot: '/runtime',
+      workspaceRoot: '/workspaces',
+    );
+    await manager.initializeForDetachedWindow();
     await tester.pumpWidget(
       MaterialApp(
         locale: const Locale('zh'),

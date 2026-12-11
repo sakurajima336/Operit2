@@ -16,6 +16,7 @@ import 'common/weak_reference_utils.dart';
 import 'common/web_kit.g.dart';
 import 'common/webkit_constants.dart';
 import 'webkit_ssl_auth_error.dart';
+import 'webkit_download_bridge.dart';
 
 /// Media types that can require a user gesture to begin playing.
 ///
@@ -283,7 +284,7 @@ class WebKitWebViewController extends PlatformWebViewController {
           },
       runJavaScriptTextInputPanel:
           (_, __, String prompt, String? defaultText, WKFrameInfo frame) async {
-            final Future<String> Function(
+            final Future<String?> Function(
               JavaScriptTextInputDialogRequest request,
             )?
             callback = weakThis.target?._onJavaScriptTextInputDialog;
@@ -293,7 +294,7 @@ class WebKitWebViewController extends PlatformWebViewController {
                 url: await frame.request?.getUrl() ?? '',
                 defaultText: defaultText,
               );
-              final String result = await callback.call(request);
+              final String? result = await callback.call(request);
               return result;
             }
 
@@ -376,7 +377,7 @@ class WebKitWebViewController extends PlatformWebViewController {
   _onJavaScriptAlertDialog;
   Future<bool> Function(JavaScriptConfirmDialogRequest request)?
   _onJavaScriptConfirmDialog;
-  Future<String> Function(JavaScriptTextInputDialogRequest request)?
+  Future<String?> Function(JavaScriptTextInputDialogRequest request)?
   _onJavaScriptTextInputDialog;
 
   void Function(ScrollPositionChange scrollPositionChange)?
@@ -394,6 +395,20 @@ class WebKitWebViewController extends PlatformWebViewController {
   /// `FLTWebViewFlutterPlugin:webViewForIdentifier:withPluginRegistry`.
   int get webViewIdentifier =>
       PigeonInstanceManager.instance.getIdentifier(_webView.nativeWebView)!;
+
+  /// Registers native download delivery before the first navigation.
+  @override
+  Future<void> setOnDownloadEvent(
+    void Function(WebViewDownloadEvent)? callback,
+  ) async {
+    await super.setOnDownloadEvent(callback);
+    if (callback != null)
+      WebKitDownloadBridge.attach(webViewIdentifier, callback);
+  }
+
+  /// Cancels engine downloads when their browser session closes.
+  @override
+  Future<void> dispose() => WebKitDownloadBridge.detach(webViewIdentifier);
 
   /// Whether horizontal swipe gestures trigger page navigation.
   Future<void> setAllowsBackForwardNavigationGestures(bool enabled) {
@@ -613,19 +628,7 @@ class WebKitWebViewController extends PlatformWebViewController {
 
   @override
   Future<void> runJavaScript(String javaScript) async {
-    try {
-      await _webView.evaluateJavaScript(javaScript);
-    } on PlatformException catch (exception) {
-      // WebKit will throw an error when the type of the evaluated value is
-      // unsupported. This also goes for `null` and `undefined` on iOS 14+. For
-      // example, when running a void function. For ease of use, this specific
-      // error is ignored when no return value is expected.
-      final Object? details = exception.details;
-      if (details is! NSError ||
-          details.code != WKErrorCode.javaScriptResultTypeIsUnsupported) {
-        rethrow;
-      }
-    }
+    await _webView.evaluateJavaScript(javaScript);
   }
 
   @override
@@ -977,11 +980,12 @@ class WebKitWebViewController extends PlatformWebViewController {
 
   @override
   Future<void> setOnJavaScriptTextInputDialog(
-    Future<String> Function(JavaScriptTextInputDialogRequest request)
+    Future<String?> Function(JavaScriptTextInputDialogRequest request)
     onJavaScriptTextInputDialog,
   ) async {
     _onJavaScriptTextInputDialog = onJavaScriptTextInputDialog;
   }
+
 
   // WKWebView does not support removing a single user script, so all user
   // scripts and all message handlers are removed instead. And the JavaScript

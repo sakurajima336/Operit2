@@ -43,6 +43,23 @@ Return `null` or `undefined` to contribute nothing.
 These hooks modify model-facing content. They do not provide a generic display
 transformation or a message persistence interceptor.
 
+## Request parameters
+
+Finalization hooks (`before_finalize_prompt`, `before_send_to_model`) receive
+the request's model parameters in the event's `modelParameters` array. An
+object result may return the complete edited list as `modelParams`; the rebuilt
+parameters replace the request's parameters for this send and every later tool
+round in the same turn. Copy the received entries and edit their fields instead
+of building new objects so provider metadata survives the round trip; a missing
+or malformed entry fails the send instead of being silently dropped.
+
+`modelParams` is accepted only from finalization results. History, input and
+composition hooks that return it contribute nothing, so a returned parameter
+change always matches what the model actually receives.
+
+Estimate finalizers may also return `modelParams` for symmetry with a real
+send, but parameters do not change the token estimate itself.
+
 ## Summary generation
 
 `registerSummaryGenerateHook` runs at:
@@ -54,6 +71,15 @@ transformation or a message persistence interceptor.
 The payload includes `chatId`, `chatHistory`, `preparedHistory`, `systemPrompt`,
 `summaryPrompt`, `summaryResult`, `previousSummary`, model parameters and metadata.
 The histories retain turn kinds, tool identities and metadata.
+
+`metadata` carries context across stages. When compaction fired because the
+conversation reached the configured window threshold, `metadata.trigger`
+records that decision: `currentTokens`, `maxTokens`, `tokenUsageThreshold`,
+`usageRatio` (`currentTokens / maxTokens`) and `triggerPoint` (`"before_send"`
+or `"after_reply"`). It is absent for manual summaries and token-limit
+continuations. From `before_send_to_model` onward metadata also includes
+`preparedMessageCount`; `after_generate_summary` adds the summary model's real
+token usage (`inputTokens`, `cachedInputTokens`, `outputTokens`).
 
 An object result can replace `chatHistory`, `preparedHistory`, `systemPrompt`,
 `summaryPrompt` and `summaryResult`; metadata entries are merged. Every handler

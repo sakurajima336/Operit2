@@ -337,6 +337,33 @@ void main() {
   });
 
   group('AndroidWebViewController', () {
+    test(
+      'approved application links preserve Intent syntax and native results',
+      () async {
+        const channel = MethodChannel('operit/webview_external_navigation');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final calls = <MethodCall>[];
+        var result = true;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          return result;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final controller = createControllerWithMocks();
+        const url =
+            'intent://scan/#Intent;scheme=zxing;package=com.example.scanner;end';
+        expect(await controller.openExternalApplication(url), isTrue);
+        expect(calls.single.method, 'open');
+        expect(calls.single.arguments, url);
+        result = false;
+        expect(
+          await controller.openExternalApplication('missing://app'),
+          isFalse,
+        );
+      },
+    );
+
     AndroidJavaScriptChannelParams
     createAndroidJavaScriptChannelParamsWithMocks({
       String? name,
@@ -1019,6 +1046,54 @@ void main() {
       expect(fileSelectorParams.acceptTypes, <String>['png']);
       expect(fileSelectorParams.filenameHint, 'filenameHint');
       expect(fileSelectorParams.mode, FileSelectorMode.open);
+
+      const channel = MethodChannel('operit/file_input');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final selected = <String>[
+        'content://documents/first',
+        'content://documents/second',
+      ];
+      var pickerResult = selected;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'pickWebViewFiles');
+        expect(call.arguments, <String, Object>{
+          'acceptTypes': <String>['image/*'],
+          'multiple': true,
+        });
+        return pickerResult;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await controller.enableFileChooser();
+      verify(
+        mockWebChromeClient.setSynchronousReturnValueForOnShowFileChooser(
+          true,
+        ),
+      ).called(1);
+      final pickerParams = android_webview.FileChooserParams.pigeon_detached(
+        isCaptureEnabled: false,
+        acceptTypes: const <String>['image/*'],
+        mode: android_webview.FileChooserMode.openMultiple,
+      );
+      final webView = MockWebView();
+      expect(
+        await onShowFileChooserCallback(
+          mockWebChromeClient,
+          webView,
+          pickerParams,
+        ),
+        selected,
+      );
+      pickerResult = <String>[];
+      expect(
+        await onShowFileChooserCallback(
+          mockWebChromeClient,
+          webView,
+          pickerParams,
+        ),
+        isEmpty,
+      );
     });
 
     test('setGeolocationPermissionsPromptCallbacks', () async {
@@ -1458,6 +1533,8 @@ void main() {
         expect(message, callbackMessage);
         expect(defaultText, callbackDefaultText);
         expect(returnValue, callbackReturnValue);
+        await controller.setOnJavaScriptTextInputDialog((_) async => null);
+        expect(await onJsPromptCallback(MockWebChromeClient(), MockWebView(), '', callbackMessage, callbackDefaultText), isNull);
       });
     });
 

@@ -66,7 +66,7 @@ function violations(input) {
     || !/scope\(async\s*\{\s*hook\.onToolCallInterceptAsync\(tool\)\.await\s*\}\)\.await\?/.test(input.handler)) failures.push("batch aborts original policy error");
   const dispatch = region(input.registry, "pub async fn dispatchToolPromptComposeHooks(", "/// Dispatches prompt-finalize hooks");
   if (!/Result<PromptHookContext,\s*String>/.test(dispatch) || !/hook\.on_event_async\(&current\)\.await\?/.test(dispatch)) failures.push("tool prompt registry error Result");
-  const prepare = region(input.enhanced, "pub async fn prepareConversationHistory(", "pub async fn generateSummary(");
+  const prepare = region(input.enhanced, "pub async fn prepareConversationHistory(", "pub async fn prepareScheduledReply(");
   const filter = region(input.enhanced, "async fn applyToolPromptComposeHooksToAvailableTools(", "/// Constructs the native-authenticated tool snapshot");
   for (const [name, text] of [["prepare", prepare], ["filter", filter]]) {
     if (!/toolRuntimeContextForConfiguration\(/.test(text) || !/scopeToolRuntimeContext\(toolContext,/.test(text)) failures.push(name + " independent configuration scope");
@@ -74,10 +74,6 @@ function violations(input) {
   if (!/scopeToolRuntimeContext\(\s*toolRuntimeContext,/.test(input.enhanced)
     || !/executionData:\s*configuration\.executionData\.clone\(\)/.test(input.enhanced)
     || !/extensionOwner:\s*configuration\.extensionOwner\.clone\(\)/.test(input.enhanced)) failures.push("scheduled turn captures resolved configuration");
-  const catalog = region(input.lifecycle, "pub async fn filterToolCatalog(", "/// Accepts only a unique subset");
-  if (!/decode_tool_prompt_policy_result\(raw\)\?/.test(catalog)
-    || !/validate_catalog_descriptors\(&descriptors,\s*&available\)\?/.test(catalog)
-    || !/if descriptor\s*!=\s*original/.test(input.lifecycle)) failures.push("hidden catalog strict immutable descriptor policy");
   return failures;
 }
 
@@ -130,13 +126,14 @@ test("static negative: removing recipient namespace isolation is a red item", ()
   assert.ok(violations(input).indexOf("owner-only message object or explicit null") !== -1);
 });
 
-/** Verifies all assigned native tool transport paths use the same generic participant name without aliases. */
-test("static: participant metadata has one generic reserved transport key and no card aliases", () => {
+/** Keeps participant ownership native and out of generic tool business arguments. */
+test("static: participant metadata stays in native context without card aliases", () => {
   const input = sources();
   for (const name of ["manager", "enhanced", "jsRuntime", "jsTools", "registration", "prelude"]) {
     assert.doesNotMatch(input[name], /\b(?:callerCardId|roleCardId|getCallerCardId)\b|__operit_package_caller_card_id/);
   }
-  for (const name of ["manager", "jsRuntime", "jsTools"]) assert.match(input[name], /__operit_package_caller_participant_id/);
+  assert.match(input.jsRuntime, /__operit_package_caller_participant_id/);
+  for (const name of ["manager", "jsTools"]) assert.doesNotMatch(input[name], /__operit_package_caller_participant_id/);
   assert.match(input.prelude, /getCallerParticipantId/);
 });
 

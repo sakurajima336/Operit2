@@ -1,4 +1,4 @@
-import type { ComposeDslContext, ComposeNode, ComposeThemeSnapshot } from "../../../../types/compose-dsl";
+import type { ComposeDslContext, ComposeNode, ComposeThemeSnapshot } from "../../../../types/v201/compose-dsl";
 
 export interface Definition { id: string; title: string; icon: string; order: number }
 
@@ -41,6 +41,8 @@ export interface Group {
   id: string;
   name: string;
   description: string;
+  /** Stores an explicit custom portrait; released records without this field use member portraits. */
+  avatarUri?: string | null;
   members: GroupMember[];
   themeConfigId: string | null;
   createdAt: number;
@@ -64,7 +66,7 @@ export interface ConversationGroupRecord {
 /** Reports explicit membership without inventing an ungrouped record. */
 /** Releases all manual memberships without deleting any host chats. */
 
-export type GroupValues = Pick<Group, "id" | "name" | "description" | "members" | "themeConfigId">;
+export type GroupValues = Pick<Group, "id" | "name" | "description" | "avatarUri" | "members" | "themeConfigId">;
 
 /** Matches the complete serde record in operit_model::Memory::SharedMemoryStore. */
 export interface Store { id: string; name: string; createdAt: number; updatedAt: number }
@@ -204,21 +206,16 @@ export interface MemoryGraph {
   edges: { id: string; sourceId: string; targetId: string; label: string | null; weight: number; metadata: Record<string, string>; isCrossFolderLink: boolean }[];
 }
 export interface MemoryGraphResult { graph: MemoryGraph; items: Memory[] }
+export type MemoryPageOptions = { after?: string; offset?: number; limit?: number; folderPath?: string | null; ids?: string[]; titles?: string[] }
+export interface MemoryPage { items: Memory[]; total: number }
+export interface MemoryGraphPage extends MemoryGraphResult { total: number }
+export interface MemoryLinkFilter { linkId?: string; sourceMemoryId?: string; targetMemoryId?: string; linkType?: string; memoryIds?: string[]; limit: number }
+export interface MemoryLinkView extends MemoryLink { sourceTitle: string; targetTitle: string }
 export interface UserDocument { ownerKey: string; content: string }
 export interface MemoryOwner { kind: "CHARACTER" | "SHARED"; id: string }
 
-/** Matches the complete owner-scoped serde record in operit_model::MemorySettings. */
-export interface MemorySettings {
-  autoSaveIntervalMinutes: number;
-  nextAutoSaveRunAtMs: number;
-  memoryExtractionCustomRules: string;
-  profileAutoUpdateEnabled: boolean;
-  profileAutoUpdateLocked: boolean;
-  cloudEmbeddingEnabled: boolean;
-  cloudEmbeddingEndpoint: string;
-  cloudEmbeddingApiKey: string;
-  cloudEmbeddingModel: string;
-}
+/** Stores settings for one character or shared memory library. */
+export type MemorySettings = import("./api").MemorySettingsRecord;
 export interface MemorySearchConfig {
   scoreMode: "BALANCED" | "KEYWORD_FIRST" | "SEMANTIC_FIRST";
   keywordWeight: number;
@@ -262,6 +259,7 @@ export type Request =
   | { action: "readMemoryRecallSettings" }
   | { action: "writeMemoryRecallSettings"; settings: MemoryRecallSettings }
   | { action: "searchMemoryDebug"; ownerKey: string; query: string; config: MemorySearchConfig; relevanceThreshold: number }
+  | { action: "previewMemorySearch"; ownerKey: string; query: string; folderPath: string | null }
   | { action: "readMemoryLink"; ownerKey: string; linkId: string }
   | { action: "listThemeChoices" }
   | { action: "listCharacters" }
@@ -290,8 +288,8 @@ export type Request =
   | { action: "resolveMemoryOwner"; characterId: string }
   | { action: "readUser"; ownerKey: string }
   | { action: "writeUser"; ownerKey: string; content: string }
-  | { action: "graph"; ownerKey: string }
-  | { action: "listMemories"; ownerKey: string }
+  | ({ action: "graph"; ownerKey: string } & MemoryPageOptions)
+  | ({ action: "memoryPage"; ownerKey: string } & MemoryPageOptions)
   | { action: "searchMemory"; ownerKey: string; query: string }
   | { action: "searchMemories"; options: MemorySearchOptions }
   | { action: "saveMemory"; ownerKey: string; title: string; originalTitle: string | null; content: string; folderPath: string; tags: string; contentType: string; source: string; credibility: number; importance: number }
@@ -468,6 +466,7 @@ export interface RequestResults {
   readMemoryRecallSettings: MemoryRecallSettings;
   writeMemoryRecallSettings: MemoryRecallSettings;
   searchMemoryDebug: MemorySearchDebug;
+  previewMemorySearch: MemorySearchDebug;
   readMemoryLink: MemoryLink;
   listThemeChoices: import("./selection-application").ThemeChoice[];
   listCharacters: Card[];
@@ -496,15 +495,15 @@ export interface RequestResults {
   resolveMemoryOwner: string;
   readUser: UserDocument;
   writeUser: { saved: boolean; };
-  graph: MemoryGraphResult;
-  listMemories: Memory[];
+  graph: MemoryGraphPage;
+  memoryPage: MemoryPage;
   searchMemory: Memory[];
   searchMemories: Memory[];
-  saveMemory: MemoryGraphResult;
-  deleteMemory: MemoryGraphResult;
-  createLink: MemoryGraphResult;
-  deleteLink: MemoryGraphResult;
-  updateLink: MemoryGraphResult;
+  saveMemory: { saved: true };
+  deleteMemory: { saved: true };
+  createLink: { saved: true };
+  deleteLink: { saved: true };
+  updateLink: { saved: true };
   readMemorySettings: MemorySettings;
   writeMemorySettings: MemorySettings;
   readMemorySearchConfig: MemorySearchConfig;

@@ -18,7 +18,7 @@ function fixture(options = {}) {
       service: { status: config.listenerEnabled ? "ready" : "stopped", sessionId: "", lastError: "", receivedCount: 0 },
       queue: { size: 0, capacity: 200 }, autoReply: { config: config.autoReply, running, lastError: "", bindings: {}, repliedCount: 0 } });
   }
-  const screen = load("ui/settings.ui", { ToolPkg: { ipc: { async call(channel, request) {
+  const screen = load("ui/settings.ui", { getLang: () => options.lang ?? "zh-CN", ToolPkg: { ipc: { async call(channel, request) {
     assert.equal(channel, "qqbot.service"); requests.push(plain(request));
     if (request.action === "status") {
       if (++reads === 1 && options.failFirstLoad) throw new Error("offline");
@@ -36,7 +36,7 @@ function fixture(options = {}) {
       running = config.listenerEnabled && config.autoReply.enabled;
     } else if (request.action === "auto_configure") {
       const p = request.params;
-      for (const [source, target] of Object.entries({ enabled: "enabled", c2c_enabled: "c2cEnabled", group_enabled: "groupEnabled", ai_timeout_ms: "aiTimeoutMs", character_selection: "characterSelection", assistant_instruction: "assistantInstruction", chat_group: "chatGroup" })) {
+      for (const [source, target] of Object.entries({ enabled: "enabled", c2c_enabled: "c2cEnabled", group_enabled: "groupEnabled", group_context:"groupContext",group_reply_mode:"groupReplyMode",listen_group_messages:"listenGroupMessages", ai_timeout_ms: "aiTimeoutMs", character_selection: "characterSelection", assistant_instruction: "assistantInstruction", chat_group: "chatGroup" })) {
         if (p[source] !== undefined) config.autoReply[target] = p[source];
       }
       config.waifuProfile = p.waifu_profile ?? config.waifuProfile;
@@ -48,6 +48,7 @@ function fixture(options = {}) {
     return { success: true, status: status() };
   } } } }).default;
   const ctx = {
+    Modifier: { onSizeChanged: callback => ({ callback }) },
     useState(key, initial) {
       if (!state.has(key)) state.set(key, initial);
       return [state.get(key), value => { assert.notEqual(typeof value, "function"); state.set(key, value); }];
@@ -195,4 +196,30 @@ test("fractional seconds preserve valid millisecond timeouts", async () => {
   assert.equal(f.find("deadline").props.value, "1.001");
   f.change("instruction", "updated"); await f.click("saveReplies");
   assert.equal(f.config.autoReply.aiTimeoutMs, 1001);
+});
+
+test("group context, listening and reply trigger controls persist without starting the listener",async()=>{
+ const f=fixture();await f.initialize();
+ assert.equal(f.find("isolateMembers").props.checked,false);
+ f.change("isolateMembers",true);f.change("listenGroupMessages",false);
+ await f.find("groupReplyMode").props.onClick(1);await f.click("saveReplies");
+ const request=f.requests.find(r=>r.action==="auto_configure");
+ assert.equal(request.params.group_context,"member");assert.equal(request.params.group_reply_mode,"all");assert.equal(request.params.listen_group_messages,false);
+ assert.equal(f.config.autoReply.groupContext,"member");assert.equal(f.config.listenerEnabled,false);
+ assert.match(f.text(),/平台.*权限/);
+ await f.find("groupReplyMode").props.onClick(2);await f.click("saveReplies");
+ assert.equal(f.config.autoReply.groupReplyMode,"ai");
+ assert.match(f.text(),/AI 判断是否接话/);
+});
+
+test("non-Chinese locales render English UI text instead of Chinese",async()=>{
+ const f=fixture({lang:"en"});await f.initialize();
+ const rendered=f.text();
+ assert.match(rendered,/QQ Bot/);
+ assert.match(rendered,/1\. Connect QQ/);
+ assert.match(rendered,/2\. Set up replies/);
+ assert.match(rendered,/Reply only when mentioned/);
+ assert.doesNotMatch(rendered,/QQ 机器人/);
+ assert.doesNotMatch(rendered,/接入 QQ/);
+ assert.doesNotMatch(rendered,/仅被 @ 时回复/);
 });

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 import '../../core/bridge/PlatformCoreProxy.dart';
 import '../../core/host/FileSaveService.dart';
 
@@ -30,9 +31,11 @@ class DataRescueApp extends StatelessWidget {
     super.key,
     this.request,
     this.canStopNormalProcess = false,
+    this.canManageFiles = false,
   });
   final DataRescueRequest? request;
   final bool canStopNormalProcess;
+  final bool canManageFiles;
 
   /// Builds only framework widgets and a fixed theme independent of user preferences.
   @override
@@ -46,6 +49,7 @@ class DataRescueApp extends StatelessWidget {
     home: _DataRescueScreen(
       request: request ?? platformCoreProxy.dataRescue,
       canStopNormalProcess: canStopNormalProcess,
+      canManageFiles: canManageFiles,
     ),
   );
 }
@@ -55,9 +59,11 @@ class _DataRescueScreen extends StatefulWidget {
   const _DataRescueScreen({
     required this.request,
     required this.canStopNormalProcess,
+    required this.canManageFiles,
   });
   final DataRescueRequest request;
   final bool canStopNormalProcess;
+  final bool canManageFiles;
 
   /// Creates the maintenance state owned by this standalone launch.
   @override
@@ -187,8 +193,18 @@ class _DataRescueScreenState extends State<_DataRescueScreen> {
       Map<String, Object?>.from((await _task(request))! as Map);
 
   /// Prepares Host-owned data locations without exposing storage paths to the user.
-  Future<void> _open() async {
+  Future<void> _open({bool stopNormalProcess = false}) async {
     await _run('正在打开数据救援，请先关闭其他 Operit 窗口和后台进程…', () async {
+      if (_startup != null) {
+        await widget.request({'operation': 'close'});
+        _startup = null;
+        _configured = false;
+        _archiveId = null;
+        _manifest = null;
+      }
+      if (stopNormalProcess) {
+        await widget.request({'operation': 'stopNormalProcess'});
+      }
       final startup = await _map({'operation': 'open'});
       _startup = startup;
       final description = await _taskMap({'operation': 'configureAutomatic'});
@@ -199,10 +215,13 @@ class _DataRescueScreenState extends State<_DataRescueScreen> {
   }
 
   /// Requests the platform-owned normal process stop action before retrying the exclusive lease.
-  Future<void> _stopNormalProcess() async {
-    await _run('正在请求停止正常运行进程…', () async {
-      await widget.request({'operation': 'stopNormalProcess'});
-      await _open();
+  Future<void> _stopNormalProcess() => _open(stopNormalProcess: true);
+
+  /// Opens Host-provided file management even when automatic rescue configuration failed.
+  Future<void> _manageFiles() async {
+    await _run('正在打开应用文件…', () async {
+      await widget.request({'operation': 'manageFiles'});
+      _status = '已打开系统文件管理器，可直接管理 Operit2 应用文件。';
     });
   }
 
@@ -476,7 +495,10 @@ class _DataRescueScreenState extends State<_DataRescueScreen> {
               children: [
                 const Text(
                   '备份与恢复',
-                  style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold),
+                  style: TextStyle(
+                    fontSize: 26,
+                    fontWeight: OperitFontWeight.bold,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 const Text('用于在应用无法正常启动时导出或恢复数据。请先关闭其他 Operit 窗口和后台进程。'),
@@ -499,6 +521,12 @@ class _DataRescueScreenState extends State<_DataRescueScreen> {
                       icon: const Icon(Icons.fact_check_outlined),
                       label: const Text('从备份恢复'),
                     ),
+                    if (widget.canManageFiles)
+                      OutlinedButton.icon(
+                        onPressed: _busy ? null : _manageFiles,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('管理应用文件'),
+                      ),
                     if (files != null)
                       FilledButton.icon(
                         onPressed: ready ? _restore : null,

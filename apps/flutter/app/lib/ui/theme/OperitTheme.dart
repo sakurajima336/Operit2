@@ -7,9 +7,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:operit_ui/operit_ui.dart';
+import 'package:fvp/fvp.dart' show FvpCreateCancelledException;
 import 'package:video_player/video_player.dart';
 
+import '../../core/application/OperitBuildIdentity.dart';
 import '../../core/errors/UnhandledErrorReporter.dart';
+import '../../core/host/AppToastController.dart';
 import '../../core/logging/ClientLogger.dart';
 import '../../core/runtime/RuntimeBootstrapManager.dart';
 import '../../data/preferences/UserPreferencesManager.dart';
@@ -26,6 +29,8 @@ import '../window/DesktopWindowChrome.dart';
 import 'OperitThemeAssets.dart';
 import 'ThemeAppearanceErrorScreen.dart';
 import 'ThemeCircularRevealHost.dart';
+import 'ThemeColorPresets.dart';
+import 'ThemeVideoAssetLoader.dart';
 
 class OperitTheme extends StatefulWidget {
   /// Creates one themed Flutter application root.
@@ -55,6 +60,13 @@ class OperitTheme extends StatefulWidget {
     return scope.controller;
   }
 
+  /// Returns the controller without throwing outside the theme scope.
+  static OperitThemeController? maybeOf(BuildContext context) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<_OperitThemeScope>();
+    return scope?.controller;
+  }
+
   @override
   State<OperitTheme> createState() => _OperitThemeState();
 }
@@ -65,12 +77,19 @@ class _OperitThemeState extends State<OperitTheme> {
   final ApplicationZoomPreferences _zoomPreferences =
       const ApplicationZoomPreferences();
   final ThemeAssetStore _themeAssets = ThemeAssetStore();
+  final ThemeAssetDiagnostics _assetDiagnostics = ThemeAssetDiagnostics();
+  ThemePreferenceSnapshot? _assetSnapshot;
+  int _assetRevision = 0;
   double _zoom = 1.0;
   Future<void> _zoomSave = Future<void>.value();
   StreamSubscription<LongPastedTextInputSettings>? _longPasteSubscription;
+  StreamSubscription<bool?>? _enterSendsMessageSubscription;
+  StreamSubscription<AppLanguage>? _appLanguageSubscription;
+  StreamSubscription<bool>? _chatScrollNavigatorOnLeftSubscription;
   late final OperitThemeController _controller = OperitThemeController(
     onChanged: () {
       if (mounted) {
+        _syncAssetContext();
         setState(() {});
       }
     },
@@ -81,6 +100,7 @@ class _OperitThemeState extends State<OperitTheme> {
   bool _runtimeStartCompleted = false;
   bool _preserveUnconfiguredChild = false;
   int _runtimeGeneration = 0;
+  String? _activeIdentityId;
   Timer? _runtimeStartupStatusTimer;
   String _runtimeStartupMessage = '正在准备本地运行时';
 
@@ -90,12 +110,15 @@ class _OperitThemeState extends State<OperitTheme> {
   @override
   void initState() {
     super.initState();
+    UserPreferencesManager.appLanguage.addListener(_handleAppLanguageChanged);
+    _activeIdentityId = _runtimeManager.activeIdentity.id;
     _runtimeManager.addListener(_handleRuntimeBootstrapChanged);
     _preserveUnconfiguredChild =
         widget.unconfiguredChildEnabled && !_runtimeManager.runtimeConfigured;
     _controller.setInitialThemePreferenceSnapshot(
       widget.initialThemePreferenceSnapshot,
     );
+    _syncAssetContext();
     // Each engine prepares its synchronized appearance before mounting the app.
     _runtimeUiReady = false;
     if (_runtimeManager.runtimeConfigured) {
@@ -108,17 +131,46 @@ class _OperitThemeState extends State<OperitTheme> {
   void dispose() {
     _stopRuntimeStartupStatusPolling();
     _runtimeManager.removeListener(_handleRuntimeBootstrapChanged);
+    UserPreferencesManager.appLanguage.removeListener(
+      _handleAppLanguageChanged,
+    );
     _controller.dispose();
+    _assetDiagnostics.dispose();
     _cancelPreferenceSubscriptions();
     super.dispose();
   }
 
+  /// Refreshes retained application roots without replacing navigation state.
+  void _handleAppLanguageChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _syncAssetContext() {
+    final snapshot = _controller.themePreferenceSnapshot;
+    if (_assetSnapshot != null && mapEquals(_assetSnapshot!.toJson(), snapshot.toJson())) return;
+    _assetSnapshot = snapshot;
+    _assetDiagnostics.updateContext(
+      themeRevision: ++_assetRevision,
+      activeReferences: _themeAssetReferences(snapshot),
+    );
+  }
+
   /// Synchronizes the theme lifecycle with runtime configuration changes.
   void _handleRuntimeBootstrapChanged() {
+    final identity = _runtimeManager.activeIdentity.id;
+    if (_activeIdentityId != null && identity != _activeIdentityId) {
+      _runtimeGeneration++;
+      _controller.dispose();
+      _cancelPreferenceSubscriptions();
+      _runtimeStartCompleted = false;
+      _runtimeStartFuture = null;
+    }
+    _activeIdentityId = identity;
     if (!_runtimeManager.runtimeConfigured) {
       _runtimeGeneration++;
       _stopRuntimeStartupStatusPolling();
       _controller.dispose();
+      _syncAssetContext();
       _cancelPreferenceSubscriptions();
       setState(() {
         _runtimeUiReady = false;
@@ -147,11 +199,34 @@ class _OperitThemeState extends State<OperitTheme> {
     try {
       await startFuture;
       final zoom = await _zoomPreferences.load();
+      final appLanguage = await const UserPreferencesManager().loadAppLanguage();
+      final enterSendsMessage = await const UserPreferencesManager()
+          .loadEnterSendsMessage();
+      final chatScrollNavigatorOnLeft = await const UserPreferencesManager()
+          .loadChatScrollNavigatorOnLeft();
       if (!mounted ||
           generation != _runtimeGeneration ||
           !_runtimeManager.runtimeConfigured) {
         return;
       }
+      UserPreferencesManager.enterSendsMessage.value = enterSendsMessage;
+      UserPreferencesManager.appLanguage.value = appLanguage;
+      _appLanguageSubscription = const UserPreferencesManager()
+          .appLanguageFlow()
+          .listen((language) {
+            if (!mounted || generation != _runtimeGeneration) return;
+            UserPreferencesManager.appLanguage.value = language;
+          });
+      UserPreferencesManager.chatScrollNavigatorOnLeft.value =
+          chatScrollNavigatorOnLeft;
+      _chatScrollNavigatorOnLeftSubscription = const UserPreferencesManager()
+          .chatScrollNavigatorOnLeftFlow()
+          .listen((enabled) {
+            if (!mounted || generation != _runtimeGeneration) {
+              return;
+            }
+            UserPreferencesManager.chatScrollNavigatorOnLeft.value = enabled;
+          });
       _longPasteSubscription = const UserPreferencesManager()
           .longPastedTextInputSettingsFlow()
           .listen((settings) {
@@ -159,6 +234,14 @@ class _OperitThemeState extends State<OperitTheme> {
               return;
             }
             UserPreferencesManager.longPastedTextInputSettings.value = settings;
+          });
+      _enterSendsMessageSubscription = const UserPreferencesManager()
+          .enterSendsMessageFlow()
+          .listen((enabled) {
+            if (!mounted || generation != _runtimeGeneration) {
+              return;
+            }
+            UserPreferencesManager.enterSendsMessage.value = enabled;
           });
       setState(() {
         _zoom = zoom;
@@ -192,8 +275,14 @@ class _OperitThemeState extends State<OperitTheme> {
 
   /// Detaches application-level preference caches from the active runtime.
   void _cancelPreferenceSubscriptions() {
+    unawaited(_appLanguageSubscription?.cancel());
+    _appLanguageSubscription = null;
     unawaited(_longPasteSubscription?.cancel());
     _longPasteSubscription = null;
+    unawaited(_enterSendsMessageSubscription?.cancel());
+    _enterSendsMessageSubscription = null;
+    unawaited(_chatScrollNavigatorOnLeftSubscription?.cancel());
+    _chatScrollNavigatorOnLeftSubscription = null;
   }
 
   /// Starts reading Android native runtime stages while Core-backed UI is starting.
@@ -268,11 +357,11 @@ class _OperitThemeState extends State<OperitTheme> {
       controller: _controller,
       child: DesktopWindowChrome(
         themeMode: themeMode,
-        lightColorScheme: _seedColorScheme(
+        lightColorScheme: operitColorScheme(
           Brightness.light,
           _controller.themePreferenceSnapshot,
         ),
-        darkColorScheme: _seedColorScheme(
+        darkColorScheme: operitColorScheme(
           Brightness.dark,
           _controller.themePreferenceSnapshot,
         ),
@@ -288,6 +377,7 @@ class _OperitThemeState extends State<OperitTheme> {
                     excluding: !activeThemeReady && !showUnconfiguredApp,
                     child: ThemeAssetScope(
                       resolver: _themeAssets,
+                      diagnostics: _assetDiagnostics,
                       child: _OperitMaterialApp(
                         themeMode: themeMode,
                         themePreferenceSnapshot:
@@ -299,6 +389,7 @@ class _OperitThemeState extends State<OperitTheme> {
                         zoomShortcutsEnabled:
                             runtimeReady && _runtimeStartCompleted,
                         onZoomChanged: _changeZoom,
+                        assetDiagnostics: _assetDiagnostics,
                         child: widget.child,
                       ),
                     ),
@@ -308,33 +399,29 @@ class _OperitThemeState extends State<OperitTheme> {
             if (!activeThemeReady && !showUnconfiguredApp)
               ThemeRenderRoot(
                 key: const ValueKey('appearance-status'),
-                title: 'Operit2',
+                title: operitAppDisplayName,
                 themePreferenceSnapshot: _controller.themePreferenceSnapshot,
-                lightColorScheme: _seedColorScheme(
+                lightColorScheme: operitColorScheme(
                   Brightness.light,
                   _controller.themePreferenceSnapshot,
                 ),
-                darkColorScheme: _seedColorScheme(
+                darkColorScheme: operitColorScheme(
                   Brightness.dark,
                   _controller.themePreferenceSnapshot,
                 ),
-                // Startup and repair use system typography while font assets are being prepared.
+                // Bundled typography is available before custom font preparation.
                 fontFamily: _defaultFontFamily,
                 fontFamilyFallback: _defaultFontFamilyFallback,
                 themeMode: themeMode,
                 localizationsDelegates: AppLocalizations.localizationsDelegates,
+                locale: UserPreferencesManager.appLanguage.value.locale,
                 supportedLocales: AppLocalizations.supportedLocales,
                 builder: (context, child) =>
                     AnnotatedRegion<SystemUiOverlayStyle>(
                       value: operitSystemUiOverlayStyle(
                         Theme.of(context).colorScheme,
                       ),
-                      child: DesktopWindowFrame(
-                        transparentSurface: _controller
-                            .themePreferenceSnapshot
-                            .transparentSurfaceEnabled,
-                        child: child!,
-                      ),
+                      child: DesktopWindowFrame(child: child!),
                     ),
                 home: runtimeReady && _controller.themeLoadError != null
                     ? ThemeAppearanceErrorScreen(
@@ -366,6 +453,7 @@ class _OperitMaterialApp extends StatelessWidget {
     required this.zoom,
     required this.zoomShortcutsEnabled,
     required this.onZoomChanged,
+    required this.assetDiagnostics,
     required this.child,
   });
 
@@ -375,27 +463,29 @@ class _OperitMaterialApp extends StatelessWidget {
   final double zoom;
   final bool zoomShortcutsEnabled;
   final ValueChanged<double> onZoomChanged;
+  final ThemeAssetDiagnostics assetDiagnostics;
   final Widget child;
 
   /// Builds the themed application and process-wide host overlays.
   @override
   Widget build(BuildContext context) {
-    final lightColorScheme = _seedColorScheme(
+    final lightColorScheme = operitColorScheme(
       Brightness.light,
       themePreferenceSnapshot,
     );
-    final darkColorScheme = _seedColorScheme(
+    final darkColorScheme = operitColorScheme(
       Brightness.dark,
       themePreferenceSnapshot,
     );
     return ThemeRenderRoot(
-      title: 'Operit2',
+      title: operitAppDisplayName,
       themePreferenceSnapshot: themePreferenceSnapshot,
       lightColorScheme: lightColorScheme,
       darkColorScheme: darkColorScheme,
       fontFamily: _fontFamily(themePreferenceSnapshot),
       fontFamilyFallback: _fontFamilyFallback(themePreferenceSnapshot),
       localizationsDelegates: AppLocalizations.localizationsDelegates,
+      locale: UserPreferencesManager.appLanguage.value.locale,
       supportedLocales: AppLocalizations.supportedLocales,
       themeMode: themeMode,
       themeAnimationDuration: OperitTheme.of(context).suppressThemeAnimation
@@ -408,8 +498,7 @@ class _OperitMaterialApp extends StatelessWidget {
             child: OperitThemeBackground(
               themePreferenceSnapshot: themePreferenceSnapshot,
               child: DesktopWindowFrame(
-                transparentSurface:
-                    themePreferenceSnapshot.transparentSurfaceEnabled,
+                snapshot: themePreferenceSnapshot,
                 zoom: zoom,
                 child: materialChild!,
               ),
@@ -421,7 +510,10 @@ class _OperitMaterialApp extends StatelessWidget {
           shortcutsEnabled: zoomShortcutsEnabled,
           onZoomChanged: onZoomChanged,
           child: AppToastHost(
-            child: MacNoticeScaffoldMessenger(child: appContent),
+            child: ThemeAssetNoticeHost(
+              diagnostics: assetDiagnostics,
+              child: MacNoticeScaffoldMessenger(child: appContent),
+            ),
           ),
         );
       },
@@ -445,6 +537,194 @@ class _OperitMaterialApp extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Displays recoverable resource failures without replacing the application.
+class ThemeAssetNoticeHost extends StatefulWidget {
+  const ThemeAssetNoticeHost({
+    super.key,
+    required this.diagnostics,
+    required this.child,
+    this.inline = false,
+  });
+
+  final ThemeAssetDiagnostics diagnostics;
+  final Widget child;
+  final bool inline;
+
+  @override
+  State<ThemeAssetNoticeHost> createState() => _ThemeAssetNoticeHostState();
+}
+
+class _ThemeAssetNoticeHostState extends State<ThemeAssetNoticeHost> {
+  final Set<String> _shown = {};
+  final Map<String, int> _notices = {};
+  bool _scheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.diagnostics.addListener(_schedule);
+    _schedule();
+  }
+
+  @override
+  void didUpdateWidget(covariant ThemeAssetNoticeHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.diagnostics, widget.diagnostics)) {
+      oldWidget.diagnostics.removeListener(_schedule);
+      widget.diagnostics.addListener(_schedule);
+      _dismissNotices();
+      _shown.clear();
+    }
+    if (oldWidget.inline != widget.inline) _dismissNotices();
+    _schedule();
+  }
+
+  String _noticeKey(ThemeAssetFailure failure) =>
+      '${failure.key}|${widget.diagnostics.retryEpoch(failure.reference)}';
+
+  void _schedule() {
+    if (!mounted || _scheduled) return;
+    _scheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scheduled = false;
+      if (!mounted) return;
+      final l10n = AppLocalizations.of(context) ?? lookupAppLocalizations(const Locale('en'));
+      final failures = widget.diagnostics.failures;
+      final current = failures.map(_noticeKey).toSet();
+      _shown.retainAll(current);
+      for (final key in _notices.keys.toList()) {
+        if (!current.contains(key)) {
+          AppToastController.instance.dismiss(_notices.remove(key)!);
+        }
+      }
+      for (final failure in failures) {
+        final key = _noticeKey(failure);
+        if (!_shown.add(key)) continue;
+        ClientLogger.w(failure.details, tag: 'ThemeResource', error: failure);
+        if (!widget.inline) {
+          _notices[key] = AppToastController.instance.show(
+            _themeAssetFailureMessage(l10n, failure, widget.diagnostics),
+            // Keep recovery available while a copied/synchronized file arrives.
+            duration: const Duration(minutes: 5),
+            actionLabel: l10n.settingsAppearanceAssetRetry,
+            onAction: () {
+              if (mounted) widget.diagnostics.retry(failure.reference);
+            },
+          );
+        }
+      }
+      if (widget.inline) setState(() {});
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  void _dismissNotices() {
+    for (final id in _notices.values) {
+      AppToastController.instance.dismiss(id);
+    }
+    _notices.clear();
+  }
+
+  @override
+  void dispose() {
+    widget.diagnostics.removeListener(_schedule);
+    _dismissNotices();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final failures = widget.diagnostics.failures;
+    final failure = failures.isEmpty ? null : failures.first;
+    final l10n = AppLocalizations.of(context) ?? lookupAppLocalizations(const Locale('en'));
+    final colors = Theme.of(context).colorScheme;
+    // This parent is stable even as notices appear, disappear, or are retried.
+    return Stack(
+      children: [
+        widget.child,
+        if (widget.inline && failure != null)
+          Positioned(
+            left: 8,
+            right: 8,
+            bottom: 8,
+            child: Material(
+              color: colors.errorContainer,
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 4,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _themeAssetFailureMessage(
+                          l10n,
+                          failure,
+                          widget.diagnostics,
+                        ),
+                        style: TextStyle(color: colors.onErrorContainer),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => widget.diagnostics.retry(failure.reference),
+                      child: Text(l10n.settingsAppearanceAssetRetry),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+String _themeAssetFailureMessage(
+  AppLocalizations l10n,
+  ThemeAssetFailure failure,
+  ThemeAssetDiagnostics diagnostics,
+) {
+  final reference = ThemeAssetFailure.safeReference(
+    failure.reference,
+  ).replaceAll('\\', '/').split('/').last;
+  final extension = reference.split('.').last.toLowerCase();
+  final video = failure.stage == ThemeAssetStage.videoOpen ||
+      failure.stage == ThemeAssetStage.playback ||
+      const {'mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi'}.contains(extension);
+  final message = failure.retainedPrevious
+      ? l10n.settingsAppearanceAssetPreviousRetained(reference)
+      : failure.purpose == ThemeAssetPurpose.bubble
+      ? l10n.settingsAppearanceAssetBubbleFailed(reference)
+      : video
+      ? l10n.settingsAppearanceAssetVideoFailed(reference)
+      : l10n.settingsAppearanceAssetBackgroundFailed(reference);
+  return diagnostics.retryEpoch(failure.reference) == 0
+      ? message
+      : '$message ${l10n.settingsAppearanceAssetReimportHint}';
+}
+
+Set<String> _themeAssetReferences(ThemePreferenceSnapshot snapshot) {
+  final references = <String>{};
+  void add(String? reference) {
+    if (reference != null && reference.isNotEmpty) references.add(reference);
+  }
+  if (snapshot.useBackgroundImage) add(snapshot.backgroundImageUri);
+  if (snapshot.useSidebarBackgroundImage) {
+    add(snapshot.sidebarBackgroundImageUri);
+  }
+  if (snapshot.bubbleUserUseImage) add(snapshot.bubbleUserImageUri);
+  if (snapshot.bubbleAiUseImage) add(snapshot.bubbleAiImageUri);
+  if (snapshot.inputUseImage) add(snapshot.inputImageUri);
+  for (final entry in snapshot.toJson().entries) {
+    if (entry.key.endsWith('Asset') && entry.value is String) {
+      add(entry.value as String);
+    }
+  }
+  return references;
 }
 
 /// Observes and edits the ordinary synchronized appearance configuration.
@@ -574,6 +854,7 @@ class OperitThemeController {
   /// Applies transient slider values without persisting them.
   void previewThemeSettings({
     double? backgroundImageOpacity,
+    double? sidebarBackgroundImageOpacity,
     double? backgroundBlurRadius,
     double? fontScale,
   }) {
@@ -581,6 +862,7 @@ class OperitThemeController {
     final snapshot = _themePreferenceSnapshotWith(
       _themePreferenceSnapshot,
       backgroundImageOpacity: backgroundImageOpacity,
+      sidebarBackgroundImageOpacity: sidebarBackgroundImageOpacity,
       backgroundBlurRadius: backgroundBlurRadius,
       fontScale: fontScale,
     );
@@ -632,6 +914,7 @@ class OperitThemeController {
     double? bubbleUserContentPaddingRight,
     double? bubbleAiContentPaddingLeft,
     double? bubbleAiContentPaddingRight,
+    double? chatContentHorizontalPadding,
     String? fontType,
     String? systemFontName,
     bool? useCustomFont,
@@ -666,6 +949,9 @@ class OperitThemeController {
     String? bubbleAiFontType,
     String? bubbleAiSystemFontName,
     String? bubbleAiCustomFontPath,
+    String? codeFontType,
+    String? codeFontSystemName,
+    String? codeFontPath,
   }) async {
     await _preferencesManager.saveThemeSettings(
       inputStyle: inputStyle,
@@ -710,6 +996,7 @@ class OperitThemeController {
       bubbleUserContentPaddingRight: bubbleUserContentPaddingRight,
       bubbleAiContentPaddingLeft: bubbleAiContentPaddingLeft,
       bubbleAiContentPaddingRight: bubbleAiContentPaddingRight,
+      chatContentHorizontalPadding: chatContentHorizontalPadding,
       fontType: fontType,
       systemFontName: systemFontName,
       useCustomFont: useCustomFont,
@@ -744,6 +1031,9 @@ class OperitThemeController {
       bubbleAiFontType: bubbleAiFontType,
       bubbleAiSystemFontName: bubbleAiSystemFontName,
       bubbleAiCustomFontPath: bubbleAiCustomFontPath,
+      codeFontType: codeFontType,
+      codeFontSystemName: codeFontSystemName,
+      codeFontPath: codeFontPath,
     );
     await _reloadThemePreferenceSnapshot();
   }
@@ -887,6 +1177,10 @@ class _OperitThemePreviewState extends State<OperitThemePreview> {
     onChanged: () {},
   );
   final _assets = ThemeAssetStore();
+  final _assetDiagnostics = ThemeAssetDiagnostics();
+  PreparedThemeVisual? _boundVisual;
+  ThemeAssetResolver? _boundRuntime;
+  int _assetRevision = 0;
   Future<void>? _preparation;
   late ThemeAssetResolver _resolver;
 
@@ -918,13 +1212,20 @@ class _OperitThemePreviewState extends State<OperitThemePreview> {
   /// Rebinds appearance while retaining any existing font preparation future.
   void _prepare({bool prepareFonts = true}) {
     final visual = widget.visual;
-    _resolver = visual == null
-        ? widget.assets ?? _assets
-        : _PreviewAssetResolver(
-            visual: visual.resources,
-            runtime: widget.assets ?? _assets,
-          );
+    final runtime = widget.assets ?? _assets;
+    if (_boundRuntime == null ||
+        !identical(_boundVisual, visual) || !identical(_boundRuntime, runtime)) {
+      _resolver = visual == null
+          ? runtime
+          : _PreviewAssetResolver(visual: visual.resources, runtime: runtime);
+      _boundVisual = visual;
+      _boundRuntime = runtime;
+    }
     final snapshot = visual?.snapshot(widget.snapshot) ?? widget.snapshot;
+    _assetDiagnostics.updateContext(
+      themeRevision: ++_assetRevision,
+      activeReferences: _themeAssetReferences(snapshot),
+    );
     _controller.setInitialThemePreferenceSnapshot(snapshot);
     if (visual != null) {
       for (final font in [
@@ -939,7 +1240,8 @@ class _OperitThemePreviewState extends State<OperitThemePreview> {
         (snapshot.bubbleUserUseCustomFont &&
             _usesFontAsset(snapshot.bubbleUserFontType)) ||
         (snapshot.bubbleAiUseCustomFont &&
-            _usesFontAsset(snapshot.bubbleAiFontType))) {
+            _usesFontAsset(snapshot.bubbleAiFontType)) ||
+        _usesFontAsset(snapshot.codeFontType)) {
       if (prepareFonts) {
         _preparation = _prepareCustomFonts(snapshot).then((families) {
           _loadedCustomFontFamilies.addAll(families);
@@ -953,6 +1255,7 @@ class _OperitThemePreviewState extends State<OperitThemePreview> {
   @override
   void dispose() {
     _controller.dispose();
+    _assetDiagnostics.dispose();
     super.dispose();
   }
 
@@ -984,18 +1287,23 @@ class _OperitThemePreviewState extends State<OperitThemePreview> {
           controller: _controller,
           child: ThemeAssetScope(
             resolver: _resolver,
+            diagnostics: _assetDiagnostics,
             child: Theme(
               data: buildOperitThemeData(
-                _seedColorScheme(brightness, snapshot),
+                operitColorScheme(brightness, snapshot),
                 snapshot,
                 fontFamily: _fontFamily(snapshot),
                 fontFamilyFallback: _fontFamilyFallback(snapshot),
               ),
               child: Builder(
-                builder: (context) => DefaultTextStyle(
-                  style: Theme.of(context).textTheme.bodyMedium!,
-                  child: IgnorePointer(
-                    child: ExcludeFocus(child: widget.child),
+                builder: (context) => ThemeAssetNoticeHost(
+                  diagnostics: _assetDiagnostics,
+                  inline: true,
+                  child: DefaultTextStyle(
+                    style: Theme.of(context).textTheme.bodyMedium!,
+                    child: IgnorePointer(
+                      child: ExcludeFocus(child: widget.child),
+                    ),
                   ),
                 ),
               ),
@@ -1043,6 +1351,7 @@ class _OperitThemeScope extends InheritedWidget {
 ThemePreferenceSnapshot _themePreferenceSnapshotWith(
   ThemePreferenceSnapshot snapshot, {
   double? backgroundImageOpacity,
+  double? sidebarBackgroundImageOpacity,
   double? backgroundBlurRadius,
   double? fontScale,
 }) {
@@ -1062,6 +1371,12 @@ ThemePreferenceSnapshot _themePreferenceSnapshotWith(
     useBackgroundBlur: snapshot.useBackgroundBlur,
     backgroundBlurRadius: backgroundBlurRadius ?? snapshot.backgroundBlurRadius,
     transparentSurfaceEnabled: snapshot.transparentSurfaceEnabled,
+    surfaceStyles: snapshot.surfaceStyles,
+    sidebarBackgroundColor: snapshot.sidebarBackgroundColor,
+    useSidebarBackgroundImage: snapshot.useSidebarBackgroundImage,
+    sidebarBackgroundImageUri: snapshot.sidebarBackgroundImageUri,
+    sidebarBackgroundImageOpacity:
+        sidebarBackgroundImageOpacity ?? snapshot.sidebarBackgroundImageOpacity,
     chatInputFloating: snapshot.chatInputFloating,
     inputStyle: snapshot.inputStyle,
     inputBackgroundColor: snapshot.inputBackgroundColor,
@@ -1127,6 +1442,7 @@ ThemePreferenceSnapshot _themePreferenceSnapshotWith(
     bubbleUserContentPaddingRight: snapshot.bubbleUserContentPaddingRight,
     bubbleAiContentPaddingLeft: snapshot.bubbleAiContentPaddingLeft,
     bubbleAiContentPaddingRight: snapshot.bubbleAiContentPaddingRight,
+    chatContentHorizontalPadding: snapshot.chatContentHorizontalPadding,
     customUserAvatarUri: snapshot.customUserAvatarUri,
     avatarShape: snapshot.avatarShape,
     avatarCornerRadius: snapshot.avatarCornerRadius,
@@ -1183,7 +1499,7 @@ class OperitThemeBackground extends StatelessWidget {
       media: hasMedia
           ? _ThemeBackgroundMedia(
               key: ValueKey<String>(
-                '${themePreferenceSnapshot.backgroundMediaType}|$mediaPath',
+                themePreferenceSnapshot.backgroundMediaType,
               ),
               mediaPath: mediaPath,
               mediaType: themePreferenceSnapshot.backgroundMediaType,
@@ -1222,7 +1538,13 @@ class _ThemeBackgroundMedia extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final media = mediaType == UserPreferencesManager.MEDIA_TYPE_VIDEO
-        ? _VideoThemeBackground(mediaPath: mediaPath, muted: muted, loop: loop)
+        ? _VideoThemeBackground(
+            mediaPath: mediaPath,
+            muted: muted,
+            loop: loop,
+            resolver: ThemeAssetScope.of(context),
+            diagnostics: ThemeAssetScope.diagnosticsOf(context),
+          )
         : ThemeAssetImage(storagePath: mediaPath, fit: BoxFit.cover);
     return ThemeBackgroundMedia(
       opacity: opacity,
@@ -1238,11 +1560,15 @@ class _VideoThemeBackground extends StatefulWidget {
     required this.mediaPath,
     required this.muted,
     required this.loop,
+    required this.resolver,
+    required this.diagnostics,
   });
 
   final String mediaPath;
   final bool muted;
   final bool loop;
+  final ThemeAssetResolver resolver;
+  final ThemeAssetDiagnostics? diagnostics;
 
   /// Creates the video state that owns the runtime asset controller.
   @override
@@ -1250,75 +1576,179 @@ class _VideoThemeBackground extends StatefulWidget {
 }
 
 class _VideoThemeBackgroundState extends State<_VideoThemeBackground> {
-  VideoPlayerController? _controller;
-  int _loadToken = 0;
+  ThemeVideoAssetLoader? _activeLoader;
+  ThemeVideoAssetLoader? _pendingLoader;
+  ThemeAssetResolver? _boundResolver;
+  ThemeAssetDiagnostics? _boundDiagnostics;
+  ThemeAssetFailure? _lastFailure;
+  String? _boundReference;
+  Future<void> _settingsUpdate = Future<void>.value();
+  int _retryEpoch = -1;
 
   /// Starts loading the runtime video asset when the widget mounts.
   @override
   void initState() {
     super.initState();
-    unawaited(_loadController());
+    _synchronizeRequest();
+  }
+
+  /// Only a retry of this reference renews an otherwise unchanged video.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _synchronizeRequest();
   }
 
   /// Updates playback settings or reloads bytes when the video asset changes.
   @override
   void didUpdateWidget(covariant _VideoThemeBackground oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.mediaPath != widget.mediaPath) {
-      unawaited(_loadController());
-      return;
-    }
-    final controller = _controller;
-    if (controller == null) {
-      return;
-    }
-    if (oldWidget.loop != widget.loop) {
-      unawaited(controller.setLooping(widget.loop));
-    }
-    if (oldWidget.muted != widget.muted) {
-      unawaited(controller.setVolume(widget.muted ? 0 : 1));
+    _synchronizeRequest();
+    if (oldWidget.loop != widget.loop || oldWidget.muted != widget.muted) {
+      // Settings errors are observed, including when an older successful video
+      // remains visible while its replacement is being prepared.
+      _settingsUpdate = _settingsUpdate.then((_) => _updatePlaybackSettings());
     }
   }
 
-  /// Creates and starts a controller from imported runtime asset bytes.
-  Future<void> _loadController() async {
-    final token = ++_loadToken;
-    final bytes = await ThemeAssetStore().readBytes(widget.mediaPath);
-    final controller =
-        VideoPlayerController.networkUrl(
-            Uri.dataFromBytes(
-              bytes,
-              mimeType: themeAssetVideoMimeType(widget.mediaPath),
-            ),
-          )
-          ..setLooping(widget.loop)
-          ..setVolume(widget.muted ? 0 : 1);
-    await controller.initialize();
-    await controller.play();
-    if (!mounted || token != _loadToken) {
-      await controller.dispose();
+  void _synchronizeRequest() {
+    final epoch = widget.diagnostics?.retryEpoch(widget.mediaPath) ?? 0;
+    if (!identical(_boundDiagnostics, widget.diagnostics)) {
+      _boundDiagnostics?.release(this);
+      _boundDiagnostics = widget.diagnostics;
+      final failure = _lastFailure;
+      if (failure != null && failure.reference == widget.mediaPath) {
+        widget.diagnostics?.report(failure, owner: this);
+      }
+      if (_boundReference == widget.mediaPath && identical(_boundResolver, widget.resolver)) {
+        // Keep a successful player and pending request; only the diagnostic
+        // owner moves. Its retry epoch now belongs to the new scope.
+        _retryEpoch = epoch;
+        return;
+      }
+    }
+    if (_boundReference == widget.mediaPath &&
+        identical(_boundResolver, widget.resolver) &&
+        epoch == _retryEpoch) {
       return;
     }
-    final previous = _controller;
-    setState(() {
-      _controller = controller;
-    });
-    await previous?.dispose();
+    _boundReference = widget.mediaPath;
+    _boundResolver = widget.resolver;
+    _retryEpoch = epoch;
+    widget.diagnostics?.release(this);
+    _lastFailure = null;
+    final previousRequest = _pendingLoader;
+    previousRequest?.cancel();
+    if (previousRequest != null) unawaited(previousRequest.dispose());
+    late final ThemeVideoAssetLoader loader;
+    loader = ThemeVideoAssetLoader(
+      resolver: widget.resolver,
+      reference: widget.mediaPath,
+      diagnostics: widget.diagnostics,
+      onPlaybackFailure: (failure) => _handlePlaybackFailure(loader, failure),
+    );
+    _pendingLoader = loader;
+    unawaited(_loadController(loader));
+  }
+
+  bool _current(ThemeVideoAssetLoader loader) =>
+      mounted && identical(_pendingLoader, loader);
+
+  /// Keeps the active video until the candidate is completely ready.
+  Future<void> _loadController(ThemeVideoAssetLoader loader) async {
+    try {
+      await loader.initialize(muted: widget.muted, loop: widget.loop);
+      if (!_current(loader)) {
+        await loader.dispose();
+        return;
+      }
+      while (true) {
+        final muted = widget.muted;
+        final loop = widget.loop;
+        await loader.configure(muted: muted, loop: loop, autoplay: true);
+        if (!_current(loader)) {
+          await loader.dispose();
+          return;
+        }
+        if (muted == widget.muted && loop == widget.loop) break;
+      }
+      // No await between this check and publication: a failed candidate must
+      // never dispose the previous successful video.
+      loader.validateReady();
+      final previous = _activeLoader;
+      _pendingLoader = null;
+      _activeLoader = loader;
+      _lastFailure = null;
+      setState(() {});
+      widget.diagnostics?.resolve(
+        loader.reference,
+        purpose: ThemeAssetPurpose.background,
+        owner: this,
+      );
+      if (previous != null) unawaited(previous.dispose());
+    } on ThemeAssetFailure catch (failure) {
+      if (!_current(loader)) return;
+      _pendingLoader = null;
+      _reportFailure(
+        failure.withContext(retainedPrevious: _activeLoader != null),
+      );
+    } on FvpCreateCancelledException {
+      // Superseded requests are cancellation, not a damaged resource.
+    } finally {
+      if (!identical(_activeLoader, loader)) unawaited(loader.dispose());
+    }
+  }
+
+  Future<void> _updatePlaybackSettings() async {
+    final loader = _activeLoader;
+    if (!mounted || loader == null) return;
+    try {
+      await loader.configure(muted: widget.muted, loop: widget.loop);
+    } on ThemeAssetFailure catch (failure) {
+      _handlePlaybackFailure(loader, failure);
+    } on FvpCreateCancelledException {
+      // The widget may have been replaced while updating native settings.
+    }
+  }
+
+  void _handlePlaybackFailure(
+    ThemeVideoAssetLoader loader,
+    ThemeAssetFailure failure,
+  ) {
+    if (!mounted || !identical(_activeLoader, loader)) return;
+    _activeLoader = null;
+    _reportFailure(failure);
+    unawaited(loader.dispose());
+  }
+
+  void _reportFailure(ThemeAssetFailure failure) {
+    _lastFailure = failure;
+    widget.diagnostics?.report(failure, owner: this);
+    setState(() {});
   }
 
   /// Releases the active video controller.
   @override
   void dispose() {
-    _loadToken++;
-    unawaited(_controller?.dispose());
+    _boundDiagnostics?.release(this);
+    final pending = _pendingLoader;
+    final active = _activeLoader;
+    _pendingLoader = null;
+    _activeLoader = null;
+    pending?.cancel();
+    active?.cancel();
+    if (pending != null) unawaited(pending.dispose());
+    if (active != null) unawaited(active.dispose());
     super.dispose();
   }
 
   /// Builds the fitted video once the controller is initialized.
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
+    final controller = _activeLoader?.controller;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        controller.value.hasError) {
       return const SizedBox.expand();
     }
     return SizedBox.expand(
@@ -1473,6 +1903,7 @@ List<String?> _themeFontReferences(ThemePreferenceSnapshot snapshot) =>
       if (snapshot.bubbleAiUseCustomFont &&
           _usesFontAsset(snapshot.bubbleAiFontType))
         snapshot.bubbleAiCustomFontPath,
+      if (_usesFontAsset(snapshot.codeFontType)) snapshot.codeFontPath,
     ];
 
 String _customFontFamilyForPath(String path) {
@@ -1483,6 +1914,15 @@ String _customFontFamilyForPath(String path) {
   return family;
 }
 
+/// Resolves a persisted font asset reference to its registered family name,
+/// returning null when the reference is absent or not yet prepared.
+String? loadedCustomFontFamilyOrNull(String? reference) {
+  if (reference == null || reference.isEmpty) {
+    return null;
+  }
+  return _loadedCustomFontFamilies[reference];
+}
+
 /// Identifies persisted faces that must be registered before publishing a theme.
 bool _usesFontAsset(String fontType) =>
     fontType == UserPreferencesManager.FONT_TYPE_FILE ||
@@ -1491,25 +1931,8 @@ bool _usesFontAsset(String fontType) =>
 final ThemeFontRegistry _customFontRegistry = ThemeFontRegistry();
 final Map<String, String> _loadedCustomFontFamilies = <String, String>{};
 
-const String _defaultFontFamily = 'Aptos';
-
-// Resolve Chinese glyphs explicitly on iOS before other fallback families.
-List<String> get _defaultFontFamilyFallback =>
-    defaultTargetPlatform == TargetPlatform.iOS
-    ? const <String>['PingFang SC', ..._defaultFontFamilyFallbackBase]
-    : _defaultFontFamilyFallbackBase;
-
-const List<String> _defaultFontFamilyFallbackBase = <String>[
-  'Calibri',
-  'Segoe UI',
-  'Microsoft YaHei UI',
-  'Microsoft YaHei',
-  'SimHei',
-  'Noto Sans CJK SC',
-  'Source Han Sans SC',
-  'Roboto',
-  'Arial',
-];
+const String _defaultFontFamily = 'HarmonyOS Sans SC';
+const List<String> _defaultFontFamilyFallback = <String>[];
 
 const List<String> _serifFontFamilyFallback = <String>[
   'Times New Roman',
@@ -1529,8 +1952,8 @@ const List<String> _monospaceFontFamilyFallback = <String>[
 
 const Color _brandSeedColor = Color(0xFF3B82F6);
 
-/// Builds one Material color scheme and applies the secondary accent color.
-ColorScheme _seedColorScheme(
+/// Resolves the application's Material palette for the requested brightness.
+ColorScheme operitColorScheme(
   Brightness brightness,
   ThemePreferenceSnapshot themePreferenceSnapshot,
 ) {
@@ -1541,27 +1964,72 @@ ColorScheme _seedColorScheme(
       brightness,
     );
   }
-  final seedColor =
+  final preset = themeColorPresetForSnapshot(themePreferenceSnapshot);
+  final customPrimary =
       themePreferenceSnapshot.useCustomColors &&
           themePreferenceSnapshot.customPrimaryColor != null
       ? Color(themePreferenceSnapshot.customPrimaryColor!)
-      : _brandSeedColor;
-  final scheme = ColorScheme.fromSeed(
-    seedColor: seedColor,
-    brightness: brightness,
-    dynamicSchemeVariant: DynamicSchemeVariant.tonalSpot,
-  );
-
-  final isDark = brightness == Brightness.dark;
+      : null;
+  final seedColor = customPrimary ?? _brandSeedColor;
   final customSecondary =
       themePreferenceSnapshot.useCustomColors &&
           themePreferenceSnapshot.customSecondaryColor != null
       ? Color(themePreferenceSnapshot.customSecondaryColor!)
       : null;
+  final monochrome =
+      _isGrayscaleThemeColor(seedColor) &&
+      (customSecondary == null || _isGrayscaleThemeColor(customSecondary));
+  var scheme = ColorScheme.fromSeed(
+    seedColor: seedColor,
+    brightness: brightness,
+    dynamicSchemeVariant: _isGrayscaleThemeColor(seedColor)
+        ? DynamicSchemeVariant.monochrome
+        : preset != null || customPrimary == null
+        ? DynamicSchemeVariant.tonalSpot
+        : DynamicSchemeVariant.fidelity,
+  );
+
+  // Built-in presets use the same complete M3 palette as the default theme.
+  // Their saved color pair identifies the preset; only its primary is a seed.
+  if (preset == null && customPrimary != null) {
+    final foreground = _themeAccentForeground(customPrimary);
+    scheme = scheme.copyWith(
+      primary: customPrimary,
+      onPrimary: foreground,
+      primaryContainer: customPrimary,
+      onPrimaryContainer: foreground,
+      surfaceTint: customPrimary,
+    );
+  }
+  if (preset == null && customSecondary != null) {
+    final secondaryScheme = ColorScheme.fromSeed(
+      seedColor: customSecondary,
+      brightness: brightness,
+      dynamicSchemeVariant: _isGrayscaleThemeColor(customSecondary)
+          ? DynamicSchemeVariant.monochrome
+          : DynamicSchemeVariant.fidelity,
+    );
+    final foreground = _themeAccentForeground(customSecondary);
+    scheme = scheme.copyWith(
+      secondary: customSecondary,
+      onSecondary: foreground,
+      secondaryContainer: customSecondary,
+      onSecondaryContainer: foreground,
+      secondaryFixed: secondaryScheme.primaryFixed,
+      secondaryFixedDim: secondaryScheme.primaryFixedDim,
+      onSecondaryFixed: secondaryScheme.onPrimaryFixed,
+      onSecondaryFixedVariant: secondaryScheme.onPrimaryFixedVariant,
+    );
+  }
+
+  // Preserve neutral surfaces when both selected accents are grayscale.
+  if (monochrome) {
+    return scheme;
+  }
 
   // Decouple neutral surface tones from seed color to eliminate cyan/teal tint,
   // providing a clean, professional neutral dark palette and crisp neutral light palette.
-  if (isDark) {
+  if (brightness == Brightness.dark) {
     return scheme.copyWith(
       surface: const Color(0xFF161616),
       surfaceDim: const Color(0xFF121212),
@@ -1575,7 +2043,6 @@ ColorScheme _seedColorScheme(
       outlineVariant: const Color(0xFF262628),
       onSurface: const Color(0xFFECECEC),
       onSurfaceVariant: const Color(0xFFA0A1A7),
-      secondary: customSecondary ?? scheme.secondary,
     );
   } else {
     return scheme.copyWith(
@@ -1591,7 +2058,14 @@ ColorScheme _seedColorScheme(
       outlineVariant: const Color(0xFFE2E4E8),
       onSurface: const Color(0xFF1B1C1E),
       onSurfaceVariant: const Color(0xFF5A5C63),
-      secondary: customSecondary ?? scheme.secondary,
     );
   }
 }
+
+/// Identifies achromatic seed colors without treating dark chromatic colors as gray.
+bool _isGrayscaleThemeColor(Color color) =>
+    color.r == color.g && color.g == color.b;
+
+/// Prefers white accent content and reserves black for very light backgrounds.
+Color _themeAccentForeground(Color background) =>
+    background.computeLuminance() >= 0.6 ? Colors.black : Colors.white;

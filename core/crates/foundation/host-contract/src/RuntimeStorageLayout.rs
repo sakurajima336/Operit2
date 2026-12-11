@@ -89,6 +89,16 @@ pub const WORKSPACE_ROOT_PATH_PREFIX: &str = "workspaces/";
 pub const SECURE_ROOT_DIR_PATH: &str = "secure";
 pub const SECURE_ROOT_PATH_PREFIX: &str = "secure/";
 
+/// Public VFS namespaces and the storage trees replicated between peers.
+pub const VFS_WORKSPACE_ROOT: &str = "/operitapp/workspaces";
+pub const VFS_OUTPUT_ROOT: &str = "/operitapp/outputs";
+pub const VFS_RUNTIME_ROOT: &str = "/operitapp/data";
+pub const MANAGED_FILE_ROOTS: [(&str, &str); 3] = [
+    (VFS_WORKSPACE_ROOT, WORKSPACE_DIR_PATH),
+    (VFS_OUTPUT_ROOT, RUNTIME_CHAT_OUTPUTS_DIR_PATH),
+    ("/operitapp/data/data/chat_attachments", LEGACY_CHAT_ATTACHMENTS_DIR_PATH),
+];
+
 pub const CONFIG_PREFERENCES_DIR_PATH: &str = "runtime/config/preferences";
 
 pub const DATA_MEMORY_CHARACTERS_USER_MARKDOWN: RuntimeStoragePathDefinition =
@@ -325,11 +335,25 @@ pub const RUNTIME_APPLICATION_UPDATES: RuntimeStoragePathDefinition = RuntimeSto
     RuntimeStorageOwnership::Ephemeral,
 );
 pub const RUNTIME_APPLICATION_UPDATES_DIR_PATH: &str = RUNTIME_APPLICATION_UPDATES.path;
+/// Retains package bases on this node without including installers in Space sync.
+pub const RUNTIME_APPLICATION_UPDATE_BASES: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::tree(
+    "runtime/application_update_bases",
+    RuntimeStorageOwnership::CoreNode,
+);
+pub const RUNTIME_APPLICATION_UPDATE_BASES_DIR_PATH: &str = RUNTIME_APPLICATION_UPDATE_BASES.path;
+/// Remembers target-specific incremental failures locally across application restarts.
+pub const RUNTIME_APPLICATION_UPDATE_STATE: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::tree(
+    "runtime/application_update_state",
+    RuntimeStorageOwnership::CoreNode,
+);
+pub const RUNTIME_APPLICATION_UPDATE_STATE_DIR_PATH: &str = RUNTIME_APPLICATION_UPDATE_STATE.path;
 /// Persistent shared output directories and their saved conversation bindings.
 pub const RUNTIME_CHAT_OUTPUTS_DIR_PATH: &str = "runtime/data/chat_outputs";
 pub const RUNTIME_CHAT_OUTPUT_BINDINGS_DIR_PATH: &str = "runtime/data/chat_output_bindings";
 pub const DEFAULT_AUTO_SYNC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_AUTO_SYNC_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// First downloads strictly below 5 MB start without confirmation (decimal MB).
+pub const CHAT_FILE_SYNC_AUTO_ACTIVATION_BYTES: u64 = 5 * 1000 * 1000;
 /// Historical attachment files remain readable and synchronized; new imports use the current file directory.
 pub const LEGACY_CHAT_ATTACHMENTS: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/data/chat_attachments", RuntimeStorageOwnership::Space);
@@ -340,6 +364,8 @@ pub const LEGACY_CHAT_ATTACHMENTS_DIR_PATH: &str = LEGACY_CHAT_ATTACHMENTS.path;
 pub const RUNTIME_SYNC: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/sync", RuntimeStorageOwnership::CoreNode);
 pub const RUNTIME_SYNC_DIR_PATH: &str = RUNTIME_SYNC.path;
+/// Node-local sync journal identity; portable snapshots must never carry it to another device.
+pub const RUNTIME_SYNC_LOCAL_DEVICE_ID_PATH: &str = "runtime/sync/local_device_id";
 pub const RUNTIME_SYNC_PREFERENCE_LAYOUT_PATH: &str = "runtime/sync/preference_layout.preferences.json";
 pub const RUNTIME_SYNC_PREFERENCES_PAYLOADS_DIR_PATH: &str = "runtime/sync/preferences_payloads";
 pub const RUNTIME_MODEL_CONNECTION_TEST_CACHE_DIR_PATH: &str =
@@ -410,12 +436,21 @@ pub const TOOLPKG_LOG_PATH: &str = "runtime/logs/toolpkg.log";
 
 pub const USER_PREFERENCES_PATH: &str =
     "runtime/config/preferences/user_preferences.preferences.json";
+/// Owns application language on this device independently of Space preferences.
+pub const APP_LANGUAGE_PREFERENCES: RuntimeStoragePathDefinition =
+    RuntimeStoragePathDefinition::exact(
+        "runtime/config/preferences/app_language.preferences.json",
+        RuntimeStorageOwnership::CoreNode,
+    );
+pub const APP_LANGUAGE_PREFERENCES_PATH: &str = APP_LANGUAGE_PREFERENCES.path;
 pub const ONBOARDING_PREFERENCES_PATH: &str =
     "runtime/config/preferences/onboarding_preferences";
 pub const REMOTE_ANNOUNCEMENT_PREFERENCES_PATH: &str =
     "runtime/config/preferences/remote_announcement_preferences";
 pub const SIDEBAR_DOCK_PREFERENCES_PATH: &str =
     "runtime/config/preferences/sidebar_dock.preferences.json";
+pub const PROVIDER_QUOTA_PREFERENCES_PATH: &str =
+    "runtime/config/preferences/provider_quota.preferences.json";
 pub const API_PREFERENCES_PATH: &str = "runtime/config/preferences/api_settings.json";
 /// Identifies the retired node-global environment file used only by the one-time package import.
 pub const LEGACY_ENV_PREFERENCES_PATH: &str =
@@ -430,6 +465,19 @@ pub const CHARACTER_GROUPS_PREFERENCES_PATH: &str =
     "runtime/config/preferences/character_groups.preferences.json";
 pub const WORKSPACES_PREFERENCES_PATH: &str =
     "runtime/config/preferences/workspaces.preferences.json";
+/// Runtime-backed rootfs storage used by OpenHarmony; Android and iOS own separate private roots.
+/// Retains node ownership for existing runtime-backed installations on all native hosts.
+pub const TERMINAL_ROOTFS: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::tree(
+    "runtime/terminal/rootfs",
+    RuntimeStorageOwnership::CoreNode,
+);
+pub const TERMINAL_ROOTFS_DIR_PATH: &str = TERMINAL_ROOTFS.path;
+/// Owns terminal launch profiles and device-specific executable/rootfs paths on this Core node.
+pub const TERMINAL_PROFILES: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::exact(
+    "runtime/config/preferences/terminal_profiles.json",
+    RuntimeStorageOwnership::CoreNode,
+);
+pub const TERMINAL_PROFILES_PATH: &str = TERMINAL_PROFILES.path;
 pub const PROMPT_TAGS_PREFERENCES_PATH: &str =
     "runtime/config/preferences/prompt_tags.preferences.json";
 pub const SHARED_MEMORY_STORES_PREFERENCES_PATH: &str =
@@ -509,9 +557,12 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     RUNTIME_SPACE_REMOVAL_EFFECTS,
     RUNTIME_SPACE_RECONCILE_CAPS,
     RUNTIME_SPACE_DOCTOR_COUNTERS,
+    TERMINAL_PROFILES,
+    TERMINAL_ROOTFS,
     RuntimeStoragePathDefinition::exact(CURRENT_CHAT_ID_PREFERENCES_PATH, RuntimeStorageOwnership::CoreNode),
     CLIENT_RUNTIME_BOOTSTRAP,
     RUNTIME_APPLICATION_ZOOM,
+    APP_LANGUAGE_PREFERENCES,
     RUNTIME_MODEL_CONNECTION_TESTS,
     // Model weights, native runtimes and installation inventories belong to this node.
     RuntimeStoragePathDefinition::tree(RUNTIME_LOCAL_MODELS_DIR_PATH, RuntimeStorageOwnership::CoreNode),
@@ -533,6 +584,8 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     EXTENSIONS_PLUGIN_DATA,
     RUNTIME_CLEAN_ON_EXIT,
     RUNTIME_APPLICATION_UPDATES,
+    RUNTIME_APPLICATION_UPDATE_BASES,
+    RUNTIME_APPLICATION_UPDATE_STATE,
     LEGACY_CHAT_ATTACHMENTS,
     RUNTIME_ATTACHMENT_SOURCES,
     RuntimeStoragePathDefinition::tree(RUNTIME_CHAT_OUTPUTS_DIR_PATH, RuntimeStorageOwnership::Space),
@@ -613,6 +666,10 @@ mod tests {
 
     #[test]
     fn resolves_registered_runtime_storage_ownership() {
+        assert_eq!(
+            runtimeStorageOwnership(APP_LANGUAGE_PREFERENCES_PATH).unwrap(),
+            RuntimeStorageOwnership::CoreNode
+        );
         assert_eq!(
             runtimeStorageOwnership(RUNTIME_MODEL_CONNECTION_TESTS_PATH).unwrap(),
             RuntimeStorageOwnership::CoreNode

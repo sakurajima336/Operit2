@@ -10,20 +10,26 @@ struct CoreRouteArguments {
     binding: Ident,
     permission: LitStr,
     sdk: bool,
+    stream: bool,
 }
 
 impl Parse for CoreRouteArguments {
-    /// Parses the binding identifier owned by one routed method annotation.
+    /// Parses the address argument and permission owned by one routed method annotation.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut binding = None;
+        let mut target = None;
         let mut permission = None;
         let mut sdk = false;
+        let mut stream = false;
         let mut create_binding = None;
         while !input.is_empty() {
             let name: Ident = input.parse()?;
             if name == "binding" {
                 input.parse::<Token![=]>()?;
                 binding = Some(input.parse::<Ident>()?);
+            } else if name == "target" {
+                input.parse::<Token![=]>()?;
+                target = Some(input.parse::<Ident>()?);
             } else if name == "permission" {
                 input.parse::<Token![=]>()?;
                 permission = Some(input.parse::<LitStr>()?);
@@ -32,17 +38,25 @@ impl Parse for CoreRouteArguments {
                 create_binding = Some(input.parse::<LitStr>()?);
             } else if name == "sdk" {
                 sdk = true;
+            } else if name == "stream" {
+                stream = true;
             } else {
                 return Err(Error::new(
                     name.span(),
-                    "expected `binding = argument`, `permission = \"scope:capability\"`, or `sdk`",
+                    "expected `binding = argument`, `target = argument`, `permission = \"scope:capability\"`, `create_binding = \"capability\"`, `stream`, or `sdk`",
                 ));
             }
             if input.peek(Token![,]) {
                 input.parse::<Token![,]>()?;
             }
         }
-        let binding = binding.ok_or_else(|| input.error("missing `binding = argument`"))?;
+        if binding.is_some() && target.is_some() {
+            return Err(input.error("choose either `binding` or `target`"));
+        }
+        if target.is_some() && create_binding.is_some() {
+            return Err(input.error("node routes cannot create bindings"));
+        }
+        let binding = binding.or(target).ok_or_else(|| input.error("missing `binding = argument` or `target = argument`"))?;
         if let Some(permission) = &permission {
             validate_permission(permission)?;
         }
@@ -56,6 +70,7 @@ impl Parse for CoreRouteArguments {
             binding,
             permission,
             sdk,
+            stream,
         })
     }
 }
@@ -98,11 +113,134 @@ pub fn operit_plugin_sdk_expose(_attribute: TokenStream, item: TokenStream) -> T
     item
 }
 
+/// Reads the same explicit ownership contract used by generated local proxy dispatch.
+fn owned_future_output(output: &ReturnType) -> Option<&Type> {
+    let ReturnType::Type(_, ty) = output else { return None; };
+    let Type::ImplTrait(future) = ty.as_ref() else { return None; };
+    if !future.bounds.iter().any(|bound| matches!(bound,
+        syn::TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static")) { return None; }
+    for bound in &future.bounds {
+        let syn::TypeParamBound::Trait(bound) = bound else { continue; };
+        let segment = bound.path.segments.last()?;
+        if segment.ident != "Future" { continue; }
+        let PathArguments::AngleBracketed(args) = &segment.arguments else { continue; };
+        for argument in &args.args {
+            if let GenericArgument::AssocType(output) = argument {
+                if output.ident == "Output" { return Some(&output.ty); }
+            }
+        }
+    }
+    None
+}
+
+/// Captures routed operations synchronously and exposes only futures independent of the service borrow.
+fn expand_owned_core_route(arguments: CoreRouteArguments, mut function: ImplItemFn, output: Type)
+    -> syn::Result<proc_macro2::TokenStream> {
+    let original = function.sig.ident.clone();
+    let local = format_ident!("__operit_core_local_{}", original);
+    let call = format_ident!("__operit_core_route_call_{}", original);
+    let push = format_ident!("__operit_core_route_push_{}", original);
+    let binding = format_ident!("__operit_core_binding_{}", original);
+    let permission = format_ident!("__operit_core_permission_{}", original);
+    let binding_name = arguments.binding.to_string();
+    let permission_value = arguments.permission;
+    let names = function_argument_names(&function)?;
+    if !names.iter().any(|name| name == &arguments.binding) {
+        return Err(Error::new_spanned(&function.sig, "Binding argument is missing"));
+    }
+    let reverse = function.sig.inputs.iter().filter_map(|arg| {
+        let FnArg::Typed(arg) = arg else { return None; };
+        let Type::Path(ty) = arg.ty.as_ref() else { return None; };
+        if ty.path.segments.last()?.ident != "ReverseStream" { return None; }
+        let Pat::Ident(name) = arg.pat.as_ref() else { return None; };
+        Some((name.ident.clone(), arg.ty.clone()))
+    }).collect::<Vec<_>>();
+    if reverse.len() > 1 { return Err(Error::new_spanned(&function.sig, "Routed methods accept one ReverseStream input")); }
+    let entries = names.iter().filter(|name| reverse.first().map(|v| &v.0) != Some(*name)).map(|name| quote! {
+        operit_rslink_runtime::core_arg_entry(stringify!(#name), &#name)
+            .expect("annotated route argument must be serializable")
+    });
+    let route_args = quote! { operit_rslink_runtime::core_route_args(vec![#(#entries),*]) };
+    let logical_output: ReturnType = syn::parse_quote!(-> #output);
+    let decode_response = route_call_decode(&logical_output);
+    let remote = if let Some((input, _)) = reverse.first() {
+        quote! { operit_rslink_runtime::core_route_reverse_stream(
+            runtime.as_ref(), stringify!(#original), args, #input).await.map_err(|error| error.message) }
+    } else { quote! {
+        let __core_route_response = operit_rslink_runtime::core_route_call_response(
+            runtime.as_ref(), stringify!(#original), args).await;
+        #decode_response
+    } };
+    let signature = function.sig.clone();
+    let attrs = function.attrs.clone();
+    let vis = function.vis.clone();
+    let decode = function.sig.inputs.iter().filter_map(|arg| {
+        let FnArg::Typed(arg) = arg else { return None; };
+        let Pat::Ident(name) = arg.pat.as_ref() else { return None; };
+        if reverse.first().map(|v| &v.0) == Some(&name.ident) { return None; }
+        let name = &name.ident;
+        let ty = owned_decode_type(&arg.ty);
+        Some(quote! { let #name: #ty = operit_rslink_runtime::decode_core_arg(&mut args, stringify!(#name))?; })
+    }).collect::<Vec<_>>();
+    let encoding = render_return_encoding(&logical_output);
+    let helper = if let Some((input, ty)) = reverse.first() { quote! {
+        /// Captures a typed input consumer before releasing the chat runtime lock.
+        #[doc(hidden)]
+        #vis fn #push(&mut self, request: operit_link::CorePushRequest, #input: #ty)
+            -> impl std::future::Future<Output = Result<(), operit_link::CoreLinkError>> + 'static {
+            let pending = (|| -> Result<_, operit_link::CoreLinkError> {
+                let mut args = operit_rslink_runtime::object_args(request.args)?;
+                #(#decode)*
+                Ok(self.#local(#(#names),*))
+            })();
+            async move { pending?.await.map_err(|error| operit_link::CoreLinkError::internal(error.to_string())) }
+        }
+    } } else { quote! {
+        /// Captures a value operation before releasing the chat runtime lock.
+        #[doc(hidden)]
+        #vis fn #call(&mut self, request: operit_link::CoreCallRequest)
+            -> impl std::future::Future<Output = Result<operit_link::CoreValue, operit_link::CoreLinkError>> + 'static {
+            let pending = (|| -> Result<_, operit_link::CoreLinkError> {
+                let mut args = operit_rslink_runtime::object_args(request.args)?;
+                #(#decode)*
+                Ok(self.#local(#(#names),*))
+            })();
+            async move { let __core_result = pending?.await; #encoding }
+        }
+    } };
+    function.sig.ident = local.clone();
+    Ok(quote! {
+        #(#attrs)*
+        #vis #signature {
+            if let Some(runtime) = operit_link::coreRouteRuntime() {
+                let args = #route_args;
+                if runtime.shouldRoute(stringify!(#original), &args).expect("annotated route resolution failed") {
+                    return Box::pin(async move { #remote })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = #output> + 'static>>;
+                }
+            }
+            Box::pin(self.#local(#(#names),*))
+                as std::pin::Pin<Box<dyn std::future::Future<Output = #output> + 'static>>
+        }
+        #[doc(hidden)]
+        #function
+        #[doc(hidden)]
+        #vis fn #binding() -> &'static str { #binding_name }
+        #[doc(hidden)]
+        #vis fn #permission() -> &'static str { #permission_value }
+        #helper
+    })
+}
+
 /// Generates the public routed entry point and its protocol-safe local implementation.
 fn expand_core_route(
     arguments: CoreRouteArguments,
     mut function: ImplItemFn,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let event_stream = arguments.stream;
+    if let Some(output) = owned_future_output(&function.sig.output).cloned() {
+        return expand_owned_core_route(arguments, function, output);
+    }
     let original_name = function.sig.ident.clone();
     let local_name = format_ident!("__operit_core_local_{}", original_name);
     let binding_argument = arguments.binding;
@@ -313,6 +451,7 @@ fn expand_core_route(
         &call_helper_name,
         &watch_snapshot_helper_name,
         &watch_helper_name,
+        event_stream,
     ) };
 
     function.sig = local_signature.clone();
@@ -351,6 +490,7 @@ fn render_route_helpers(
     call_helper_name: &Ident,
     watch_snapshot_helper_name: &Ident,
     watch_helper_name: &Ident,
+    event_stream: bool,
 ) -> proc_macro2::TokenStream {
     let argument_specs = function
         .sig
@@ -397,6 +537,28 @@ fn render_route_helpers(
     } else {
         quote! { self.#local_name(#(#call_arguments),*) }
     };
+    if event_stream {
+        return quote! {
+            /// Rejects snapshots for an ordered event source without a current value.
+            #[doc(hidden)]
+            pub async fn #watch_snapshot_helper_name(
+                &mut self, _request: &operit_link::CoreWatchRequest,
+            ) -> Result<operit_link::CoreValue, operit_link::CoreLinkError> {
+                Err(operit_link::CoreLinkError::new("EVENT_STREAM_HAS_NO_SNAPSHOT", "Event streams require a watch"))
+            }
+
+            /// Opens the annotated local event source through the shared Link stream adapter.
+            #[doc(hidden)]
+            pub async fn #watch_helper_name(
+                &mut self, request: operit_link::CoreWatchRequest,
+                _attachmentAdopter: std::sync::Arc<dyn Fn(Vec<operit_link::CoreStreamAttachment>) + Send + Sync>,
+            ) -> Result<operit_link::CoreEventStream, operit_link::CoreLinkError> {
+                let mut __core_args = operit_rslink_runtime::object_args(request.args.clone())?;
+                #(#decode_statements)*
+                Ok(operit_rslink_runtime::core_json_event_stream(#call_expression, request))
+            }
+        };
+    }
     let return_encoding = render_return_encoding(&function.sig.output);
     let is_state_flow = return_type_is_state_flow(&function.sig.output);
     let call_helper_body = quote! {

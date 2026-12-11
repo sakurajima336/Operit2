@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,9 @@ enum class WebviewPointerEventKind { Activate, Down, Enter, Leave, Up, Update };
 enum class WebviewDownloadEventKind {
   DownloadStarted,
   DownloadCompleted,
-  DownloadProgress
+  DownloadProgress,
+  DownloadFailed,
+  DownloadCancelled
 };
 
 enum class WebviewPermissionKind {
@@ -57,6 +60,7 @@ struct WebviewDownloadEvent {
   std::string resultFilePath;
   INT64 bytesReceived;
   INT64 totalBytesToReceive;
+  std::string error;
 };
 
 struct WebviewCookie {
@@ -137,6 +141,8 @@ struct EventRegistrations {
   EventRegistrationToken source_changed_token_{};
   EventRegistrationToken content_loading_token_{};
   EventRegistrationToken navigation_completed_token_{};
+  EventRegistrationToken navigation_starting_token_{};
+  EventRegistrationToken frame_navigation_starting_token_{};
   EventRegistrationToken history_changed_token_{};
   EventRegistrationToken document_title_changed_token_{};
   EventRegistrationToken cursor_changed_token_{};
@@ -161,6 +167,7 @@ public:
   friend class WebviewHost;
 
   typedef std::function<void(const std::string &)> UrlChangedCallback;
+  typedef std::function<void(const std::string &)> ExternalNavigationCallback;
   typedef std::function<void(WebviewLoadingState)> LoadingStateChangedCallback;
   typedef std::function<void(COREWEBVIEW2_WEB_ERROR_STATUS)>
       OnLoadErrorCallback;
@@ -221,6 +228,14 @@ public:
   /// Captures a PNG on demand and decodes its pixels to the existing BGRA contract.
   void CaptureSurfaceFrame(std::function<void(bool, const std::vector<uint8_t>&,
                                               size_t, size_t)> result);
+
+  /// Runs the browser's compressed compositor stream protocol on its owning STA.
+  void SurfaceStreamCommand(const std::string& command, const std::string& parameters,
+                            OperationCompletedCallback result);
+  /// Receives compressed compositor frames without PNG decoding or pixel readback.
+  void OnSurfaceStreamFrame(DevtoolsProtocolEventCallback callback) {
+    surface_stream_callback_ = std::move(callback);
+  }
 
 
   using LocalResourceReply = std::function<void(int, const std::string&,
@@ -287,10 +302,19 @@ public:
                                  WebviewHostResourceAccessKind accessKind);
   bool ClearVirtualHostNameMapping(const std::string &hostName);
 
-  void UpdateDownloadProgress(ICoreWebView2DownloadOperation *download);
+  void UpdateDownloadProgress(ICoreWebView2DownloadOperation *download, const std::string &id);
+  // Cancels the original engine response without replaying its request.
+  bool CancelDownload(const std::string &id);
+  // Removes transfer callbacks and its private staging file.
+  void ReleaseDownload(const std::string &id);
 
   void OnUrlChanged(UrlChangedCallback callback) {
     url_changed_callback_ = std::move(callback);
+  }
+
+  /// Receives application links after their native WebView navigation is cancelled.
+  void OnExternalNavigation(ExternalNavigationCallback callback) {
+    external_navigation_callback_ = std::move(callback);
   }
 
   void OnLoadError(OnLoadErrorCallback callback) {
@@ -368,12 +392,16 @@ private:
   bool is_valid_ = false;
   bool content_visible_ = true;
   bool host_visible_ = true;
+  bool surface_stream_active_ = false;
   float scale_factor_ = 1.0;
   wil::com_ptr<ICoreWebView2CompositionController> composition_controller_;
   wil::com_ptr<ICoreWebView2Controller3> webview_controller_;
   wil::com_ptr<ICoreWebView2> webview_;
   wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>
       devtools_protocol_event_receiver_;
+  wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> surface_stream_receiver_;
+  EventRegistrationToken surface_stream_token_{};
+  DevtoolsProtocolEventCallback surface_stream_callback_;
   wil::com_ptr<ICoreWebView2Settings> settings_;
   wil::com_ptr<ICoreWebView2Settings2> settings2_;
   std::string default_user_agent_;
@@ -396,8 +424,16 @@ private:
   EventRegistrations event_registrations_{};
 
   UrlChangedCallback url_changed_callback_;
+  ExternalNavigationCallback external_navigation_callback_;
+  std::set<UINT64> external_navigation_ids_;
   LoadingStateChangedCallback loading_state_changed_callback_;
   DownloadEventCallback download_event_callback_;
+  struct DownloadTransfer {
+    wil::com_ptr<ICoreWebView2DownloadOperation> operation;
+    EventRegistrationToken bytes_token{};
+    EventRegistrationToken state_token{};
+  };
+  std::map<std::string, DownloadTransfer> downloads_;
   OnLoadErrorCallback on_load_error_callback_;
   HttpResponseErrorCallback http_response_error_callback_;
   HistoryChangedCallback history_changed_callback_;

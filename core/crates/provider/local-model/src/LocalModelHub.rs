@@ -4,6 +4,7 @@ use operit_host_api::{HttpHost, HttpRequestData};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::LocalEngineCatalog::LocalEngineCatalog;
 use crate::LocalModelManifest::{
     LocalEngineKind, LocalEngineRequirement, LocalModelDriver, LocalModelFile,
     LocalModelInstallSource, LocalModelKind, LocalModelManifest, LocalModelSource,
@@ -51,7 +52,7 @@ impl LocalModelHubClient {
     }
 
     /// Searches Hugging Face or ModelScope for model repositories matching the query.
-    pub fn searchRepositories(
+    pub async fn searchRepositories(
         &self,
         sourceKind: LocalModelSourceKind,
         query: &str,
@@ -60,12 +61,12 @@ impl LocalModelHubClient {
         let query = query.trim();
         let limit = limit.clamp(1, 50);
         match sourceKind {
-            LocalModelSourceKind::ModelScope => self.searchModelScope(query, limit),
+            LocalModelSourceKind::ModelScope => self.searchModelScope(query, limit).await,
             LocalModelSourceKind::HuggingFace => {
-                self.searchHuggingFace("https://huggingface.co", sourceKind, query, limit)
+                self.searchHuggingFace("https://huggingface.co", sourceKind, query, limit).await
             }
             LocalModelSourceKind::HfMirror => {
-                self.searchHuggingFace("https://hf-mirror.com", sourceKind, query, limit)
+                self.searchHuggingFace("https://hf-mirror.com", sourceKind, query, limit).await
             }
             LocalModelSourceKind::DirectHttp => {
                 Err("DirectHttp source does not support online repository search".to_string())
@@ -74,7 +75,7 @@ impl LocalModelHubClient {
     }
 
     /// Inspects one remote repository on Hugging Face or ModelScope and builds an installable manifest.
-    pub fn inspectRepositoryManifest(
+    pub async fn inspectRepositoryManifest(
         &self,
         sourceKind: LocalModelSourceKind,
         repositoryInput: &str,
@@ -90,7 +91,7 @@ impl LocalModelHubClient {
         match detectedKind {
             LocalModelSourceKind::ModelScope => {
                 let revision = requestedRevision.unwrap_or("master");
-                self.inspectModelScopeRepo(&repository, revision)
+                self.inspectModelScopeRepo(&repository, revision).await
             }
             LocalModelSourceKind::HuggingFace => {
                 let revision = requestedRevision.unwrap_or("main");
@@ -99,7 +100,7 @@ impl LocalModelHubClient {
                     LocalModelSourceKind::HuggingFace,
                     &repository,
                     revision,
-                )
+                ).await
             }
             LocalModelSourceKind::HfMirror => {
                 let revision = requestedRevision.unwrap_or("main");
@@ -108,7 +109,7 @@ impl LocalModelHubClient {
                     LocalModelSourceKind::HfMirror,
                     &repository,
                     revision,
-                )
+                ).await
             }
             LocalModelSourceKind::DirectHttp => Err(
                 "DirectHttp source does not support automatic repository manifest inspection"
@@ -117,7 +118,7 @@ impl LocalModelHubClient {
         }
     }
 
-    fn searchModelScope(
+    async fn searchModelScope(
         &self,
         query: &str,
         limit: usize,
@@ -139,11 +140,11 @@ impl LocalModelHubClient {
                 ("Accept".to_string(), "application/json".to_string()),
             ],
             body,
-        )?;
+        ).await?;
         parseModelScopeSearchResponse(&response)
     }
 
-    fn searchHuggingFace(
+    async fn searchHuggingFace(
         &self,
         host: &str,
         sourceKind: LocalModelSourceKind,
@@ -157,11 +158,11 @@ impl LocalModelHubClient {
             &url,
             vec![("Accept".to_string(), "application/json".to_string())],
             Vec::new(),
-        )?;
+        ).await?;
         parseHuggingFaceSearchResponse(&response, sourceKind)
     }
 
-    fn inspectModelScopeRepo(
+    async fn inspectModelScopeRepo(
         &self,
         repository: &str,
         revision: &str,
@@ -175,7 +176,7 @@ impl LocalModelHubClient {
             &url,
             vec![("Accept".to_string(), "application/json".to_string())],
             Vec::new(),
-        )?;
+        ).await?;
         let files = parseModelScopeRepoFiles(&response)?;
         let sourceId = format!("modelscope-{}", sanitizeModelId(repository));
         let source = LocalModelSource {
@@ -198,7 +199,7 @@ impl LocalModelHubClient {
         )
     }
 
-    fn inspectHuggingFaceRepo(
+    async fn inspectHuggingFaceRepo(
         &self,
         host: &str,
         sourceKind: LocalModelSourceKind,
@@ -212,7 +213,7 @@ impl LocalModelHubClient {
             &treeUrl,
             vec![("Accept".to_string(), "application/json".to_string())],
             Vec::new(),
-        )?;
+        ).await?;
         let files = parseHuggingFaceRepoFiles(&treeResponse)?;
         let sourceId = format!("huggingface-{}", sanitizeModelId(repository));
         let baseHost = match sourceKind {
@@ -239,7 +240,7 @@ impl LocalModelHubClient {
         )
     }
 
-    fn executeJsonRequest(
+    async fn executeJsonRequest(
         &self,
         method: &str,
         url: &str,
@@ -249,6 +250,7 @@ impl LocalModelHubClient {
         let response = self
             .httpHost
             .executeHttpRequest(HttpRequestData {
+                tlsProfile: None,
                 url: url.to_string(),
                 method: method.to_string(),
                 headers,
@@ -261,7 +263,7 @@ impl LocalModelHubClient {
                 ignoreSsl: false,
                 proxyHost: String::new(),
                 proxyPort: 0,
-            })
+            }).await
             .map_err(|error| error.to_string())?;
         if response.statusCode < 200 || response.statusCode >= 300 {
             return Err(format!(
@@ -570,7 +572,7 @@ pub fn buildManifestFromRepoFiles(
             displayName: format!("{displayName} ({})", file.relativePath),
             description: format!("Imported GGUF chat model ({repository})"), kind: LocalModelKind::Chat,
             engine: LocalEngineKind::LlamaCpp, license: license.to_string(), homepage: homepage.to_string(),
-            languages, tags, engineRequirement: Some(LocalEngineRequirement { engineId: "llama-cpp".to_string(), version: "b11829".to_string() }),
+            languages, tags, engineRequirement: Some(LocalEngineCatalog::llamaCppRequirement()),
             driver: Some(LocalModelDriver::LlamaCpp { model: file.relativePath.clone() }),
             files: vec![toModelFile(&sourceId, file)], sources, installSource: LocalModelInstallSource::Files,
         });

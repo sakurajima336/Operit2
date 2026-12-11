@@ -12,7 +12,9 @@
 //! suffix or a `:tag`; the id with a relay's window mark (`[1m]`), `claude-` prefix or
 //! channel word (`nyro-`) taken off; the id spelt as models.dev spells it (version dots
 //! and dashes, case, gaps and snapshot dates aside); the id without a channel tag in
-//! brackets. Variants stay apart: `-pro-max` is not `-pro`, `-mini` is not the model.
+//! brackets. Provider prices use the same spelling normalization, indexed on load.
+//! Variants stay apart: `-pro-max` is not `-pro`, `-mini` is not the model, and
+//! `-economy` keeps its own price. Ambiguous normalized prices stay unknown.
 
 use std::collections::{HashMap, HashSet};
 
@@ -66,10 +68,10 @@ pub struct ModelsDevProviderModel {
     pub pricing: Option<ModelPricing>,
 }
 
-/// Converts a token window into the kilo-token context spec models are configured with.
+/// Converts a token window into the model context spec.
 pub fn contextSpec(tokens: u64) -> ModelContextSpec {
     ModelContextSpec {
-        maxContextLength: tokens as f32 / 1000.0,
+        maxContextTokens: ModelContextSpec::normalize_tokens(tokens as f64),
     }
 }
 
@@ -189,10 +191,10 @@ impl Votes {
 #[derive(Default)]
 struct CatalogProvider {
     models: Vec<ModelsDevProviderModel>,
-    byKey: HashMap<String, usize>,
-    byBare: HashMap<String, usize>,
-    byDashed: HashMap<String, usize>,
-    byCanonical: HashMap<String, usize>,
+    // One spelling can occur in several lookup stages; retain its key only once.
+    // Zero means absent; each stage keeps its own first model index plus one.
+    // Normalized spellings with different prices use usize::MAX to mark ambiguity.
+    aliases: HashMap<String, [usize; 6]>,
 }
 
 impl CatalogProvider {
@@ -204,39 +206,62 @@ impl CatalogProvider {
             facts: entry.facts(bare),
             pricing: entry.pricing.clone(),
         });
-        self.byKey.entry(key.to_lowercase()).or_insert(index);
-        self.byBare.entry(bare.to_string()).or_insert(index);
-        self.byDashed.entry(dashed(bare)).or_insert(index);
+        self.alias(key.to_lowercase(), 0, index);
+        self.alias(bare.to_string(), 1, index);
+        self.alias(dashed(bare), 2, index);
+        self.alias(sameModel(bare), 4, index);
         // A vendor's own entry also answers for the id models.dev says it is, which
         // relays serve it under: DeepSeek's deepseek-flash for deepseek-v4.1-flash.
         if let Some((maker, model)) = entry.canonical.as_deref().and_then(|id| id.split_once('/')) {
             if ownApi(providerId, maker) {
                 let canonical = bareId(model);
-                self.byCanonical.entry(dashed(&canonical)).or_insert(index);
-                self.byCanonical.entry(canonical).or_insert(index);
+                self.alias(dashed(&canonical), 3, index);
+                self.alias(sameModel(&canonical), 5, index);
+                self.alias(canonical, 3, index);
             }
         }
+    }
+
+    /// Records the first provider model for one spelling and lookup stage.
+    fn alias(&mut self, key: String, stage: usize, index: usize) {
+        let slot = &mut self.aliases.entry(key).or_default()[stage];
+        if *slot == 0 {
+            *slot = index + 1;
+        } else if stage >= 4
+            && *slot != usize::MAX
+            && self.models[*slot - 1].pricing != self.models[index].pricing
+        {
+            *slot = usize::MAX;
+        }
+    }
+
+    /// Reads the model index registered for a spelling at one lookup stage.
+    fn index(&self, key: &str, stage: usize) -> Option<usize> {
+        let slot = self.aliases.get(key)?[stage];
+        (slot != usize::MAX).then(|| slot.checked_sub(1)).flatten()
     }
 
     /// Finds the provider's entry for a model id.
     fn find(&self, modelId: &str) -> Option<&ModelsDevProviderModel> {
         let lowered = modelId.trim().to_lowercase();
-        if let Some(index) = self.byKey.get(&lowered) {
-            return Some(&self.models[*index]);
+        if let Some(index) = self.index(&lowered, 0) {
+            return Some(&self.models[index]);
         }
         let bare = bareId(&lowered);
         let bare = unprofiled(&bare).unwrap_or(bare);
         for wanted in [bare.clone(), cutAt(&bare, '('), cutAt(&bare, ':')] {
-            if let Some(index) = self.byBare.get(&wanted) {
-                return Some(&self.models[*index]);
+            if let Some(index) = self.index(&wanted, 1) {
+                return Some(&self.models[index]);
             }
         }
         let dashedBare = dashed(&bare);
-        self.byDashed
-            .get(&dashedBare)
-            .or_else(|| self.byCanonical.get(&bare))
-            .or_else(|| self.byCanonical.get(&dashedBare))
-            .map(|index| &self.models[*index])
+        let normalized = sameModel(&cutAt(&cutAt(&bare, '('), ':'));
+        self.index(&dashedBare, 2)
+            .or_else(|| self.index(&bare, 3))
+            .or_else(|| self.index(&dashedBare, 3))
+            .or_else(|| self.index(&normalized, 4))
+            .or_else(|| self.index(&normalized, 5))
+            .map(|index| &self.models[index])
     }
 }
 
@@ -253,22 +278,29 @@ pub struct ModelsDevCatalog {
 impl ModelsDevCatalog {
     /// Indexes models.dev's provider catalog (`api.json`) and lab catalog (`models.json`).
     pub fn parse(providerCatalog: &[u8], labCatalog: &[u8]) -> Result<Self, String> {
-        let providerCatalog: Value = serde_json::from_slice(providerCatalog)
+        let providers: Value = serde_json::from_slice(providerCatalog)
             .map_err(|error| format!("models.dev api.json is not valid JSON: {error}"))?;
-        let providerCatalog = providerCatalog
-            .as_object()
-            .filter(|providers| !providers.is_empty())
-            .ok_or_else(|| "models.dev api.json lists no providers".to_string())?;
-        let labCatalog: Value = serde_json::from_slice(labCatalog)
+        let models: Value = serde_json::from_slice(labCatalog)
             .map_err(|error| format!("models.dev models.json is not valid JSON: {error}"))?;
-        let labCatalog = labCatalog
-            .as_object()
+        Self::fromValues(&providers, &models)
+    }
+
+    /// Decodes the bundle once, without re-encoding and re-parsing each catalog.
+    pub fn parseBundle(reader: impl std::io::Read) -> Result<Self, String> {
+        let bundle: Value = serde_json::from_reader(reader).map_err(|error| error.to_string())?;
+        Self::fromValues(&bundle["providers"], &bundle["models"])
+    }
+
+    fn fromValues(providers: &Value, models: &Value) -> Result<Self, String> {
+        let providerCatalog = providers.as_object().filter(|providers| !providers.is_empty())
+            .ok_or_else(|| "models.dev api.json lists no providers".to_string())?;
+        let labCatalog = models.as_object()
             .ok_or_else(|| "models.dev models.json is not an object".to_string())?;
 
         let mut providers = HashMap::new();
         let mut endpoints: HashMap<String, Vec<String>> = HashMap::new();
         let mut votes: HashMap<String, Votes> = HashMap::new();
-        let mut canonicalEntries = Vec::new();
+        let mut canonicalVotes = HashMap::<String, Votes>::new();
         for (providerId, provider) in providerCatalog {
             let Some(provider) = provider.as_object() else {
                 continue;
@@ -299,18 +331,15 @@ impl ModelsDevCatalog {
                     .filter(|id| id.contains('/'))
                     .map(bareId);
                 if let Some(canonical) = canonical {
-                    canonicalEntries.push((canonical, entry));
+                    canonicalVotes.entry(canonical).or_default().add(&entry);
                 }
             }
             providers.insert(providerId.clone(), catalogProvider);
         }
         // A model no provider lists by its own id, only as an entry's canonical id, takes
         // those entries' word: relays serve it under that id.
-        let listed = votes.keys().cloned().collect::<HashSet<_>>();
-        for (canonical, entry) in &canonicalEntries {
-            if !listed.contains(canonical) {
-                votes.entry(canonical.clone()).or_default().add(entry);
-            }
+        for (canonical, vote) in canonicalVotes {
+            votes.entry(canonical).or_insert(vote);
         }
         // A model only its lab lists, as a gated one an account can still call, takes the
         // lab's word on it.
@@ -869,6 +898,44 @@ mod tests {
     }
 
     #[test]
+    fn bundle_parse_preserves_provider_facts_prices_and_invalid_entries() {
+        let expected = catalog();
+        let bundle = format!(r#"{{"providers":{PROVIDERS},"models":{LABS}}}"#);
+        let actual = ModelsDevCatalog::parseBundle(bundle.as_bytes()).unwrap();
+        assert_eq!(actual.facts, expected.facts);
+        assert_eq!(actual.normal, expected.normal);
+        assert_eq!(actual.endpoints, expected.endpoints);
+        for id in expected.providers.keys() {
+            let ids = [id.clone()];
+            let left = expected.providerModels(&ids);
+            let right = actual.providerModels(&ids);
+            assert_eq!(left.len(), right.len());
+            for (left,right) in left.iter().zip(&right) {
+                assert_eq!(left.modelId, right.modelId);
+                assert_eq!(left.facts, right.facts);
+                assert_eq!(left.pricing, right.pricing);
+            }
+        }
+        let invalid = ModelsDevCatalog::parse(br#"{"missing":null,"empty":{}}"#, b"{}").unwrap();
+        assert!(!invalid.providers.contains_key("missing"));
+        assert!(invalid.providers.contains_key("empty"));
+        assert!(ModelsDevCatalog::parse(b"[]",b"{}").is_err());
+        assert!(ModelsDevCatalog::parse(b"{}",b"{}").is_err());
+    }
+
+    #[test]
+    fn exact_and_bare_alias_collisions_keep_their_lookup_priority() {
+        let catalog = ModelsDevCatalog::parse(br#"{"relay":{"models":{
+            "maker/model-a":{"limit":{"context":4096}},
+            "model-a":{"limit":{"context":8192}}
+        }}}"#, b"{}").unwrap();
+        let relay = vec!["relay".to_string()];
+        assert_eq!(catalog.facts(&relay, "model-a").unwrap().contextTokens, Some(8192));
+        assert_eq!(catalog.facts(&relay, "other/model-a").unwrap().contextTokens, Some(4096));
+        assert_eq!(catalog.facts(&relay, "maker/model-a").unwrap().contextTokens, Some(4096));
+    }
+
+    #[test]
     fn recognizes_models_across_providers_by_bare_id() {
         let catalog = catalog();
         let other = catalog.facts(&[], "glm-5").expect("glm-5 from any provider");
@@ -926,6 +993,103 @@ mod tests {
             catalog.providerIdsFor("OPENAI", "https://api.openai.com/v1/chat/completions"),
             vec!["openai".to_string()]
         );
+    }
+
+    /// Keeps the economy model and the regular model at distinct provider prices.
+    fn economyCatalog() -> ModelsDevCatalog {
+        ModelsDevCatalog::parse(
+            br#"{
+                "volcengine": {
+                    "api": "https://ark.cn-beijing.volces.com/api/v3",
+                    "models": {
+                        "deepseek-v4-1-flash-economy-261017": {
+                            "limit": {"context": 1048576}, "tool_call": true,
+                            "cost": {"input": 0.12, "output": 0.48}
+                        },
+                        "deepseek-v4-1-flash-261017": {
+                            "cost": {"input": 0.15, "output": 0.6}
+                        }
+                    }
+                },
+                "byteplus": {
+                    "api": "https://ark.ap-southeast.bytepluses.com/api/v3",
+                    "models": {
+                        "deepseek-v4-1-flash-economy-261017": {
+                            "cost": {"input": 0.2, "output": 0.8}
+                        }
+                    }
+                }
+            }"#,
+            b"{}",
+        ).expect("economy catalog parses")
+    }
+
+    /// Resolves spelling and snapshot variations to the provider's economy price.
+    #[test]
+    fn normalized_prices_preserve_economy_and_provider_identity() {
+        let catalog = economyCatalog();
+        let ids = catalog.providerIdsFor(
+            "DOUBAO", "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+        );
+        assert_eq!(ids, vec!["volcengine".to_string()]);
+        for model in [
+            "deepseek-V4-1-flash-economy-261017",
+            "deepseek-v4.1-flash-economy-261017",
+            "DeepSeek V4p1 Flash Economy",
+            "vendor/deepseek_v4_1_flash_economy_20261017",
+        ] {
+            let price = catalog.price(&ids, model).expect("provider economy price");
+            assert_eq!(price.inputPricePerMillion, 0.12, "{model}");
+            assert_eq!(price.outputPricePerMillion, 0.48, "{model}");
+            let facts = catalog.facts(&ids, model).expect("provider economy facts");
+            assert_eq!(facts.catalogModelId, "deepseek-v4-1-flash-economy-261017");
+            assert_eq!(facts.contextTokens, Some(1_048_576));
+        }
+        assert_eq!(catalog.price(&ids, "deepseek-v4.1-flash").unwrap().inputPricePerMillion, 0.15);
+        assert_eq!(catalog.price(&["byteplus".to_string()],
+            "deepseek-v4.1-flash-economy").unwrap().inputPricePerMillion, 0.2);
+        assert!(catalog.price(&[], "deepseek-V4-1-flash-economy-261017").is_none());
+    }
+
+    /// Retains model variants instead of repeatedly shortening unknown names.
+    #[test]
+    fn normalized_prices_do_not_guess_model_prefixes() {
+        let catalog = economyCatalog();
+        let ids = ["volcengine".to_string()];
+        for model in [
+            "deepseek-v4.1-flash-economy-pro-261017",
+            "deepseek-v4.1-flash-mini-261017",
+            "deepseek-v4.1-flash-economy-2507",
+            "deepseek-v4.1-flash-economy-unknown",
+            "deepseek-v4.2-flash-economy-261017",
+        ] {
+            assert!(catalog.price(&ids, model).is_none(), "{model}");
+            assert!(catalog.facts(&ids, model).is_none(), "{model}");
+        }
+    }
+
+    /// Normalizes the maker's canonical model spelling when resolving its price.
+    #[test]
+    fn normalized_prices_resolve_canonical_ids() {
+        let catalog = catalog();
+        let ids = ["deepseek".to_string()];
+        let price = catalog.price(&ids, "DeepSeek V4p1 Flash 261017")
+            .expect("canonical provider price");
+        assert_eq!(price.inputPricePerMillion, 0.15);
+        assert_eq!(price.outputPricePerMillion, 0.6);
+    }
+
+    /// Rejects ambiguous normalized prices while retaining each exact snapshot price.
+    #[test]
+    fn normalized_price_collisions_do_not_pick_an_arbitrary_snapshot() {
+        let catalog = ModelsDevCatalog::parse(br#"{"relay":{"models":{
+            "model-5-20261017":{"cost":{"input":1,"output":2}},
+            "model-5-20261117":{"cost":{"input":3,"output":4}}
+        }}}"#, b"{}").unwrap();
+        let ids = ["relay".to_string()];
+        assert_eq!(catalog.price(&ids, "model-5-20261017").unwrap().inputPricePerMillion, 1.0);
+        assert_eq!(catalog.price(&ids, "model-5-20261117").unwrap().inputPricePerMillion, 3.0);
+        assert!(catalog.price(&ids, "model 5").is_none());
     }
 
     #[test]

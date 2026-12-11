@@ -184,16 +184,10 @@ impl StandardFileSystemTools {
     /// Drops timed-out sessions (and their partial files) before a new begin.
     fn evictExpiredSessions(&self) {
         let cutoff = nowMs() - SESSION_TIMEOUT_MS;
-        let mut guard = sessions().lock().expect("transfer sessions mutex poisoned");
-        let expired: Vec<String> = guard
-            .iter()
-            .filter(|(_, session)| session.createdMs < cutoff)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            if let Some(session) = guard.remove(&id) {
-                drop(session.filesystem.deleteFile(&session.tempPath, false));
-            }
+        let expired: Vec<_> = sessions().lock().expect("transfer sessions mutex poisoned")
+            .extract_if(|_, session| session.createdMs < cutoff).map(|(_, session)| session).collect();
+        for session in expired {
+            drop(session.filesystem.deleteFile(&session.tempPath, false));
         }
     }
 
@@ -696,10 +690,11 @@ impl StandardFileSystemTools {
     ) -> Result<Option<(TransferEndpoint, TransferEndpoint)>, String> {
         let mut endpoints: Vec<TransferEndpoint> = Vec::new();
         for name in pathParameters {
-            let value = parameterValue(tool, name);
-            if value.trim().is_empty() {
+            let parameter = parameterValue(tool, name);
+            if parameter.trim().is_empty() {
                 continue;
             }
+            let value = self.transferAddress(&parameter)?;
             if splitQualified(&value) {
                 let state = self.transferRuntimeSupport().coreNodeRouteState().map_err(|error| {
                     format!("Cross-device path '{value}' requires CoreNode routing: {error}")
@@ -872,5 +867,5 @@ fn extract_size_sha(value: &serde_json::Value) -> Option<(i64, String)> {
 
 /// Syntactic check mirroring the resolver's prefix rule.
 fn splitQualified(text: &str) -> bool {
-    crate::runtime_support::splitQualifiedVfsPath(text).is_some()
+    operit_vfs::VfsPath::splitNodePath(text).is_some()
 }

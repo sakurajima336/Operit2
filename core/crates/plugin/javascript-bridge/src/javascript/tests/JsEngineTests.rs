@@ -1,4 +1,4 @@
-use super::JsEngineState;
+use super::{JsEngineState, JsIntermediateCallback};
 use crate::javascript::TestJsToolsHost::{expect_js_output, register_test_runtime_storage};
 use operit_host_api::HostManager::{
     setDefaultHostJavaScriptRuntimeHost, setDefaultHostRuntimeTaskSchedulerHost,
@@ -12,7 +12,7 @@ use operit_host_native_scheduler::{
 use operit_plugin_sdk::execution_result::JsExecutionErrorKind;
 use operit_plugin_sdk::javascript::{
     JsExecutionHost, JsToolCallRequest, JsToolCallResult, JsToolCallResultData,
-    JsToolNameResolutionRequest, JsToolPkgIpcCompletion, JsToolPkgIpcRequest,
+    JsToolNameResolutionRequest, JsToolPkgIpcRequest,
     JsToolPkgResourceRequest, JsToolPkgWasmRequest, JsToolPkgWasmResult, ToolPkgConfigScope,
     ToolPkgExecutionContext, ToolPkgTextResourceHost,
 };
@@ -29,6 +29,32 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
+
+#[path = "JsCallContextTests.rs"]
+mod call_context_tests;
+
+#[path = "PluginParseGateTests.rs"]
+mod plugin_parse_gate;
+
+/// Direct package script calls read metadata while the bound ToolPkg manifest remains authoritative.
+#[tokio::test(flavor = "current_thread")]
+async fn standalone_metadata_selects_api_contract_for_each_execution() {
+    ensure_test_runtime_root();
+    let engine = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
+    for (declaration, version) in [("", "1.0.0"), (r#", api_version: "2.0.0""#, "2.0.0"), (r#", api_version: "1.0.1""#, "1.0.1")] {
+        let script = format!("/* METADATA {{name: direct{declaration}}} */ exports.run = async function() {{ await Promise.resolve(); return __operitToolPkgApi.currentVersion(); }};");
+        let result = engine.execute_script_function(&script, "run", &testParams(), &BTreeMap::new(), None, true, None).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<String>(&result).unwrap(), version);
+    }
+    let error = engine.execute_script_function("/* METADATA {name: invalid, api_version: '3.0.0'} */ exports.run = function() { throw new Error('must not execute'); };", "run", &testParams(), &BTreeMap::new(), None, true, None).await.unwrap_err();
+    assert_eq!(error.kind, JsExecutionErrorKind::InvalidRequest);
+    assert!(error.to_string().contains("not supported"));
+    engine.destroy();
+    let bound = newTestIpcEngine(Arc::new(TestPluginConfigExecutionHost::default()));
+    let result = bound.execute_script_function("/* METADATA {name: legacy} */ exports.run = function() { return __operitToolPkgApi.currentVersion(); };", "run", &testParams(), &BTreeMap::new(), None, true, None).await.unwrap().unwrap();
+    assert_eq!(result, "\"2.0.0\"");
+    bound.destroy();
+}
 
 #[path = "../../../../../tool/services/src/tools/packTool/ToolPkgComposeDslProtocol.rs"]
 mod ToolPkgComposeDslProtocol;
@@ -237,6 +263,40 @@ async fn hook_caller_getters_use_native_snapshot_in_v1_and_v2() {
     }
 }
 
+/// Keeps business input clean while the actual engine retains native context across asynchronous tool forwarding.
+#[tokio::test]
+async fn package_runtime_metadata_is_detached_before_forwarding_business_arguments() {
+    let host = Arc::new(TestPluginConfigExecutionHost::default());
+    *host.callerContext.lock().unwrap() = Some(serde_json::json!({
+        "callerName": "Native caller", "chatId": "native-chat",
+        "participantId": "native-participant", "extensionOwner": "test.package",
+    }));
+    let engine = newTestIpcEngine(host);
+    let params = BTreeMap::from([
+        ("text".into(), serde_json::json!("性能")),
+        ("nested".into(), serde_json::json!({"__operit_environment_owner": "authored data"})),
+        ("toolPkgId".into(), serde_json::json!("test.package")),
+        ("containerPackageName".into(), serde_json::json!("test.package")),
+        ("__operit_toolpkg_runtime_kind".into(), serde_json::json!("sandbox")),
+    ]);
+    let script = r#"
+        exports.forward = async function(input) {
+            var participant = getCallerParticipantId();
+            var forwarded = await toolCall('echo', input);
+            return { input: input, forwarded: forwarded, participant: participant,
+                chat: getChatId(), caller: getCallerName() };
+        };
+    "#;
+    let result = engine.execute_script_function(script, "forward", &params, &BTreeMap::new(), None, true, None).await.unwrap().unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    let business = serde_json::json!({"text": "性能", "nested": {"__operit_environment_owner": "authored data"}});
+    assert_eq!(result, serde_json::json!({
+        "input": business, "forwarded": business, "participant": "native-participant",
+        "chat": "native-chat", "caller": "Native caller",
+    }));
+    engine.destroy();
+}
+
 /// Returns the repository root above core/crates/plugin/javascript-bridge.
 #[allow(non_snake_case)]
 fn testRepositoryRoot() -> &'static Path {
@@ -268,6 +328,7 @@ pub(super) fn newTestJsEngineState(
         None,
         Arc::new(Mutex::new(None)),
         operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(),
+        Arc::default(),
     )
         .expect("test JavaScript state must initialize")
 }
@@ -291,6 +352,7 @@ struct TestPluginConfigExecutionHost {
     toolCatalogError: Arc<Mutex<Option<String>>>,
     callerContext: Arc<Mutex<Option<Value>>>,
     capturedCallerContext: Option<Value>,
+    legacyShellCalls: Arc<Mutex<Vec<Value>>>,
     #[cfg(not(target_arch = "wasm32"))]
     toolPkgIpcThreadName: Arc<Mutex<Option<String>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -394,6 +456,24 @@ impl JsExecutionHost for TestPluginConfigExecutionHost {
         &self,
         request: JsToolCallRequest,
     ) -> operit_plugin_sdk::javascript::JsExecutionCompletion<JsToolCallResult> {
+        if matches!(request.tool_name.as_str(), "create_terminal_session" | "execute_in_terminal_session" | "close_terminal_session" | "get_terminal_session_screen") {
+            self.legacyShellCalls.lock().unwrap().push(serde_json::json!({
+                "tool": request.tool_name, "params": request.parameters,
+            }));
+            let data = match request.tool_name.as_str() {
+                "create_terminal_session" => {
+                    let terminal_type = request.parameters.get("type").unwrap();
+                    serde_json::json!({"sessionId":"native-shell", "terminalType":terminal_type, "platform":"android", "terminal":"android-system", "isNewSession":true})
+                }
+                "execute_in_terminal_session" => {
+                    let command = request.parameters.get("command").and_then(Value::as_str).unwrap();
+                    serde_json::json!({"command":command, "output":"raw native output\n", "exitCode":if command == "denied" { 1 } else { 0 }, "timedOut":command == "timeout"})
+                }
+                "get_terminal_session_screen" => serde_json::json!({"sessionId":request.parameters["session_id"], "commandRunning":false, "content":"idle", "rows":1, "cols":4, "platform":"android", "terminal":"android-system", "terminalType":"shell"}),
+                _ => serde_json::json!({"success":true, "sessionId":"native-shell", "message":"closed"}),
+            };
+            return Box::pin(async move { JsToolCallResult { success:true, data:JsToolCallResultData::Value(data), error:None } });
+        }
         if request.tool_name == "storage_request" {
             let decoded = request.parameters.get("request").cloned()
                 .ok_or_else(|| "Missing storage request".to_string())
@@ -641,22 +721,22 @@ impl JsExecutionHost for TestPluginConfigExecutionHost {
     /// Rejects unexpected Compose DSL controller commands.
     fn handle_compose_webview_controller_command(
         &self,
-        _payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        panic!("Compose DSL WebView control is not part of the plugin config test")
+        _payload: serde_json::Value,
+    ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<serde_json::Value, String>> {
+        Box::pin(async { panic!("Compose DSL WebView control is not part of the plugin config test") })
     }
 
     /// Rejects unexpected Compose DSL file-picker requests.
     fn open_compose_file_picker(
         &self,
-        _payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        panic!("Compose DSL file picking is not part of the plugin config test")
+        _payload: serde_json::Value,
+    ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<serde_json::Value, String>> {
+        Box::pin(async { panic!("Compose DSL file picking is not part of the plugin config test") })
     }
 
     /// Rejects unexpected Compose DSL file-save requests.
-    fn save_compose_file(&self, _payload: &serde_json::Value) -> Result<serde_json::Value, String> {
-        panic!("Compose DSL file saving is not part of the plugin config test")
+    fn save_compose_file(&self, _payload: serde_json::Value) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<serde_json::Value, String>> {
+        Box::pin(async { panic!("Compose DSL file saving is not part of the plugin config test") })
     }
 
     /// Rejects unexpected package state access.
@@ -665,8 +745,8 @@ impl JsExecutionHost for TestPluginConfigExecutionHost {
     }
 
     /// Rejects unexpected package import.
-    fn import_package(&self, _package_name: &str) -> Result<String, String> {
-        panic!("Package import is not part of the plugin config test")
+    fn import_package(&self, _package_name: &str) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<String, String>> {
+        Box::pin(async { panic!("Package import is not part of the plugin config test") })
     }
 
     /// Rejects unexpected package removal.
@@ -690,72 +770,55 @@ impl JsExecutionHost for TestPluginConfigExecutionHost {
     }
 
     /// Handles the asynchronous ToolPkg IPC regression request.
-    fn invoke_toolpkg_ipc_async(
+    fn invoke_toolpkg_ipc(
         &self,
         request: JsToolPkgIpcRequest,
-        completion: JsToolPkgIpcCompletion,
-    ) -> Result<(), String> {
+    ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<Value, String>> {
         let threadName = self.toolPkgIpcThreadName.clone();
-        let target = self
-            .toolPkgIpcTarget
-            .lock()
-            .expect("test IPC target lock")
-            .clone();
-        std::thread::Builder::new()
-            .name("OperitToolPkgIpc".to_string())
-            .spawn(move || {
-                *threadName
-                    .lock()
-                    .expect("ToolPkg IPC thread-name mutex poisoned") =
-                    std::thread::current().name().map(str::to_string);
-                if let Some((engine, mainScript)) = target {
-                    let mut params = testParams();
-                    for (name, value) in [
-                        ("__operit_ui_package_name", request.package_target.clone()),
-                        ("__operit_execution_context_key", format!("toolpkg_main:{}", request.package_target)),
-                        ("__operit_toolpkg_runtime_kind", "main".to_string()),
-                        ("__operit_script_screen", "dist/main.js".to_string()),
-                        ("__operit_inline_function_name", "__test_ipc_dispatch__".to_string()),
-                        ("__operit_inline_function_source", r#"async function(params) {
-                            return await globalThis.__operitInvokeToolPkgIpcLocal(params.channel, params.payload, params.callerContextKey);
-                        }"#.to_string()),
-                    ] { params.insert(name.to_string(), Value::String(value)); }
-                    params.insert("channel".to_string(), Value::String(request.channel));
-                    params.insert("payload".to_string(), request.payload);
-                    params.insert("callerContextKey".to_string(), Value::String(request.caller_context_key));
-                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                        .expect("test target runtime must start");
-                    let output = runtime.block_on(engine.execute_script_function_async(
-                        mainScript, "__test_ipc_dispatch__".to_string(), params,
-                        BTreeMap::new(), None, true, None,
-                    ));
-                    let result = output.map_err(|error| error.to_string()).and_then(|output| {
-                        operit_plugin_sdk::execution_result::decode_js_execution_result_value(output.as_deref())
-                            .map_err(|error| error.to_string())
-                    });
-                    completion(result);
-                    return;
-                }
-                let valueSource = if request.channel == "operit.context.run" {
-                    request.payload.get("envs")
-                } else {
-                    Some(&request.payload)
-                };
-                let result = valueSource
-                    .and_then(|value| value.get("value"))
-                    .and_then(Value::as_i64)
-                    .map(|value| serde_json::json!({ "value": value + 1 }))
-                    .unwrap_or_else(|| serde_json::json!({}));
-                completion(Ok(result))
-            })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let target = self.toolPkgIpcTarget.lock().expect("test IPC target lock").clone();
+        Box::pin(async move {
+            *threadName
+                .lock()
+                .expect("ToolPkg IPC thread-name mutex poisoned") =
+                std::thread::current().name().map(str::to_string);
+            if let Some((engine, mainScript)) = target {
+                let mut params = testParams();
+                for (name, value) in [
+                    ("__operit_ui_package_name", request.package_target.clone()),
+                    ("__operit_execution_context_key", format!("toolpkg_main:{}", request.package_target)),
+                    ("__operit_toolpkg_runtime_kind", "main".to_string()),
+                    ("__operit_script_screen", "dist/main.js".to_string()),
+                    ("__operit_inline_function_name", "__test_ipc_dispatch__".to_string()),
+                    ("__operit_inline_function_source", r#"async function(params) {
+                        return await globalThis.__operitInvokeToolPkgIpcLocal(params.channel, params.payload, params.callerContextKey);
+                    }"#.to_string()),
+                ] { params.insert(name.to_string(), Value::String(value)); }
+                params.insert("channel".to_string(), Value::String(request.channel));
+                params.insert("payload".to_string(), request.payload);
+                params.insert("callerContextKey".to_string(), Value::String(request.caller_context_key));
+                let output = engine.execute_script_function_async(
+                    mainScript, "__test_ipc_dispatch__".to_string(), params,
+                    BTreeMap::new(), None, true, None,
+                ).await;
+                return output.map_err(|error| error.to_string()).and_then(|output| {
+                    operit_plugin_sdk::execution_result::decode_js_execution_result_value(output.as_deref())
+                        .map_err(|error| error.to_string())
+                });
+            }
+            let valueSource = if request.channel == "operit.context.run" {
+                request.payload.get("envs")
+            } else {
+                Some(&request.payload)
+            };
+            let result = valueSource
+                .and_then(|value| value.get("value"))
+                .and_then(Value::as_i64)
+                .map(|value| serde_json::json!({ "value": value + 1 }))
+                .unwrap_or_else(|| serde_json::json!({}));
+            Ok(result)
+        })
     }
 
-    /// Completes one JavaScript runtime turn immediately in native unit tests.
-    fn wait_for_javascript_runtime_turn(&self) -> operit_host_api::HostRuntimeTurnFuture {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 /// Verifies failed structured tool envelopes reject with their message instead of leaking JSON.
@@ -1029,8 +1092,8 @@ async fn javascript_timer_can_win_race_against_async_tool_call() {
 }
 
 /// Verifies detached-call lifecycle queries return structured booleans without JSON text.
-#[test]
-fn detached_call_preparation_accepts_boolean_result() {
+#[tokio::test]
+async fn detached_call_preparation_accepts_boolean_result() {
     testJavaScriptRuntimeHost();
     register_test_runtime_storage("js-engine-tests");
     let mut state = newTestJsEngineState(None);
@@ -1042,7 +1105,36 @@ fn detached_call_preparation_accepts_boolean_result() {
 
     state
         .advanceDetachedJavaScriptExecution()
+        .await
         .expect("detached JavaScript call preparation must accept a boolean predicate");
+}
+
+/// Reuses the native admission slots while one script repeatedly cancels long timers.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_long_timers_release_host_admission() {
+    let engine = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
+    let result = engine.execute_script_function_with_timeout_millis(
+        r#"
+            exports.poll = async function() {
+                for (let batch = 0; batch < 80; batch++) {
+                    for (let index = 0; index < 64; index++) {
+                        clearTimeout(setTimeout(() => {}, 60_000));
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                }
+                return 'done';
+            };
+        "#,
+        "poll",
+        &testParams(),
+        &BTreeMap::new(),
+        None,
+        true,
+        15_000,
+        None,
+    ).await;
+    assert_eq!(expect_js_output(result, "repeated timer cancellation"), "\"done\"");
+    engine.destroy();
 }
 
 /// Verifies clearing a timer from another call releases the timer owner's reference.
@@ -1603,6 +1695,64 @@ fn toolpkg_ipc_local_call_returns_handler_result() {
     );
 }
 
+/// Original callback source remains attached to its function across later selective compilations.
+#[test]
+fn async_callback_source_preserves_unicode_nested_callbacks_and_ownership() {
+    let mut state = newTestJsEngineState(None);
+    let script = r#"
+        const heading = '角色卡 😀';
+        async function outer(value) {
+            const inner = async () => { await Promise.resolve(); return '嵌套 🧭'; };
+            return await inner();
+        }
+        exports.inspect = function() {
+            globalThis.retainedAsyncSource = outer;
+            return outer.toString();
+        };
+    "#;
+    let output = state.execute_script_function_on_current_thread(
+        super::JsTextResourceSource::ExecutionHost, script, "inspect", &testParams(),
+        &BTreeMap::new(), None, true, 60, None,
+    );
+    let original: String = serde_json::from_str(&expect_js_output(output, "original async source")).unwrap();
+    let start = script.find("async function outer").unwrap();
+    let end = script.find("\n        exports.inspect").unwrap();
+    assert_eq!(original, script[start..end].trim_end());
+    let other = r#"exports.inspect = function() { return globalThis.retainedAsyncSource.toString(); };"#;
+    let output = state.execute_script_function_on_current_thread(
+        super::JsTextResourceSource::ExecutionHost, other, "inspect", &testParams(),
+        &BTreeMap::new(), None, true, 60, None,
+    );
+    assert_eq!(serde_json::from_str::<String>(&expect_js_output(output, "retained source")).unwrap(), original);
+}
+
+/// Selective lowering retains synchronous bindings for helper names and preserves execution order and strictness.
+#[test]
+fn selective_async_compilation_preserves_shared_scope_and_statement_order() {
+    let mut state = newTestJsEngineState(None);
+    let script = r#"
+        const _run = 41;
+        const events = [];
+        function plain( value ) { /* exact_sync */ return value; }
+        events.push('before');
+        async function run() { await Promise.resolve(); return _run + 1; }
+        // A synchronous statement after a lowered declaration must still run at its original position.
+        events.push('after');
+        exports.inspect = async function() {
+            return {result: await run(), events, source: plain.toString(), strict: (function() { 'use strict'; return this === undefined; })()};
+        };
+    "#;
+    let output = state.execute_script_function_on_current_thread(
+        super::JsTextResourceSource::ExecutionHost, script, "inspect", &testParams(),
+        &BTreeMap::new(), None, true, 60, None,
+    );
+    let value: Value = serde_json::from_str(&expect_js_output(output, "selective async execution")).unwrap();
+    assert_eq!(value["result"], 42);
+    assert_eq!(value["events"], serde_json::json!(["before", "after"]));
+    assert_eq!(value["source"], "function plain( value ) { /* exact_sync */ return value; }");
+    assert_eq!(value["strict"], true);
+}
+
 /// Serialized native async runners compile in the destination with registered context bindings.
 #[test]
 fn runtime_context_with_context_runs_local_main_runner() {
@@ -1690,8 +1840,8 @@ async fn toolpkg_ipc_cross_runtime_dispatch_is_asynchronous() {
         host.toolPkgIpcThreadName
             .lock()
             .expect("ToolPkg IPC thread-name mutex poisoned")
-            .as_deref(),
-        Some("OperitToolPkgIpc")
+            .as_deref().map(|name| name.starts_with("operit-w-")),
+        Some(true)
     );
     engine.destroy();
 }
@@ -1729,7 +1879,7 @@ async fn toolpkg_ipc_retains_ui_target_after_overlapping_render() {
     finishGatedTool(&host);
     let result = expect_js_output(action.await, "IPC after overlapping render");
     assert_eq!(result["actionResult"], serde_json::json!({"explicit": {"value": 42}, "implicit": {"value": 43}}));
-    assert_eq!(host.toolPkgIpcThreadName.lock().unwrap().as_deref(), Some("OperitToolPkgIpc"));
+    assert_eq!(host.toolPkgIpcThreadName.lock().unwrap().as_deref().map(|name| name.starts_with("operit-w-")), Some(true));
     engine.destroy();
 }
 
@@ -1992,6 +2142,90 @@ async fn pending_call_releases_state_and_preserves_call_context() {
     engine.destroy();
 }
 
+/// Immediate Host completions keep waking successive awaits while calls share a resident runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn successive_host_completions_resume_concurrent_resident_calls() {
+    let engine = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
+    let mut calls = Vec::new();
+    for index in 0..8 {
+        let worker = engine.clone();
+        calls.push(tokio::spawn(worker.execute_script_function(
+            r#"globalThis.sharedSweepQueue = globalThis.sharedSweepQueue || Promise.resolve();
+            exports.sweep = function() {
+                const owner = globalThis.__operitCurrentCallId;
+                const result = globalThis.sharedSweepQueue.then(async function() {
+                for (let index = 0; index < 256; index++) {
+                    const screen = await toolCall('echo', { index: index });
+                    if (screen.index !== index) throw new Error('Host result crossed calls');
+                    if (globalThis.__operitCurrentCallId !== owner) throw new Error('Host continuation lost owner');
+                    await toolCall('echo', { closed: index });
+                }
+                return getEnv('CALL_OWNER');
+                });
+                globalThis.sharedSweepQueue = result.then(function() {}, function() {});
+                return result;
+            };"#,
+            "sweep", &testParams(),
+            &BTreeMap::from([("CALL_OWNER".into(), index.to_string())]),
+            None, true, None,
+        )));
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for (index, call) in calls.into_iter().enumerate() {
+            assert_eq!(expect_js_output(call.await.unwrap(), "successive Host results"), format!("\"{index}\""));
+        }
+    }).await.expect("Completed Host calls must resume every pending resident call");
+    assert_eq!(executionSessionCounts(&engine).await, (0, 0));
+    engine.destroy();
+}
+
+/// Packaged idle cleanup resumes every screen and close across reused main-runtime calls.
+#[tokio::test(flavor = "current_thread")]
+async fn super_admin_resident_idle_sweeps_resume_host_completions() {
+    let root = testRepositoryRoot().join("plugins/packages/buildin/super_admin/dist");
+    let resources = BTreeMap::from([("dist/sessions.js".into(), std::fs::read_to_string(root.join("sessions.js")).unwrap())]);
+    let host = Arc::new(TestPluginConfigExecutionHost::default());
+    testJavaScriptRuntimeHost();
+    register_test_runtime_storage("js-engine-tests");
+    let engine = super::JsEngine::new_toolpkg_execution_engine(host.clone(), ToolPkgExecutionContext {
+        context_key: "toolpkg_main:com.operit.super_admin".into(),
+        container_package_name: "com.operit.super_admin".into(), api_version: "2.0.0".into(),
+        text_resource_host: Arc::new(StaticToolPkgTextResourceHost { resources }),
+    }).unwrap();
+    let script = r#"
+        const sessions = require('./sessions');
+        globalThis.idleTestClock = 0;
+        Date.now = function() { return globalThis.idleTestClock; };
+        exports.track = async function(params) {
+            await sessions.receiveSessionRequest({ action: 'track', sessionId: params.id, sessionName: params.family });
+            await sessions.receiveSessionRequest({ action: 'release_session', sessionId: params.id });
+        };
+        exports.sweep = async function() {
+            globalThis.idleTestClock += 600001;
+            await sessions.sweepIdleSessions();
+            return 'swept';
+        };
+    "#;
+    let mut params = testParams();
+    params.insert("__operit_ui_package_name".into(), "com.operit.super_admin".into());
+    params.insert("__operit_script_screen".into(), "dist/main.js".into());
+    params.insert("__operit_toolpkg_runtime_kind".into(), "main".into());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for round in 0..32 {
+            for profile in ["proot", "shell"] {
+                let mut tracked = params.clone();
+                tracked.insert("id".into(), format!("{round}:{profile}").into());
+                tracked.insert("family".into(), profile.into());
+                engine.execute_script_function(script, "track", &tracked, &BTreeMap::new(), None, true, None).await.unwrap();
+            }
+            assert_eq!(expect_js_output(engine.execute_script_function(script, "sweep", &params, &BTreeMap::new(), None, true, None).await, "resident idle sweep"), "\"swept\"");
+        }
+    }).await.expect("Every completed screen and close must resume the resident cleanup hook");
+    assert_eq!(host.legacyShellCalls.lock().unwrap().len(), 128);
+    assert_eq!(executionSessionCounts(&engine).await, (0, 0));
+    engine.destroy();
+}
+
 /// A package awaiting a synchronous host tool must leave another package's tools and timers usable.
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "current_thread")]
@@ -2105,6 +2339,7 @@ fn abandoned_async_request_cancels_affine_session() {
             .expect("host wait must have started before cancellation");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        assertGatedToolCancelled(&toolHost).await;
     });
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
@@ -2131,7 +2366,6 @@ fn abandoned_async_request_cancels_affine_session() {
         assert!(Instant::now() < deadline, "abandoned affine session leaked");
         std::thread::sleep(Duration::from_millis(1));
     }
-    finishGatedTool(&host);
     engine.destroy();
 }
 
@@ -2174,7 +2408,7 @@ async fn cancelled_busy_cleanup_is_bounded_and_realm_is_reusable() {
         ).await;
         assert_eq!(expect_js_output(output, "realm after hostile cancellation cleanup"), "\"ready\"");
     }).await.expect("cancelled cleanup must terminate without occupying the JS worker");
-    finishGatedTool(&host);
+    assertGatedToolCancelled(&host).await;
     engine.destroy();
 }
 
@@ -2226,8 +2460,8 @@ fn runtime_context_cross_runtime_dispatch_is_asynchronous() {
         host.toolPkgIpcThreadName
             .lock()
             .expect("ToolPkg IPC thread-name mutex poisoned")
-            .as_deref(),
-        Some("OperitToolPkgIpc")
+            .as_deref().map(|name| name.starts_with("operit-w-")),
+        Some(true)
     );
     engine.destroy();
 }
@@ -2765,7 +2999,7 @@ async fn registered_commonjs_callbacks_survive_module_reload() {
     let registration = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
     let capture = registration.execute_toolpkg_main_registration_function_with_text_resources(
         main, "registerToolPkg", &params, Some(resources.clone()),
-    ).expect("CommonJS callback registration");
+    ).await.expect("CommonJS callback registration");
     registration.destroy();
     let mut definitions: Vec<Value> = [&capture.publicApis, &capture.appLifecycleHooks, &capture.coreCommands]
         .iter().flat_map(|items| items.iter().map(|item| serde_json::from_str(item).unwrap())).collect();
@@ -2793,8 +3027,8 @@ async fn registered_commonjs_callbacks_survive_module_reload() {
 }
 
 /// Registration preserves named UI exports without executing their module in the capture realm.
-#[test]
-fn registration_preserves_named_lazy_module_exports() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_preserves_named_lazy_module_exports() {
     use operit_plugin_sdk::toolpkg::ToolPkgMainRegistrationScriptParser::ToolPkgMainRegistrationScriptParser;
     use operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgMainRegistrationParseResult;
     let engine = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
@@ -2810,7 +3044,7 @@ fn registration_preserves_named_lazy_module_exports() {
             return true;
         };
     "#;
-    let parsed = ToolPkgMainRegistrationScriptParser::parse(source, "test.exports", "dist/main.js", &engine);
+    let parsed = ToolPkgMainRegistrationScriptParser::parse(source, "test.exports", "dist/main.js", &engine).await;
     let ToolPkgMainRegistrationParseResult::Success { registration } = parsed else { panic!("{parsed:?}"); };
     assert_eq!(registration.uiRoutes[0].screenExport.as_deref(), Some("Selected"));
     assert_eq!(registration.uiRoutes[1].screenExport.as_deref(), Some("default"));
@@ -2904,8 +3138,8 @@ fn execute_minified_package_script_with_metadata() {
 }
 
 /// Registers the bundled package with its explicit installation scope.
-#[test]
-fn register_message_insert_toolpkg_main() {
+#[tokio::test(flavor = "current_thread")]
+async fn register_message_insert_toolpkg_main() {
     ensure_test_runtime_root();
     let engine = newTestToolPkgRegistrationEngine();
     let repoRoot = testRepositoryRoot();
@@ -2941,7 +3175,7 @@ fn register_message_insert_toolpkg_main() {
             &params,
             Some(Arc::new(textResources)),
         )
-        .expect("message_insert registration");
+        .await.expect("message_insert registration");
 
     assert_eq!(capture.toolboxUiModules.len(), 1);
     assert_eq!(capture.promptInputHooks.len(), 1);
@@ -3138,7 +3372,10 @@ fn render_planask_through_async_compose_host() {
     params.insert("state".into(), serde_json::json!({"xmlContent": "<planask><title>Plan</title><question id=\"q1\"><title>Choose</title><option id=\"a\">A</option><option id=\"b\">B</option></question></planask>"}));
     params.insert("memo".into(), serde_json::json!({}));
     let engine = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("JavaScript async test runtime must start");
     let raw = expect_js_output(
         runtime.block_on(engine.renderForAssertionsAsync(
             script,
@@ -3207,7 +3444,10 @@ fn compose_timer_state_change_reaches_intermediate_render_after_action_completio
         exports.default = Screen;
     "#;
     let engine = newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
-    let runtime = tokio::runtime::Runtime::new().expect("JavaScript async test runtime must start");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("JavaScript async test runtime must start");
     let params = testParams();
     let renderedRaw = expect_js_output(
         runtime.block_on(engine.renderForAssertionsAsync(
@@ -3535,8 +3775,8 @@ fn execute_script_can_require_axios_and_uuid() {
 }
 
 /// Registers UI routes without evaluating UI modules in the selected installation scope.
-#[test]
-fn registration_mode_uses_ui_module_placeholder() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_mode_uses_ui_module_placeholder() {
     let engine = newTestToolPkgRegistrationEngine();
     let script = r#"
         var Screen = require('./screens/main.ui.js');
@@ -3558,7 +3798,7 @@ fn registration_mode_uses_ui_module_placeholder() {
 
     let capture = engine
         .execute_toolpkg_main_registration_function(script, "registerToolPkg", &params)
-        .expect("ui registration");
+        .await.expect("ui registration");
 
     assert_eq!(capture.uiRoutes.len(), 1);
     let route = serde_json::from_str::<Value>(&capture.uiRoutes[0]).unwrap();
@@ -3566,8 +3806,8 @@ fn registration_mode_uses_ui_module_placeholder() {
 }
 
 /// Verifies registration blocks resource and WASM execution before native host access.
-#[test]
-fn registration_mode_blocks_resource_and_wasm_calls() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_mode_blocks_resource_and_wasm_calls() {
     ensure_test_runtime_root();
     let engine = newTestToolPkgRegistrationEngine();
     let script = r#"
@@ -3595,7 +3835,7 @@ fn registration_mode_blocks_resource_and_wasm_calls() {
 
     let capture = engine
         .execute_toolpkg_main_registration_function(script, "registerToolPkg", &testParams())
-        .expect("registration must reject forbidden runtime capabilities");
+        .await.expect("registration must reject forbidden runtime capabilities");
 
     assert_eq!(capture.navigationEntries.len(), 1);
     let entry = serde_json::from_str::<Value>(&capture.navigationEntries[0])
@@ -3611,8 +3851,8 @@ fn registration_mode_blocks_resource_and_wasm_calls() {
 }
 
 /// Allows both module-top-level and registerToolPkg configuration calls while a manager lock is held.
-#[test]
-fn registration_config_directory_works_before_installation_without_reentering_manager() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_config_directory_works_before_installation_without_reentering_manager() {
     for scope in [ToolPkgConfigScope::Device, ToolPkgConfigScope::Space] {
         let host = Arc::new(TestPluginConfigExecutionHost::default());
         let engine = newTestJsEngine(host.clone());
@@ -3631,6 +3871,7 @@ fn registration_config_directory_works_before_installation_without_reentering_ma
         );
         let script = r#"
             const directory = ToolPkg.getConfigDir();
+            const legacyDirectory = getPluginConfigDir('first_import');
             const localDirectory = ToolPkg.getLocalDataDir();
             const sharedDirectory = ToolPkg.getSpaceDataDir();
             exports.registerToolPkg = function() {
@@ -3638,6 +3879,7 @@ fn registration_config_directory_works_before_installation_without_reentering_ma
                     id: 'config-check',
                     surface: 'toolbox',
                     directory: directory,
+                    legacyDirectory: legacyDirectory,
                     localDirectory: localDirectory,
                     sharedDirectory: sharedDirectory,
                     localAgain: ToolPkg.getLocalDataDir(),
@@ -3648,13 +3890,14 @@ fn registration_config_directory_works_before_installation_without_reentering_ma
         "#;
         let capture = engine
             .execute_toolpkg_main_registration_function_with_text_resources(script, "registerToolPkg", &params, None)
-            .expect("registration must resolve paths while its caller holds the manager lock");
+            .await.expect("registration must resolve paths while its caller holds the manager lock");
         let entry: Value = serde_json::from_str(&capture.navigationEntries[0]).unwrap();
         let root = format!(
             "/operitapp/data/extensions/{}/plugins/configs/first_import",
             scope.as_str()
         );
         assert_eq!(entry["directory"], root);
+        assert_eq!(entry["legacyDirectory"], entry["directory"]);
         assert_eq!(entry["localDirectory"], "/operitapp/data/plugin_data/device/first_import");
         assert_eq!(entry["localAgain"], entry["localDirectory"]);
         assert_eq!(entry["sharedDirectory"], "/operitapp/data/plugin_data/space/first_import");
@@ -3662,7 +3905,7 @@ fn registration_config_directory_works_before_installation_without_reentering_ma
             entry["aliasDirectory"],
             format!("{root}/namespaces/named_alias")
         );
-        assert_eq!(host.registrationConfigReads.load(Ordering::Relaxed), 2);
+        assert_eq!(host.registrationConfigReads.load(Ordering::Relaxed), 3);
     }
 }
 
@@ -3683,7 +3926,7 @@ async fn registration_config_context_does_not_leak_into_runtime_execution() {
     engine.execute_toolpkg_main_registration_function(
         "const path = ToolPkg.getConfigDir(); exports.registerToolPkg = function() { return true; };",
         "registerToolPkg", &params,
-    ).expect("space registration configuration");
+    ).await.expect("space registration configuration");
     let output = engine
         .execute_script_function(
             "exports.read_config = function() { return ToolPkg.getConfigDir(); };",
@@ -3715,7 +3958,7 @@ async fn local_data_directory_is_stable_across_registration_and_runtime() {
     engine.execute_toolpkg_main_registration_function(
         "const local = ToolPkg.getLocalDataDir(); exports.registerToolPkg = function() { return true; };",
         "registerToolPkg", &params,
-    ).expect("local data is available before installation");
+    ).await.expect("local data is available before installation");
     let output = engine.execute_script_function(
         "exports.local_data = function() { return {local:ToolPkg.getLocalDataDir(),shared:ToolPkg.getSpaceDataDir()}; };",
         "local_data", &params, &BTreeMap::new(), None, true, None,
@@ -3724,8 +3967,8 @@ async fn local_data_directory_is_stable_across_registration_and_runtime() {
 }
 
 /// Rejects an unspecified registration scope instead of choosing an arbitrary storage location.
-#[test]
-fn registration_config_requires_the_selected_scope() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_config_requires_the_selected_scope() {
     let host = Arc::new(TestPluginConfigExecutionHost::default());
     let engine = newTestJsEngine(host.clone());
     let mut params = testParams();
@@ -3736,7 +3979,7 @@ fn registration_config_requires_the_selected_scope() {
     let error = engine.execute_toolpkg_main_registration_function(
         "const directory = ToolPkg.getConfigDir(); exports.registerToolPkg = function() { return true; };",
         "registerToolPkg", &params,
-    ).expect_err("configuration requires an explicit registration scope");
+    ).await.expect_err("configuration requires an explicit registration scope");
     assert!(error
         .message
         .find("ToolPkg registration configuration scope is missing")
@@ -3923,7 +4166,17 @@ fn finishGatedTool(host: &TestPluginConfigExecutionHost) {
         .expect("gated tool must still own its receiver");
 }
 
-/// Primary completion releases the request while a detached Promise retains its original context.
+/// Checks that the Host dropped the tool future without receiving a tool result.
+async fn assertGatedToolCancelled(host: &TestPluginConfigExecutionHost) {
+    let mut pending = host.gatedToolCalls.lock().unwrap().pop().expect("one gated tool must be pending");
+    let clock = operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost();
+    tokio::select! {
+        _ = pending.closed() => {},
+        _ = clock.waitForHostRuntimeDelay(2_000) => panic!("abandoned Host tool future leaked"),
+    }
+}
+
+/// Primary completion needs no realm query while a detached Promise retains its original context.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_retains_detached_promise_context_until_host_event() {
     let host = Arc::new(TestPluginConfigExecutionHost::default());
@@ -3938,6 +4191,9 @@ async fn completion_retains_detached_promise_context_until_host_event() {
     let output = engine
         .execute_script_function(
             r#"exports.main = function() {
+            globalThis.__operitIsCallDetached = function() {
+                throw new Error('completed calls must not query the realm');
+            };
             globalThis.detachedRuns = 0;
             toolCall('gate', {}).then(function() {
                 globalThis.detachedRuns++;
@@ -4065,7 +4321,7 @@ async fn destruction_completes_pending_request() {
         .unwrap()
         .expect_err("destroyed state must complete with an error");
     assert_eq!(error.kind, JsExecutionErrorKind::WorkerUnavailable);
-    finishGatedTool(&host);
+    assertGatedToolCancelled(&host).await;
 }
 
 /// A CPU-bound Promise continuation obeys the original request deadline, not a polling interval.
@@ -4996,7 +5252,7 @@ async fn compose_dsl_retained_state_stays_in_native_js_session() {
 async fn compose_dsl_webview_interface_actions_survive_retained_commits() {
     let engine = newTestToolPkgRegistrationEngine();
     let script = r#"
-        __operitNativeComposeWebViewControllerCommand = function(command) {
+        __operitNativeComposeWebViewControllerCommandSuspend = async function(_owner, command) {
             globalThis.lastWebViewCommand = command;
             return {success: true, data: null};
         };
@@ -5032,7 +5288,7 @@ async fn compose_dsl_character_card_webview_interface_survives_native_commits() 
     let engine = newTestToolPkgRegistrationEngine();
     let source = std::fs::read_to_string(testRepositoryRoot().join("plugins/packages/buildin/character_cards/dist/ui/main/index.ui.js")).unwrap();
     let script = format!(r#"
-        __operitNativeComposeWebViewControllerCommand = function(command) {{
+        __operitNativeComposeWebViewControllerCommandSuspend = async function(_owner, command) {{
             globalThis.characterWebViewCommand = command;
             return {{success: true, data: null}};
         }};
@@ -5268,14 +5524,14 @@ fn catalog_initialization_failure_returns_error_without_killing_host_worker() {
 }
 
 /// A registration's explicit failed result must not be mistaken for a successful capture.
-#[test]
-fn registration_failure_result_survives_the_ordinary_text_adapter() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_failure_result_survives_the_ordinary_text_adapter() {
     ensure_test_runtime_root();
     let mut state = newTestJsEngineState(None);
     let result = state.execute_toolpkg_main_registration_function_on_current_thread(
         "exports.registerToolPkg = function() { return {success:false,message:'exact registration failure'}; };",
         "registerToolPkg", &testParams(), None,
-    );
+    ).await;
     assert_eq!(result.expect_err("failed registration must not publish a capture").message, "exact registration failure");
 }
 
@@ -5395,8 +5651,8 @@ fn wechat_binary_crypto_round_trip_in_native_engine() {
 }
 
 /// Registers the complete WeChat module graph in the real package engine without logging in.
-#[test]
-fn register_wechat_bot_toolpkg_main() {
+#[tokio::test(flavor = "current_thread")]
+async fn register_wechat_bot_toolpkg_main() {
     ensure_test_runtime_root();
     let engine = newTestToolPkgRegistrationEngine();
     let dist = testRepositoryRoot().join("plugins/packages/external/wechat/dist");
@@ -5419,7 +5675,7 @@ fn register_wechat_bot_toolpkg_main() {
             &params,
             Some(Arc::new(resources)),
         )
-        .expect("WeChat native package registration");
+        .await.expect("WeChat native package registration");
     assert_eq!(capture.toolboxUiModules.len(), 1);
     assert_eq!(capture.appLifecycleHooks.len(), 3);
 }
@@ -5633,7 +5889,7 @@ async fn collector_owned_execution_has_no_wall_deadline_and_cancels_cleanly() {
     ensure_test_runtime_root();let engine=newTestJsEngine(Arc::new(TestPluginConfigExecutionHost::default()));
     let mut waiting=engine.worker.execute_script_function_async(
         "exports.wait=async function(){await new Promise(function(){});};".into(),"wait".into(),
-        testParams(),BTreeMap::new(),None,true, None,None,None,false,
+        testParams(),BTreeMap::new(),JsIntermediateCallback::Text(None),true, None,None,None,false,
     );
     tokio::select! {
         result=&mut waiting=>panic!("Collector wait acquired a wall deadline: {result:?}"),
@@ -5642,7 +5898,7 @@ async fn collector_owned_execution_has_no_wall_deadline_and_cancels_cleanly() {
     let output=engine.worker.runtimeHost.executeHostJavaScriptRuntimeStateAsyncTask(
         engine.worker.stateHandle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(),Box::new(|state,_|Box::pin(async move {
             let state=state.downcast_mut::<JsEngineState>().unwrap();
-            Ok(Box::new(state.pendingScriptExecutions.len()==1 && state.pendingScriptExecutions.values().all(|pending|pending.deadlineMillis.is_none())) as operit_host_api::HostJavaScriptRuntimeStateOutput)
+            Ok(Box::new(state.pendingScriptExecutions.len()==1 && state.pendingScriptExecutions.values().all(|pending|pending.context.interrupt.deadlineMillis().is_none())) as operit_host_api::HostJavaScriptRuntimeStateOutput)
         })),
     ).await.unwrap();assert!(*output.downcast::<bool>().unwrap());
     drop(waiting);
@@ -5665,19 +5921,19 @@ fn host_notification_queue_preserves_affinity_and_order() {
     let owner = owner_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     let (started_sender, started_receiver) = std::sync::mpsc::channel();
     let (release_sender, release_receiver) = std::sync::mpsc::channel();
-    host.enqueueHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(move |state, _| {
+    host.enqueueHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(move |state, _| Box::pin(async move {
         assert_eq!(std::thread::current().id(), owner);
         started_sender.send(()).unwrap();
         release_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         state.downcast_mut::<Vec<usize>>().unwrap().push(1);
-        Ok(Box::new(()))
-    })).unwrap();
+        Ok(Box::new(()) as operit_host_api::HostJavaScriptRuntimeStateOutput)
+    }))).unwrap();
     started_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-    host.enqueueHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(move |state, _| {
+    host.enqueueHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(move |state, _| Box::pin(async move {
         assert_eq!(std::thread::current().id(), owner);
         state.downcast_mut::<Vec<usize>>().unwrap().push(2);
-        Ok(Box::new(()))
-    })).unwrap();
+        Ok(Box::new(()) as operit_host_api::HostJavaScriptRuntimeStateOutput)
+    }))).unwrap();
     release_sender.send(()).unwrap();
     let result = host.executeHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(move |state, _| {
         assert_eq!(std::thread::current().id(), owner);
@@ -5685,7 +5941,7 @@ fn host_notification_queue_preserves_affinity_and_order() {
     })).unwrap();
     assert_eq!(*result.downcast::<Vec<usize>>().unwrap(), [1, 2]);
     host.destroyHostJavaScriptRuntimeState(handle).unwrap();
-    assert!(host.enqueueHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(|_, _| Ok(Box::new(())))).is_err());
+    assert!(host.enqueueHostJavaScriptRuntimeStateTask(handle, operit_host_api::HostJavaScriptExecutionInterrupt::unlimited(), Box::new(|_, _| Box::pin(async { Ok(Box::new(()) as operit_host_api::HostJavaScriptRuntimeStateOutput) }))).is_err());
 }
 
 
@@ -5715,7 +5971,7 @@ async fn discarded_queued_start_finishes_without_a_wall_deadline() {
             self.0.executeHostJavaScriptRuntimeStateTask(handle, timeout, task)
         }
         /// Models destruction after admission but before the owner runs the queued start.
-        fn enqueueHostJavaScriptRuntimeStateTask(&self, _: HostJavaScriptRuntimeStateHandle, _: operit_host_api::HostJavaScriptExecutionInterrupt, task: HostJavaScriptRuntimeStateTask) -> HostResult<()> {
+        fn enqueueHostJavaScriptRuntimeStateTask(&self, _: HostJavaScriptRuntimeStateHandle, _: operit_host_api::HostJavaScriptExecutionInterrupt, task: HostJavaScriptRuntimeStateAsyncTask) -> HostResult<()> {
             drop(task);
             Ok(())
         }
@@ -5735,7 +5991,7 @@ async fn discarded_queued_start_finishes_without_a_wall_deadline() {
     let worker = engine.worker.clone();
     let result = tokio::time::timeout(Duration::from_secs(2), worker.execute_script_function_async(
         "exports.run = function() { return true; };".into(), "run".into(),
-        BTreeMap::new(), BTreeMap::new(), None, false, None,
+        BTreeMap::new(), BTreeMap::new(), JsIntermediateCallback::Text(None), false, None,
         None, None, false,
     )).await;
     engine.destroy();
@@ -5881,8 +6137,8 @@ async fn environment_owner_is_bound_to_the_engine_across_async_callbacks() {
 }
 
 /// Registration environment calls carry the explicit scope before an installation record exists.
-#[test]
-fn registration_environment_uses_the_native_owner_and_scope() {
+#[tokio::test(flavor = "current_thread")]
+async fn registration_environment_uses_the_native_owner_and_scope() {
     for scope in [ToolPkgConfigScope::Device, ToolPkgConfigScope::Space] {
         let host = Arc::new(TestPluginConfigExecutionHost::default());
         let engine = newTestJsEngine(host.clone());
@@ -5899,7 +6155,7 @@ fn registration_environment_uses_the_native_owner_and_scope() {
         let capture = engine.execute_toolpkg_main_registration_function_with_text_resources(
         "const value = getEnv('TOKEN'); exports.registerToolPkg = function() { __operitNativeSetEnv(String(globalThis.__operitCurrentCallId), 'TOKEN', 'registered'); ToolPkg.registerNavigationEntry({id: 'environment', surface: 'toolbox', value: value}); return true; };",
         "registerToolPkg", &params, None,
-    ).expect("registration environment access");
+    ).await.expect("registration environment access");
         let entry: Value = serde_json::from_str(&capture.navigationEntries[0]).unwrap();
         assert_eq!(entry["value"], "prepared");
         let owners = host.environmentOwners.lock().unwrap();
@@ -5986,4 +6242,90 @@ async fn wasm_usearch_indexes_searches_deletes_and_restores_real_vectors() {
     }
     assert_eq!(host.wasmModuleReads.load(Ordering::Relaxed), 1);
     engine.destroy();
+}
+
+/// Exercises the actual compiled SDK/bootstrap and native boundary with no Android process execution.
+#[tokio::test(flavor = "current_thread")]
+async fn v1_android_shell_uses_native_system_terminal_and_cleans_up() {
+    testJavaScriptRuntimeHost();
+    register_test_runtime_storage("v1-shell");
+    for version in ["1.0.0", "1.0.1"] {
+        let host = Arc::new(TestPluginConfigExecutionHost::default());
+        let engine = super::JsEngine::new_toolpkg_execution_engine(host.clone(), ToolPkgExecutionContext {
+            context_key: format!("v1-shell:{version}"), container_package_name: "legacy.shell".into(),
+            api_version: version.into(), text_resource_host: Arc::new(StaticToolPkgTextResourceHost { resources:BTreeMap::new() }),
+        }).unwrap();
+        let mut params = testParams();
+        params.insert("__operit_package_state".into(), Value::String("android".into()));
+        let script = r#"
+            exports.run = async function() {
+                var receipt = await Tools.System.shell('dumpsys usagestats');
+                var errors = [];
+                for (var command of ['denied', 'timeout']) {
+                    try { await Tools.System.shell(command); }
+                    catch (error) { errors.push(error.message); }
+                }
+                return {command:receipt.command, output:receipt.output, exitCode:receipt.exitCode,
+                    text:String(receipt), terminal:typeof Tools.System.terminal, errors:errors};
+            };
+        "#;
+        let output = engine.execute_script_function(script, "run", &params, &BTreeMap::new(), None, true, None).await;
+        let result: Value = serde_json::from_str(&expect_js_output(output, "native v1 shell")).unwrap();
+        assert_eq!(result["command"], "dumpsys usagestats");
+        assert_eq!(result["output"], "raw native output\n");
+        assert_eq!(result["text"], result["output"]);
+        assert_eq!(result["exitCode"], 0);
+        assert_eq!(result["terminal"], "object");
+        assert!(result["errors"][0].as_str().unwrap().contains("code 1"));
+        assert!(result["errors"][1].as_str().unwrap().contains("timed out"));
+        let calls = host.legacyShellCalls.lock().unwrap();
+        assert_eq!(calls.len(), 9);
+        for chunk in calls.chunks(3) {
+            assert_eq!(chunk[0]["tool"], "create_terminal_session");
+            assert_eq!(chunk[0]["params"]["type"], "shell");
+            assert_eq!(chunk[1]["tool"], "execute_in_terminal_session");
+            assert_eq!(chunk[2]["tool"], "close_terminal_session");
+        }
+        drop(calls);
+        let legacy = engine.execute_script_function(
+            "exports.legacy = async function() { return await Tools.System.terminal.create('audit'); };",
+            "legacy", &params, &BTreeMap::new(), None, true, None,
+        ).await;
+        let legacy: Value = serde_json::from_str(&expect_js_output(legacy, "native legacy terminal")).unwrap();
+        assert_eq!(legacy["terminalType"], "bash");
+        engine.destroy();
+    }
+}
+
+/// Uses the existing environment host unchanged; v1 preference behavior lives entirely in the SDK adapter.
+#[tokio::test(flavor = "current_thread")]
+async fn v1_shared_preferences_use_existing_environment_host() {
+    testJavaScriptRuntimeHost();
+    register_test_runtime_storage("v1-preferences-config");
+    for version in ["1.0.0", "1.0.1"] {
+        let host = Arc::new(TestPluginConfigExecutionHost::default());
+        let make_engine = || super::JsEngine::new_toolpkg_execution_engine(host.clone(), ToolPkgExecutionContext {
+            context_key: format!("v1-preferences-config:{version}"), container_package_name: "com.raineiris.messenger".into(),
+            api_version: version.into(), text_resource_host: Arc::new(StaticToolPkgTextResourceHost { resources: BTreeMap::new() }),
+        }).unwrap();
+        let engine = make_engine();
+        let wrote = engine.execute_script_function(
+            "exports.write = function() { return Java.getContext().getSharedPreferences('toolpkg_messenger', 0).edit().putBoolean('bridge_enabled', true).putString('bridges_json', '[{\"id\":\"bridge_1\"}]').commit(); };",
+            "write", &testParams(), &BTreeMap::new(), None, true, None,
+        ).await;
+        assert_eq!(expect_js_output(wrote, "v1 preference config write"), "true");
+        engine.destroy();
+        assert_eq!(host.environment.lock().unwrap().len(), 1);
+        assert!(host.environment.lock().unwrap().keys().all(|key| key.starts_with("__OPERIT_V1_PREFS_")));
+        let engine = make_engine();
+        let fallback = "exports.bridge_status = function() { var p=Java.getApplicationContext().getSharedPreferences('toolpkg_messenger',0); return {global_enabled:p.getBoolean('bridge_enabled',false),bridge_count:JSON.parse(p.getString('bridges_json','[]')).length}; };";
+        let source = std::env::var("OPERIT_MARKET_MESSENGER_CORE").ok().map(|path| std::fs::read_to_string(path).unwrap()).unwrap_or_else(|| fallback.into());
+        let read = engine.execute_script_function(&source, "bridge_status", &testParams(), &BTreeMap::new(), None, true, None).await;
+        let read: Value = serde_json::from_str(&expect_js_output(read, "reopened v1 preference config")).unwrap();
+        assert_eq!(read["global_enabled"], true);
+        assert_eq!(read["bridge_count"], 1);
+        assert!(host.environmentOwners.lock().unwrap().iter().all(|owner| owner ==
+            &operit_plugin_sdk::javascript::JsEnvironmentOwner::Package("com.raineiris.messenger".into())));
+        engine.destroy();
+    }
 }

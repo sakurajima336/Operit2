@@ -11,6 +11,7 @@ import '../../../../core/host/SelectedFileInput.dart';
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import 'WorkspaceFileModels.dart';
+import '../../../../core/proxy/ToolArguments.dart';
 
 typedef ChatMessageLocatorPreview = core_proxy.ChatMessageLocatorPreview;
 typedef WorkspaceFileChange = core_proxy.WorkspaceFileChange;
@@ -189,12 +190,15 @@ class ChatViewModel {
     String text, {
     ChatUiMessage? replyToMessage,
     String? chatIdOverride,
+    List<AttachmentInfo>? attachmentsOverride,
   }) async {
     debugPrint(
       'Chat send requested chatId=${chatIdOverride ?? 'current'} '
       'chars=${text.length}',
     );
-    final attachments = await _chat.attachments();
+    // A queued send carries its own captured attachments; Core consumed those
+    // records from the composer when the draft entered the queue.
+    final attachments = attachmentsOverride ?? await _chat.attachments();
     await _chat.sendUserMessage(
       promptFunctionType: core_proxy.PromptFunctionType.chat,
       participantId: null,
@@ -215,7 +219,7 @@ class ChatViewModel {
       ),
     );
     debugPrint('Chat send accepted chatId=${chatIdOverride ?? 'current'}');
-    if (attachments.isNotEmpty) {
+    if (attachmentsOverride == null && attachments.isNotEmpty) {
       await _chat.clearAttachments();
     }
   }
@@ -275,10 +279,12 @@ class ChatViewModel {
   Future<void> enqueuePendingQueueMessage({
     required String chatId,
     required String messageText,
+    List<AttachmentInfo> attachments = const <AttachmentInfo>[],
   }) {
     return _chat.enqueuePendingQueueMessage(
       chatId: chatId,
       messageText: messageText,
+      attachments: attachments,
     );
   }
 
@@ -471,31 +477,6 @@ class ChatViewModel {
     return _chat.clearAttachments();
   }
 
-  String createAttachmentReference(AttachmentInfo attachment) {
-    final buffer = StringBuffer('<attachment ');
-    const escape = HtmlEscape(HtmlEscapeMode.attribute);
-    final toolPath = attachment.vfsPath ?? attachment.filePath;
-    buffer.write('id="${escape.convert(toolPath)}" ');
-    buffer.write('filename="${escape.convert(attachment.fileName)}" ');
-    buffer.write('type="${escape.convert(attachment.mimeType)}" ');
-    final nodeId = attachment.nodeId;
-    if (nodeId != null && nodeId.isNotEmpty) {
-      buffer.write('node_id="${escape.convert(nodeId)}" ');
-    }
-    if (['/app/', '/operitapp/', '/mnt/', '/virtual/']
-        .any(toolPath.startsWith)) {
-      buffer.write('path="${escape.convert(toolPath)}" ');
-    }
-    if (attachment.fileSize > 0) {
-      buffer.write('size="${attachment.fileSize}" ');
-    }
-    if (attachment.content.isNotEmpty) {
-      buffer.write('content="${escape.convert(attachment.content)}" ');
-    }
-    buffer.write('/>');
-    return buffer.toString();
-  }
-
   /// Splits Markdown with the runtime surface that owns this chat.
   Future<List<ChatResponseStreamEvent>> splitMarkdownContent(String content) {
     return _chat.splitMarkdownContent(content: content);
@@ -509,6 +490,7 @@ class ChatViewModel {
     return _chat.clearToastEvent();
   }
 
+  /// Reads global message positions and bounded previews through the dedicated index API.
   Future<List<ChatMessageLocatorPreview>> loadChatMessageLocatorPreviews(
     String chatId,
     String query,
@@ -629,6 +611,11 @@ class ChatViewModel {
     return _chat.insertSummary(message: message);
   }
 
+  /// Manually compacts the requested chat into a summary checkpoint.
+  Future<bool> compactChat(String chatId) {
+    return _chat.compactChat(chatId: chatId);
+  }
+
   Future<void> loadOlderMessagesForCurrentChat() {
     return _chat.loadOlderMessagesForCurrentChat();
   }
@@ -658,10 +645,9 @@ class ChatViewModel {
     String relativePath,
   ) async {
     final chatId = await _requiredCurrentChatId();
-    final entries = await clients.servicesWorkspaceService.listWorkspaceFiles(
-      chatId: chatId,
-      relativePath: relativePath,
-    );
+    final entries = await clients.application
+        .workspaceService()
+        .listWorkspaceFiles(chatId: chatId, relativePath: relativePath);
     return entries;
   }
 
@@ -671,7 +657,7 @@ class ChatViewModel {
     String? destinationPath,
   ) async {
     final chatId = await _requiredCurrentChatId();
-    await clients.servicesWorkspaceService.mutateWorkspaceFile(
+    await clients.application.workspaceService().mutateWorkspaceFile(
       chatId: chatId,
       operation: operation.name,
       relativePath: path,
@@ -684,7 +670,8 @@ class ChatViewModel {
     String searchQuery,
   ) async {
     final chatId = await _requiredCurrentChatId();
-    final entries = await clients.servicesWorkspaceService
+    final entries = await clients.application
+        .workspaceService()
         .listMentionWorkspaceSuggestions(
           chatId: chatId,
           searchQuery: searchQuery,
@@ -695,14 +682,15 @@ class ChatViewModel {
   Future<List<WorkspaceFileEntry>> listWorkspaceBindingDirectories(
     String path,
   ) async {
-    final entries = await clients.servicesWorkspaceService
+    final entries = await clients.application
+        .workspaceService()
         .listWorkspaceBindingDirectories(path: path);
     return entries;
   }
 
   Future<String> readWorkspaceTextFile(String relativePath) async {
     final chatId = await _requiredCurrentChatId();
-    return clients.servicesWorkspaceService.readWorkspaceTextFile(
+    return clients.application.workspaceService().readWorkspaceTextFile(
       chatId: chatId,
       relativePath: relativePath,
     );
@@ -710,10 +698,9 @@ class ChatViewModel {
 
   Future<Uint8List> readWorkspaceFileBytes(String relativePath) async {
     final chatId = await _requiredCurrentChatId();
-    final bytes = await clients.servicesWorkspaceService.readWorkspaceFileBytes(
-      chatId: chatId,
-      relativePath: relativePath,
-    );
+    final bytes = await clients.application
+        .workspaceService()
+        .readWorkspaceFileBytes(chatId: chatId, relativePath: relativePath);
     return base64Decode(bytes.base64Content);
   }
 
@@ -722,7 +709,7 @@ class ChatViewModel {
     Uint8List bytes,
   ) async {
     final chatId = await _requiredCurrentChatId();
-    await clients.servicesWorkspaceService.writeWorkspaceFileBytes(
+    await clients.application.workspaceService().writeWorkspaceFileBytes(
       chatId: chatId,
       relativePath: relativePath,
       base64Content: base64Encode(bytes),
@@ -731,7 +718,7 @@ class ChatViewModel {
 
   Future<void> openWorkspaceFile(String relativePath) async {
     final chatId = await _requiredCurrentChatId();
-    await clients.servicesWorkspaceService.openWorkspaceFile(
+    await clients.application.workspaceService().openWorkspaceFile(
       chatId: chatId,
       relativePath: relativePath,
     );
@@ -792,7 +779,11 @@ extension ChatMessagePresentation on core_proxy.ChatMessage {
             ..write(part.content)
             ..write('</think>');
         case core_proxy.MessagePartKind.toolCall:
-          if (part.content.isNotEmpty) {
+          if (part.incomplete ||
+              part.content.isNotEmpty ||
+              part.toolName == null ||
+              part.toolCallId == null ||
+              part.arguments == null) {
             markup.write(part.content);
             continue;
           }
@@ -802,14 +793,18 @@ extension ChatMessagePresentation on core_proxy.ChatMessage {
             ..write('" call_id="')
             ..write(_escapeProtocolAttribute(part.toolCallId!))
             ..write('">');
-          final parameterNames = part.attributes.keys.toList(growable: false)
-            ..sort();
+          final arguments = part.arguments!.values;
+          final parameterNames = arguments.keys.toList(growable: false)..sort();
           for (final name in parameterNames) {
             markup
               ..write('<param name="')
-              ..write(_escapeProtocolAttribute(name))
+              ..write(_escapeProtocolAttribute(name));
+            if (arguments[name]!.tag != 'string') markup.write('" type="json');
+            markup
               ..write('">')
-              ..write(part.attributes[name]!)
+              ..write(
+                _escapeProtocolAttribute(arguments[name]!.toDisplayText()),
+              )
               ..write('</param>');
           }
           markup.write('</tool>');
@@ -831,9 +826,9 @@ extension ChatMessagePresentation on core_proxy.ChatMessage {
           }
           _writeProtocolAttributes(markup, part.attributes);
           markup
-            ..write('><content>')
+            ..write('>')
             ..write(part.content)
-            ..write('</content></tool_result>');
+            ..write('</tool_result>');
         case core_proxy.MessagePartKind.status:
           markup.write('<status');
           _writeProtocolAttributes(markup, part.attributes);

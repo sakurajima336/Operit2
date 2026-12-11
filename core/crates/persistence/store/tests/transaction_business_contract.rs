@@ -29,6 +29,8 @@ impl Fixture {
     }
     /// Creates an owner with the exact store contract required by the scenario.
     fn with_store(open: fn(Arc<dyn RuntimeStorageHost>, &str) -> PreferencesDataStore) -> Self {
+        operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new()));
         let root =
             std::env::temp_dir().join(format!("operit-business-contract-{}", uuid::Uuid::new_v4()));
         let host = Arc::new(NativeRuntimeStorageHost::new(
@@ -214,10 +216,12 @@ fn correct(source: &Fixture, target: &Fixture) {
     target.store().prepareSync().unwrap();
     let local = target.store().syncSnapshot().unwrap();
     let remote = source.store().syncSnapshot().unwrap();
-    let correction = Transaction::compare(&local, &remote).unwrap().unwrap();
+    // These scenarios explicitly install the named source, independently of automatic authority ranking.
+    let mut baseline = remote.clone();
+    baseline.covered.extend(local.covered.iter().cloned());
     assert!(target
         .store()
-        .repairSyncedSnapshot(&correction.local_token, &correction.source)
+        .repairSyncedSnapshot(&local.token().unwrap(), &baseline)
         .unwrap());
     assert!(
         Transaction::compare(&target.store().syncSnapshot().unwrap(), &remote)
@@ -1139,7 +1143,6 @@ fn dynamic_space_owners_recover_pending_history_without_schema_registration() {
         RUNTIME_SPACE_MEMBERS_DIR_PATH,
         RUNTIME_SPACE_DEVICE_PROFILES_DIR_PATH,
         RUNTIME_SPACE_DEVICE_PRESENCE_DIR_PATH,
-        RUNTIME_SPACE_TOPOLOGY_DIR_PATH,
     ]
     .into_iter()
     .enumerate()
@@ -1226,7 +1229,8 @@ fn file_correction_seals_both_histories_and_future_edits_start_from_the_copied_f
     let b = target.store().syncSnapshot().unwrap();
     let file =
         Transaction::preference::file_snapshot(&source.store(), &a.token().unwrap()).unwrap();
-    let baseline = Transaction::compare(&a, &b).unwrap().unwrap().source;
+    let mut baseline = a.clone();
+    baseline.covered.extend(b.covered.iter().cloned());
     for (fixture, expected) in [(&target, b.token().unwrap()), (&source, a.token().unwrap())] {
         assert!(Transaction::preference::repair_file(
             &fixture.store(),
@@ -1284,7 +1288,8 @@ fn equal_files_with_a_half_committed_baseline_do_not_require_another_full_transf
     target.apply(&target_history);
     let a = source.store().syncSnapshot().unwrap();
     let b = target.store().syncSnapshot().unwrap();
-    let baseline = Transaction::compare(&a, &b).unwrap().unwrap().source;
+    let mut baseline = a.clone();
+    baseline.covered.extend(b.covered.iter().cloned());
     assert!(target
         .store()
         .repairSyncedSnapshot(&b.token().unwrap(), &baseline)

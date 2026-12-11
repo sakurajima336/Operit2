@@ -266,12 +266,46 @@ pub enum ToolPkgAiProviderTestConnectionEventBaseType1 {
 pub enum ToolPkgAiProviderCalculateInputTokensEventBaseType1 {
     ToolpkgAiProviderCalculateInputTokens,
 }
+/// Carries the fixed discriminator for AI provider usage events.
+pub enum ToolPkgAiProviderUsageEventBaseType1 {
+    ToolpkgAiProviderUsage,
+}
+/// Carries the fixed discriminator for AI provider check-in events.
+pub enum ToolPkgAiProviderCheckinEventBaseType1 {
+    ToolpkgAiProviderCheckin,
+}
+/// Categorizes a registered AI provider for host presentation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderCategory {
+    #[serde(rename = "vendor")]
+    Vendor,
+    #[serde(rename = "relay")]
+    Relay,
+    #[serde(rename = "local")]
+    Local,
+    #[serde(rename = "custom")]
+    Custom,
+}
+/// Identifies one supported AI provider authentication method.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderAuthKind {
+    #[serde(rename = "api_key")]
+    ApiKey,
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "oauth")]
+    OAuth,
+    #[serde(rename = "device_code")]
+    DeviceCode,
+}
 /// Selects one of the callbacks supported by an AI provider registration.
 pub enum ToolPkgAiProviderHandlerRegistrationFunction {
     Variant1(ToolPkgAiProviderListModelsHandler),
     Variant2(ToolPkgAiProviderSendMessageHandler),
     Variant3(ToolPkgAiProviderTestConnectionHandler),
     Variant4(ToolPkgAiProviderCalculateInputTokensHandler),
+    Variant5(ToolPkgAiProviderUsageHandler),
+    Variant6(ToolPkgAiProviderCheckinHandler),
 }
 /// Maps every standard broadcast topic to its one canonical payload type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -444,6 +478,16 @@ pub struct ToolPkgAiProviderRegistrationCalculateInputTokens {
     /// Provides the callback invoked for this AI provider registration.
     pub function: ToolPkgAiProviderCalculateInputTokensHandler,
 }
+/// Associates an AI provider with its allowance-reading callback.
+pub struct ToolPkgAiProviderRegistrationUsage {
+    /// Provides the callback invoked for this AI provider registration.
+    pub function: ToolPkgAiProviderUsageHandler,
+}
+/// Associates an AI provider with its vendor daily check-in callback.
+pub struct ToolPkgAiProviderRegistrationCheckin {
+    /// Provides the callback invoked for this AI provider registration.
+    pub function: ToolPkgAiProviderCheckinHandler,
+}
 /// Allows a IPC API on callback to complete immediately or asynchronously.
 pub enum ToolPkgIpcApiOnHandlerOutput<TResult> {
     Variant1(TResult),
@@ -483,14 +527,17 @@ pub struct ToolPkgJsonObject {
 pub enum ToolPkgAppLifecycleEvent {
     #[serde(rename = "application_on_create")]
     ApplicationOnCreate,
+    /// The main UI is shown. Replayed at registration when this is the current state.
     #[serde(rename = "application_on_foreground")]
     ApplicationOnForeground,
+    /// The main UI is hidden/minimized or its scene/tab is backgrounded; never mere focus loss.
     #[serde(rename = "application_on_background")]
     ApplicationOnBackground,
     #[serde(rename = "application_on_low_memory")]
     ApplicationOnLowMemory,
     #[serde(rename = "application_on_trim_memory")]
     ApplicationOnTrimMemory,
+    /// An orderly runtime termination notification, when available. UI detach is not termination.
     #[serde(rename = "application_on_terminate")]
     ApplicationOnTerminate,
     #[serde(rename = "activity_on_create")]
@@ -531,6 +578,7 @@ pub enum ToolPkgHookEventName {
     Variant19(ToolPkgCoreCommandEventName),
     Variant15(ToolPkgHostEventName),
     Variant20(ToolPkgHookEventNameVariant20),
+    Variant24(ToolPkgToolPermissionEventName),
 }
 /// Accepts a JSON result, no result, or asynchronous completion from a generic hook.
 pub enum ToolPkgHookReturn {
@@ -901,12 +949,12 @@ pub enum ToolPkgPromptTurnKind {
 }
 /// Contains one typed turn in prepared prompt history.
 pub struct ToolPkgPromptTurn {
-    /// Preserves additional JSON properties supplied with this prompt turn.
-    pub base_json_object: ToolPkgJsonObject,
     /// Identifies the concrete kind of trigger or prompt value.
     pub kind: ToolPkgPromptTurnKind,
     /// Supplies content produced or transformed by the hook.
     pub content: String,
+    /// Retains canonical message parts without flattening tool or provider fields into text.
+    pub parts: Option<Vec<super::chat::ChatMessagePart>>,
     /// Identifies the tool associated with this event or prompt entry.
     pub toolName: Option<String>,
     /// Carries structured context for later hook stages.
@@ -994,10 +1042,6 @@ pub struct ToolPkgToolPromptParameter {
 }
 /// Describes one tool entry made available to the model.
 pub struct ToolPkgToolPromptItem {
-    /// Preserves an opaque identity when filtering a host-owned hidden catalog.
-    pub catalogEntryId: Option<String>,
-    /// Identifies the exact registered source selected by an activation entry.
-    pub activationSource: Option<String>,
     /// Preserves additional JSON properties supplied with this tool prompt item.
     pub base_json_object: ToolPkgJsonObject,
     /// Groups this tool under a model-facing category.
@@ -1021,8 +1065,6 @@ pub struct ToolPkgToolPromptItem {
 }
 /// Contains prompt fields that a hook may replace for subsequent stages.
 pub struct ToolPkgPromptHookObjectResult {
-    /// Preserves additional JSON properties supplied with this prompt hook object result.
-    pub base_json_object: ToolPkgJsonObject,
     /// Contains user input before prompt processing.
     pub rawInput: Option<String>,
     /// Contains user input after the current processing stage.
@@ -1037,13 +1079,15 @@ pub struct ToolPkgPromptHookObjectResult {
     pub toolPrompt: Option<String>,
     /// Lists the tools currently available for model invocation.
     pub availableTools: Option<Vec<ToolPkgToolPromptItem>>,
+    /// Replaces the sampling and request parameters for this send. Copy the
+    /// entries from the event's modelParameters and edit their values; only
+    /// before_finalize_prompt and before_send_to_model results apply it.
+    pub modelParams: Option<Vec<ToolPkgJsonObject>>,
     /// Carries structured context for later hook stages.
     pub metadata: Option<ToolPkgHookMetadata>,
 }
 /// Contains summary inputs and output that a hook may replace.
 pub struct ToolPkgSummaryHookObjectResult {
-    /// Preserves additional JSON properties supplied with this summary hook object result.
-    pub base_json_object: ToolPkgJsonObject,
     /// Contains conversation turns available at this hook stage.
     pub chatHistory: Option<Vec<ToolPkgPromptTurn>>,
     /// Contains conversation turns after host preparation.
@@ -1059,12 +1103,12 @@ pub struct ToolPkgSummaryHookObjectResult {
 }
 /// Carries the current prompt-building state to prompt hooks.
 pub struct ToolPkgPromptHookEventPayload {
-    /// Preserves additional JSON properties supplied with this prompt hook event payload.
-    pub base_json_object: ToolPkgJsonObject,
     /// Names the current prompt or summary processing stage.
     pub stage: Option<String>,
     /// Identifies the conversation associated with the event.
     pub chatId: Option<String>,
+    /// Provides the workspace path associated with the conversation.
+    pub workspacePath: Option<String>,
     /// Identifies the host function participating in prompt construction.
     pub functionType: Option<String>,
     /// Identifies the prompt-building function active for this hook.
@@ -1093,12 +1137,12 @@ pub struct ToolPkgPromptHookEventPayload {
 
 /// Carries the actual tool-prompt policy state and its required owner-isolated execution context.
 pub struct ToolPkgToolPromptHookEventPayload {
-    /// Preserves additional JSON properties supplied with this prompt hook event payload.
-    pub base_json_object: ToolPkgJsonObject,
     /// Names the current prompt or summary processing stage.
     pub stage: Option<String>,
     /// Identifies the conversation associated with the event.
     pub chatId: Option<String>,
+    /// Provides the workspace path associated with the conversation.
+    pub workspacePath: Option<String>,
     /// Identifies the host function participating in prompt construction.
     pub functionType: Option<String>,
     /// Identifies the prompt-building function active for this hook.
@@ -1126,8 +1170,6 @@ pub struct ToolPkgToolPromptHookEventPayload {
 }
 /// Carries the current summary-generation state to summary hooks.
 pub struct ToolPkgSummaryGenerateEventPayload {
-    /// Preserves additional JSON properties supplied with this summary generate event payload.
-    pub base_json_object: ToolPkgJsonObject,
     /// Names the current prompt or summary processing stage.
     pub stage: Option<String>,
     /// Identifies the host function participating in prompt construction.
@@ -1161,6 +1203,8 @@ pub struct ToolPkgCoreCommandEventPayload {
     pub args: Vec<String>,
     /// Reports whether the caller requested structured JSON output.
     pub json: bool,
+    /// Identifies the conversation displayed by an interactive command host.
+    pub chatId: Option<String>,
 }
 /// Selects an explicit interception decision with an exact wire discriminator.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1239,6 +1283,24 @@ pub enum ToolPkgSummaryGenerateHookReturn {
     Void,
     Variant5(JsFuture<ToolPkgSummaryGenerateHookReturnVariant5Output>),
 }
+/// Describes one choice that submits arguments to the same registered command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPkgCoreCommandChoice {
+    /// Displays the choice and provides its searchable text.
+    pub label: String,
+    /// Supplies the arguments to the original command after confirmation.
+    pub args: Vec<String>,
+    /// Marks the current choice when the list opens.
+    pub selected: bool,
+}
+/// Describes a searchable list returned by a registered command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPkgCoreCommandPicker {
+    /// Provides the visible title for the selection.
+    pub title: String,
+    /// Provides choices in their preferred display order.
+    pub choices: Vec<ToolPkgCoreCommandChoice>,
+}
 /// Contains text and structured output returned by a Core command handler.
 pub struct ToolPkgCoreCommandResult {
     /// Contains text displayed as standard output.
@@ -1247,6 +1309,8 @@ pub struct ToolPkgCoreCommandResult {
     pub stderr: Option<String>,
     /// Contains the structured result used by JSON command invocations.
     pub json: Option<ToolPkgJsonValue>,
+    /// Presents an interactive list to hosts that support command pickers.
+    pub picker: Option<ToolPkgCoreCommandPicker>,
 }
 /// Accepts a Core command result immediately or asynchronously.
 pub enum ToolPkgCoreCommandHandlerOutput {
@@ -1357,8 +1421,6 @@ pub struct ToolPkgAppLifecycleEventPayload {
 }
 /// Carries message processing data supplied when the event is dispatched.
 pub struct ToolPkgMessageProcessingEventPayload {
-    /// Preserves additional JSON properties supplied with this message processing event payload.
-    pub base_json_object: ToolPkgJsonObject,
     /// Identifies the conversation associated with the event.
     pub chatId: Option<String>,
     /// Contains the message text being processed.
@@ -1605,6 +1667,10 @@ pub struct ToolPkgChatRuntimeEventPayload {
     pub base_json_object: ToolPkgJsonObject,
     /// Identifies the conversation whose state changed.
     pub chatId: String,
+    /// Title of the real work item owned by this execution, when available.
+    pub taskTitle: Option<String>,
+    /// Actual model response rounds in the current execution; not tool invocation count.
+    pub currentRound: f64,
     /// Identifies the runtime slot that owns the chat.
     pub slot: ToolPkgChatRuntimeSlotName,
     /// Identifies the current observable processing state.
@@ -1683,12 +1749,15 @@ pub struct ToolPkgChatViewHookEvent {
     pub base_hook_event_base:
         ToolPkgHookEventBase<ToolPkgChatViewEventName, ToolPkgChatViewEventPayload>,
 }
-/// Identifies the sole synchronous chat creation lifecycle event.
+/// Identifies awaited chat creation and destructive history lifecycle events.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ToolPkgChatLifecycleEventName {
     /// Runs before chat configuration resolution and transactional persistence.
     #[serde(rename = "before_create")]
     BeforeCreate,
+    /// Stops plugin-owned work before native history is truncated.
+    #[serde(rename = "before_history_truncate")]
+    BeforeHistoryTruncate,
 }
 /// Identifies whether the draft creates a new conversation or branches from an existing message.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1728,10 +1797,26 @@ pub struct ToolPkgChatLifecycleEventPayload {
     /// Contains only this registered owner's source namespace, never the complete extension map.
     pub sourceExtension: super::JsNullable<ToolPkgJsonObject>,
 }
-/// Combines existing ToolPkg execution metadata with the strict isolated creation payload.
+/// Supplies the exact persisted history boundary before native truncation.
+pub struct ToolPkgChatHistoryTruncatePayload {
+    /// Identifies the before-history-truncate lifecycle stage.
+    pub eventName: ToolPkgChatLifecycleEventName,
+    /// Identifies the conversation whose history will change.
+    pub chatId: String,
+    /// Identifies the first message removed by the requested truncation.
+    pub firstDeletedMessageTimestamp: f64,
+}
+/// Distinguishes creation input from an explicit destructive history boundary.
+pub enum ToolPkgChatLifecyclePayload {
+    /// Supplies an isolated creation draft.
+    Variant1(ToolPkgChatLifecycleEventPayload),
+    /// Supplies a persisted conversation and exact truncation boundary.
+    Variant2(ToolPkgChatHistoryTruncatePayload),
+}
+/// Combines existing ToolPkg execution metadata with the typed lifecycle payload.
 pub struct ToolPkgChatLifecycleHookEvent {
     /// Supplies the same typed hook envelope used by the actual main hook executor.
-    pub base_hook_event_base: ToolPkgHookEventBase<ToolPkgChatLifecycleEventName, ToolPkgChatLifecycleEventPayload>,
+    pub base_hook_event_base: ToolPkgHookEventBase<ToolPkgChatLifecycleEventName, ToolPkgChatLifecyclePayload>,
 }
 /// Requires an explicit extension object or null; null and undefined are not valid top-level results.
 pub struct ToolPkgChatLifecycleHookResult {
@@ -1862,7 +1947,9 @@ pub struct ToolPkgAiProviderConfig {
     /// Provides the base endpoint for provider API requests.
     pub apiEndpoint: String,
     /// Identifies the model selected for this provider request.
-    pub modelName: String,
+    pub modelId: String,
+    /// Legacy model name alias retained for released provider packages.
+    pub modelName: Option<String>,
     /// Adds provider-specific HTTP headers to requests.
     pub customHeaders: ToolPkgJsonObject,
     /// Adds provider-specific request parameters.
@@ -1888,8 +1975,6 @@ pub struct ToolPkgAiProviderConfig {
 }
 /// Carries provider configuration and locale shared by AI provider operations.
 pub struct ToolPkgAiProviderBaseEventPayload {
-    /// Preserves additional JSON properties supplied with this AI provider base event payload.
-    pub base_json_object: ToolPkgJsonObject,
     /// Identifies the provider registration handling the event.
     pub providerId: String,
     /// Provides the provider name displayed by the host.
@@ -1898,6 +1983,9 @@ pub struct ToolPkgAiProviderBaseEventPayload {
     pub providerDescription: Option<String>,
     /// Contains active host configuration for the provider.
     pub config: ToolPkgAiProviderConfig,
+    /// The auth method the profile authenticates through and the account facts it stored at
+    /// sign-in; absent when the host has no binding for the profile.
+    pub auth: Option<ToolPkgAiProviderAuthContext>,
 }
 /// Carries a request to list the models available from an AI provider.
 pub struct ToolPkgAiProviderListModelsEvent {
@@ -1967,6 +2055,24 @@ pub struct ToolPkgAiProviderModelOption {
     pub id: String,
     /// Provides the stable or user-facing name of this AI provider model option.
     pub name: String,
+    /// The model's input context window in tokens, when the vendor's list says it.
+    pub contextTokens: Option<f64>,
+    /// The model's output limit in tokens, when the vendor's list says it.
+    pub outputTokens: Option<f64>,
+    /// Whether the model reads images, audio or video itself and calls tools.
+    pub capabilities: Option<ToolPkgAiProviderModelCapabilities>,
+    /// Effort levels the model takes, weakest first; `none` when it takes no reasoning.
+    pub efforts: Option<Vec<String>>,
+    /// Whether reasoning can be turned off, when the list says it can be.
+    pub canDisableThinking: Option<bool>,
+    /// The multiple of the plan's credits a request costs; 0 for a model the plan serves free.
+    pub creditRate: Option<f64>,
+}
+/// What a model does itself, as the vendor's list says.
+pub struct ToolPkgAiProviderModelCapabilities {
+    pub base_json_object: ToolPkgJsonObject,
+    pub imageInput: Option<bool>,
+    pub toolCall: Option<bool>,
 }
 /// Reports input, output, and cached token usage for a provider response.
 pub struct ToolPkgAiProviderUsage {
@@ -2055,6 +2161,292 @@ pub type ToolPkgAiProviderCalculateInputTokensHandler = Arc<
         + Send
         + Sync,
 >;
+/// The signed-in facts every usage and check-in hook receives beside the access token.
+pub struct ToolPkgAiProviderAuthContext {
+    pub base_json_object: ToolPkgJsonObject,
+    pub authMethodId: String,
+    pub accountLabel: Option<String>,
+    /// The opaque object the plugin stored at sign-in (`pluginData`), if any.
+    pub pluginData: Option<ToolPkgJsonObject>,
+}
+pub struct ToolPkgAiProviderUsageEventPayload {
+    pub providerId: String,
+    pub authMethodId: String,
+    pub endpoint: String,
+    /// `apiKey` carries the access token (or the profile's API key).
+    pub config: Option<ToolPkgAiProviderConfig>,
+    pub auth: Option<ToolPkgAiProviderAuthContext>,
+}
+pub struct ToolPkgAiProviderUsageEvent {
+    pub event: String,
+    pub eventName: String,
+    pub eventPayload: ToolPkgAiProviderUsageEventPayload,
+}
+pub struct ToolPkgAiProviderCheckinEvent {
+    pub event: String,
+    pub eventName: String,
+    pub eventPayload: ToolPkgAiProviderUsageEventPayload,
+}
+/// One cyclical quota window or ledger limit, as the Usage & Quota page shows it.
+pub struct ToolPkgAiProviderQuotaWindow {
+    pub base_json_object: ToolPkgJsonObject,
+    pub name: Option<String>,
+    pub kind: Option<ToolPkgAiProviderQuotaWindowKind>,
+    pub display: Option<String>,
+    pub used: Option<f64>,
+    pub remaining: Option<f64>,
+    pub limit: Option<f64>,
+    pub usedPercent: Option<f64>,
+    pub unlimited: Option<bool>,
+    pub resetsAtMs: Option<f64>,
+    pub resetSecs: Option<f64>,
+    pub spanLabel: Option<String>,
+    pub model: Option<String>,
+    pub unit: Option<String>,
+    /// Using the window up doesn't stop the account: credits held apart from the plan
+    /// (a vendor's extra credits, on-demand spending past the allowance).
+    pub aside: Option<bool>,
+    /// Epoch milliseconds when the soonest credits left in the window are lost, apart
+    /// from its reset (packages that end on their own day).
+    pub runsOutAtMs: Option<f64>,
+    /// How many, in `unit`, are lost then.
+    pub runsOut: Option<f64>,
+    /// What is left, in `unit`, of a wallet with no total to take a share of (a prepaid
+    /// balance). Sent without `used`, the window is a text row saying what is left.
+    pub balance: Option<f64>,
+}
+/// Identifies the rolling reset cadence of one quota window.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderQuotaWindowKind {
+    #[serde(rename = "HOUR_5")]
+    Hour5,
+    #[serde(rename = "DAY_1")]
+    Day1,
+    #[serde(rename = "DAY_7")]
+    Day7,
+    #[serde(rename = "MONTH")]
+    Month,
+    #[serde(rename = "BALANCE")]
+    Balance,
+    #[serde(rename = "TOTAL")]
+    Total,
+    #[serde(rename = "CUSTOM")]
+    Custom,
+}
+/// Normalized currency or credit balance fields of a pay-as-you-go account.
+pub struct ToolPkgAiProviderQuotaBalance {
+    pub base_json_object: ToolPkgJsonObject,
+    pub currency: Option<String>,
+    pub totalBalance: Option<f64>,
+    pub cashBalance: Option<f64>,
+    pub grantedBalance: Option<f64>,
+    pub usedAmount: Option<f64>,
+    pub dailyUsed: Option<f64>,
+    pub monthlyUsed: Option<f64>,
+    pub isAvailable: Option<bool>,
+    pub isFreeTier: Option<bool>,
+}
+/// Classifies how the account's allowance is billed.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderAccountKind {
+    #[serde(rename = "BALANCE")]
+    Balance,
+    #[serde(rename = "SUBSCRIPTION")]
+    Subscription,
+    #[serde(rename = "LOCAL_COMPUTE")]
+    LocalCompute,
+    #[serde(rename = "UNSUPPORTED")]
+    Unsupported,
+}
+/// Reports the latest allowance probe status.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderQuotaStatus {
+    #[serde(rename = "ok")]
+    Ok,
+    #[serde(rename = "unauthorized")]
+    Unauthorized,
+    #[serde(rename = "unsupported")]
+    Unsupported,
+    #[serde(rename = "error")]
+    Error,
+}
+/// The allowance a `usage` hook reports for one account.
+pub struct ToolPkgAiProviderUsageResult {
+    pub base_json_object: ToolPkgJsonObject,
+    pub accountKind: Option<ToolPkgAiProviderAccountKind>,
+    pub status: Option<ToolPkgAiProviderQuotaStatus>,
+    pub plan: Option<String>,
+    pub accountLabel: Option<String>,
+    pub balance: Option<ToolPkgAiProviderQuotaBalance>,
+    pub windows: Option<Vec<ToolPkgAiProviderQuotaWindow>>,
+    pub consoleUrl: Option<String>,
+    pub error: Option<String>,
+}
+/// What came of a vendor daily check-in (签到).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderCheckinOutcome {
+    #[serde(rename = "claimed")]
+    Claimed,
+    #[serde(rename = "done")]
+    Done,
+    #[serde(rename = "ineligible")]
+    Ineligible,
+    #[serde(rename = "inactive")]
+    Inactive,
+    #[serde(rename = "captcha")]
+    Captcha,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(rename = "own_app")]
+    OwnApp,
+}
+pub struct ToolPkgAiProviderCheckinResult {
+    pub base_json_object: ToolPkgJsonObject,
+    pub outcome: ToolPkgAiProviderCheckinOutcome,
+    pub credit: Option<f64>,
+    pub streak: Option<f64>,
+    pub message: Option<String>,
+    /// Epoch milliseconds after which the host asks again, even on the same vendor day.
+    pub until: Option<f64>,
+}
+pub enum ToolPkgAiProviderUsageReturn {
+    Variant1(ToolPkgAiProviderUsageResult),
+    Variant2(JsFuture<ToolPkgAiProviderUsageResult>),
+}
+pub enum ToolPkgAiProviderCheckinReturn {
+    Variant1(ToolPkgAiProviderCheckinResult),
+    Variant2(JsFuture<ToolPkgAiProviderCheckinResult>),
+}
+pub type ToolPkgAiProviderUsageHandler = Arc<
+    dyn Fn(ToolPkgAiProviderUsageEvent) -> ToolPkgAiProviderUsageReturn + Send + Sync,
+>;
+pub type ToolPkgAiProviderCheckinHandler = Arc<
+    dyn Fn(ToolPkgAiProviderCheckinEvent) -> ToolPkgAiProviderCheckinReturn + Send + Sync,
+>;
+/// Describes one selectable API endpoint for an AI provider.
+pub struct ToolPkgAiProviderEndpointOption {
+    pub endpoint: String,
+    pub label: String,
+}
+/// Carries shared identity and endpoint data for a provider auth event.
+pub struct ToolPkgAiProviderAuthBasePayload {
+    pub base_json_object: ToolPkgJsonObject,
+    pub providerId: String,
+    pub authMethodId: String,
+    pub endpoint: String,
+}
+/// Carries the private state and authorization code used to complete an auth flow.
+pub struct ToolPkgAiProviderAuthCompletePayload {
+    pub base_json_object: ToolPkgJsonObject,
+    pub providerId: String,
+    pub authMethodId: String,
+    pub endpoint: String,
+    pub state: Option<String>,
+    pub code: JsNullable<String>,
+}
+/// Carries the refresh token supplied to a provider auth refresh hook.
+pub struct ToolPkgAiProviderAuthRefreshPayload {
+    pub base_json_object: ToolPkgJsonObject,
+    pub providerId: String,
+    pub authMethodId: String,
+    pub endpoint: String,
+    pub refreshToken: String,
+    /// The stored account facts, so a refresh keeps the same `pluginData`.
+    pub auth: Option<ToolPkgAiProviderAuthContext>,
+}
+/// Wraps an auth hook payload in the provider auth event shape.
+pub struct ToolPkgAiProviderAuthHookEvent<TPayload> {
+    pub event: String,
+    pub eventName: String,
+    pub eventPayload: TPayload,
+}
+/// Returns the URL and optional user guidance for the start phase of an auth flow.
+pub struct ToolPkgAiProviderAuthStartResult {
+    pub base_json_object: ToolPkgJsonObject,
+    pub url: String,
+    pub instructions: Option<String>,
+    pub userCode: Option<String>,
+    pub state: Option<String>,
+    pub expiresInSeconds: Option<f64>,
+    pub intervalSeconds: Option<f64>,
+}
+/// Identifies the pending state of a provider auth completion.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderAuthPendingStatus {
+    #[serde(rename = "pending")]
+    Pending,
+}
+/// Identifies the authorized state of a provider auth completion.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgAiProviderAuthAuthorizedStatus {
+    #[serde(rename = "authorized")]
+    Authorized,
+}
+/// Returns authorized credentials and optional account details.
+pub struct ToolPkgAiProviderAuthAuthorizedResult {
+    pub base_json_object: ToolPkgJsonObject,
+    pub status: ToolPkgAiProviderAuthAuthorizedStatus,
+    pub accessToken: String,
+    pub refreshToken: Option<String>,
+    pub expiresAtMillis: Option<f64>,
+    pub accountLabel: Option<String>,
+    /// Opaque account facts the host keeps with the credential and hands back to the
+    /// provider's hooks as `auth.pluginData` (a vendor user id, a tenant domain).
+    pub pluginData: Option<ToolPkgJsonObject>,
+}
+/// Indicates that an auth flow is still waiting for user action.
+pub struct ToolPkgAiProviderAuthPendingResult {
+    pub base_json_object: ToolPkgJsonObject,
+    pub status: ToolPkgAiProviderAuthPendingStatus,
+}
+/// Returns either a pending flow or completed provider authorization.
+pub enum ToolPkgAiProviderAuthCompleteResult {
+    Variant1(ToolPkgAiProviderAuthPendingResult),
+    Variant2(ToolPkgAiProviderAuthAuthorizedResult),
+}
+/// Allows auth start to complete immediately or asynchronously.
+pub enum ToolPkgAiProviderAuthStartReturn {
+    Variant1(ToolPkgAiProviderAuthStartResult),
+    Variant2(JsFuture<ToolPkgAiProviderAuthStartResult>),
+}
+/// Allows auth completion to complete immediately or asynchronously.
+pub enum ToolPkgAiProviderAuthCompleteReturn {
+    Variant1(ToolPkgAiProviderAuthCompleteResult),
+    Variant2(JsFuture<ToolPkgAiProviderAuthCompleteResult>),
+}
+/// Allows auth refresh to complete immediately or asynchronously.
+pub enum ToolPkgAiProviderAuthRefreshReturn {
+    Variant1(ToolPkgAiProviderAuthAuthorizedResult),
+    Variant2(JsFuture<ToolPkgAiProviderAuthAuthorizedResult>),
+}
+pub type ToolPkgAiProviderAuthStartHandler = Arc<
+    dyn Fn(ToolPkgAiProviderAuthHookEvent<ToolPkgAiProviderAuthBasePayload>) -> ToolPkgAiProviderAuthStartReturn + Send + Sync,
+>;
+pub type ToolPkgAiProviderAuthCompleteHandler = Arc<
+    dyn Fn(ToolPkgAiProviderAuthHookEvent<ToolPkgAiProviderAuthCompletePayload>) -> ToolPkgAiProviderAuthCompleteReturn + Send + Sync,
+>;
+pub type ToolPkgAiProviderAuthRefreshHandler = Arc<
+    dyn Fn(ToolPkgAiProviderAuthHookEvent<ToolPkgAiProviderAuthRefreshPayload>) -> ToolPkgAiProviderAuthRefreshReturn + Send + Sync,
+>;
+pub struct ToolPkgAiProviderAuthStartRegistration {
+    pub function: ToolPkgAiProviderAuthStartHandler,
+}
+pub struct ToolPkgAiProviderAuthCompleteRegistration {
+    pub function: ToolPkgAiProviderAuthCompleteHandler,
+}
+pub struct ToolPkgAiProviderAuthRefreshRegistration {
+    pub function: ToolPkgAiProviderAuthRefreshHandler,
+}
+/// Describes one provider auth method and its optional lifecycle callbacks.
+pub struct ToolPkgAiProviderAuthMethodRegistration {
+    pub id: String,
+    pub kind: ToolPkgAiProviderAuthKind,
+    pub label: String,
+    pub labels: Option<BTreeMap<String, String>>,
+    pub start: Option<ToolPkgAiProviderAuthStartRegistration>,
+    pub complete: Option<ToolPkgAiProviderAuthCompleteRegistration>,
+    pub refresh: Option<ToolPkgAiProviderAuthRefreshRegistration>,
+}
 /// Collects settings and callbacks used to register AI provider handler.
 pub struct ToolPkgAiProviderHandlerRegistration {
     /// Provides the callback invoked for this AI provider handler registration.
@@ -2154,6 +2546,9 @@ pub enum ToolPkgNavigationSurface {
     /// Registers a package-owned page opened inside the workspace independently of sidebar docking.
     #[serde(rename = "workspace")]
     Workspace,
+    /// Opens files whose suffix matches a lowercase entry in params.extensions, without a leading dot.
+    #[serde(rename = "workspace_file")]
+    WorkspaceFile,
     /// Embeds package-owned Compose content on the workspace home surface.
     #[serde(rename = "workspace_home")]
     WorkspaceHome,
@@ -2201,7 +2596,12 @@ pub struct ToolPkgDesktopWidgetRegistration {
     /// Controls relative placement in the host UI.
     pub order: Option<f64>,
 }
-/// Binds an application lifecycle event to a plugin callback.
+/// Binds an application lifecycle event to a durable plugin callback.
+/// Application foreground/background describe the main UI, across all platforms:
+/// minimized/hidden desktop windows, background mobile scenes and hidden Web tabs
+/// are background. Focus loss, occlusion and plugin windows never change this state.
+/// New registrations receive application creation and the latest known foreground
+/// or background state. No raw host-event subscription or visibility query is needed.
 pub struct ToolPkgAppLifecycleHookRegistration {
     /// Uniquely identifies this app lifecycle hook registration within the package.
     pub id: String,
@@ -2866,6 +3266,15 @@ pub struct ToolPkgSummaryGenerateHookRegistration {
     /// Provides the callback invoked for this summary generate hook registration.
     pub function: ToolPkgSummaryGenerateHookHandler,
 }
+/// Describes one declared argument of a ToolPkg slash command.
+pub struct ToolPkgCoreCommandArgDeclaration {
+    /// Names the argument as shown by command completion surfaces.
+    pub name: String,
+    /// Marks whether the command cannot run without this argument; defaults to true when omitted.
+    pub required: Option<bool>,
+    /// Lists the known literal values offered by command completion surfaces.
+    pub options: Option<Vec<String>>,
+}
 /// Describes a slash command implemented by a ToolPkg callback.
 pub struct ToolPkgCoreCommandRegistration {
     /// Uniquely identifies this command registration within the package.
@@ -2878,6 +3287,8 @@ pub struct ToolPkgCoreCommandRegistration {
     pub description: ToolPkgLocalizedText,
     /// Documents the command usage displayed by command discovery surfaces.
     pub usage: String,
+    /// Declares structured argument metadata for command completion; omitted for legacy commands.
+    pub args: Option<Vec<ToolPkgCoreCommandArgDeclaration>>,
     /// Provides the callback invoked when this command is executed.
     pub function: ToolPkgCoreCommandHandler,
 }
@@ -2887,14 +3298,28 @@ pub struct ToolPkgAiProviderRegistration {
     pub id: String,
     /// Provides the user-facing name for this registration.
     pub displayName: Option<String>,
+    /// Provides localized provider names keyed by language tag.
+    pub displayNames: Option<BTreeMap<String, String>>,
+    /// Groups this provider in the Core catalog.
+    pub category: Option<ToolPkgAiProviderCategory>,
     /// Provides explanatory text for users or model-facing metadata.
     pub description: Option<String>,
+    /// Supplies the default endpoint shown during configuration.
+    pub defaultEndpoint: Option<String>,
+    /// Supplies selectable endpoint presets.
+    pub endpointOptions: Option<Vec<ToolPkgAiProviderEndpointOption>>,
+    /// Supplies the provider's supported authorization methods.
+    pub authMethods: Option<Vec<ToolPkgAiProviderAuthMethodRegistration>>,
     /// Supplies the callback used to enumerate provider models.
     pub listModels: ToolPkgAiProviderRegistrationListModels,
     /// Supplies the callback used to generate a provider response.
     pub sendMessage: ToolPkgAiProviderRegistrationSendMessage,
     /// Supplies the callback used to verify provider connectivity.
     pub testConnection: ToolPkgAiProviderRegistrationTestConnection,
+    /// Supplies the callback the Usage & Quota page reads the account's allowance through.
+    pub usage: Option<ToolPkgAiProviderRegistrationUsage>,
+    /// Supplies the callback that presses the vendor's daily check-in (签到).
+    pub checkin: Option<ToolPkgAiProviderRegistrationCheckin>,
     /// Supplies the callback used to count input tokens.
     pub calculateInputTokens: ToolPkgAiProviderRegistrationCalculateInputTokens,
 }
@@ -3055,9 +3480,20 @@ pub struct ToolPkgPublicApiRegistration<TPayload, TResult> {
     /// Handles a request in the provider's main runtime.
     pub function: Arc<dyn Fn(ToolPkgPublicApiEvent<TPayload>) -> JsFuture<TResult> + Send + Sync>,
 }
-/// Window geometry in logical pixels; position uses the host desktop's top-left origin.
+/// Bounds returned by a native accessibility provider in screen coordinates.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolPkgFloatingScreenBounds {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+/// Window geometry in logical pixels, or an explicit native screen rectangle.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolPkgFloatingWindowOptions {
+    /// Native accessibility bounds; takes precedence over logical geometry.
+    /// Pixels on Windows/Android, screen points on macOS, AT-SPI desktop units on X11. System scope only.
+    pub screenBounds: Option<ToolPkgFloatingScreenBounds>,
     /// Sets the left coordinate, when positioning is supported.
     pub x: Option<f64>,
     /// Sets the top coordinate, when positioning is supported.
@@ -3077,18 +3513,49 @@ pub struct ToolPkgFloatingWindowOptions {
 }
 /// Opens a transparent live UI surface owned by the executing plugin.
 pub struct ToolPkgFloatingWindowOpenOptions {
+    /// Explicitly limits this window to the application view; defaults to false.
+    pub applicationOnly: Option<bool>,
     /// Identifies the window within this plugin; opening an existing ID fails.
     pub id: String,
     /// Selects one of this plugin's registered Compose UI routes.
     pub route: String,
     /// Supplies the UI session's initial state.
-    pub state: Option<ToolPkgJsonObject>,
+    pub state: Option<JsObject>,
+    /// Fills the current scope: primary display for system windows, full view for application windows.
+    pub fill: Option<bool>,
     /// Configures geometry and interaction flags.
     pub options: Option<ToolPkgFloatingWindowOptions>,
+}
+/// Declares the content of one managed window; route and fill stay fixed while it exists.
+pub struct ToolPkgFloatingWindowContent {
+    /// Explicitly limits this window to the application view; defaults to false.
+    pub applicationOnly: Option<bool>,
+    pub route: String,
+    /// Shallow-merges supplied JSON state into the live UI session.
+    pub state: Option<JsObject>,
+    pub fill: Option<bool>,
+    /// Applies supplied options without resetting other options or the UI session.
+    pub options: Option<ToolPkgFloatingWindowOptions>,
+}
+/// Reports presentation availability without requesting system authorization implicitly.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgFloatingWindowSetResult {
+    #[serde(rename = "shown")]
+    Shown,
+    #[serde(rename = "closed")]
+    Closed,
+    #[serde(rename = "permission_required")]
+    PermissionRequired,
+    #[serde(rename = "unsupported")]
+    Unsupported,
 }
 /// Reports the actual presentation scope and host capabilities.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolPkgFloatingWindowCapabilities {
+    /// Reports camera support independently of system overlay support.
+    pub cameraSupported: bool,
+    /// Requires an application window for camera preview on this host.
+    pub cameraRequiresApplicationWindow: bool,
     /// "system", "application", or "unsupported". Application scope stays inside Operit.
     pub scope: String,
     pub systemOverlay: bool,
@@ -3099,6 +3566,8 @@ pub struct ToolPkgFloatingWindowCapabilities {
     pub alwaysOnTop: bool,
     pub clickThrough: bool,
     pub focusable: bool,
+    /// Indicates support for echo cancellation in microphone capture.
+    pub recordingEchoCancellation: Option<bool>,
 }
 /// Describes a live window owned by the executing plugin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3108,17 +3577,47 @@ pub struct ToolPkgFloatingWindowInfo {
     pub visible: bool,
     pub options: ToolPkgFloatingWindowOptions,
 }
+/// Configures one bounded microphone capture in an owned window.
+pub struct ToolPkgFloatingWindowRecordingOptions {
+    /// Sets the capture limit in milliseconds (1000–20000, default 15000).
+    pub maxDurationMs: Option<u32>,
+    /// Stops after this much trailing silence (300–3000 ms) once speech is detected.
+    pub silenceMs: Option<u32>,
+    /// Requests echo cancellation and keeps a short lead-in before detected speech.
+    pub echoCancellation: Option<bool>,
+}
+/// Carries a complete speech recording ready for STT.
+pub struct ToolPkgFloatingWindowRecording {
+    pub audio: Vec<u8>,
+    pub fileName: String,
+    pub contentType: String,
+}
+/// Selects the presentation scope queried without opening a window.
+pub struct ToolPkgFloatingWindowCapabilityOptions {
+    pub applicationOnly: Option<bool>,
+}
+/// Describes a temporary camera selection; plugins persist files needed after app exit.
+pub struct ToolPkgFloatingWindowCameraFrame {
+    /// Temporary VFS path; copy to persistent storage before retaining in chat history.
+    pub path: String,
+    pub name: String,
+    pub mimeType: String,
+    pub size: i64,
+}
 /// Controls general floating windows independently of launcher widgets.
 pub struct ToolPkgFloatingWindowApi;
 pub trait ToolPkgFloatingWindowApiMethods: Send + Sync {
+    /// Creates, updates and shows one window, or closes it for null content; repeated calls are safe.
+    /// The host serializes lifecycle changes. Unavailable hosts return an explicit status; other errors reject.
+    fn set(&self, id: String, content: JsNullable<ToolPkgFloatingWindowContent>) -> JsFuture<ToolPkgFloatingWindowSetResult>;
     /// Queries capabilities without opening a window or displaying a permission prompt.
-    fn capabilities(&self) -> JsFuture<ToolPkgFloatingWindowCapabilities>;
+    fn capabilities(&self, options: Option<ToolPkgFloatingWindowCapabilityOptions>) -> JsFuture<ToolPkgFloatingWindowCapabilities>;
     /// Opens the host's overlay permission settings when required; query capabilities again afterwards.
     fn requestPermission(&self) -> JsFuture<bool>;
     /// Creates a transparent live route session. IDs are local to the executing plugin.
     fn open(&self, options: ToolPkgFloatingWindowOpenOptions) -> JsFuture<ToolPkgFloatingWindowInfo>;
     /// Applies partial window options and shallow-merges optional UI state without recreating the session.
-    fn update(&self, id: String, options: ToolPkgFloatingWindowOptions, state: Option<ToolPkgJsonObject>) -> JsFuture<ToolPkgFloatingWindowInfo>;
+    fn update(&self, id: String, options: ToolPkgFloatingWindowOptions, state: Option<JsObject>) -> JsFuture<ToolPkgFloatingWindowInfo>;
     /// Shows an owned window without resetting its UI session.
     fn show(&self, id: String) -> JsFuture<ToolPkgFloatingWindowInfo>;
     /// Hides an owned window while retaining its UI session.
@@ -3127,14 +3626,89 @@ pub trait ToolPkgFloatingWindowApiMethods: Send + Sync {
     fn close(&self, id: String) -> JsFuture<()>;
     /// Lists only the executing plugin's live windows.
     fn list(&self) -> JsFuture<Vec<ToolPkgFloatingWindowInfo>>;
+    /// Captures WAV audio while the owned window is visible; returns null when discarded.
+    fn record(&self, id: String, options: Option<ToolPkgFloatingWindowRecordingOptions>) -> JsFuture<JsNullable<ToolPkgFloatingWindowRecording>>;
+    /// Reads the normalized microphone level (0 to 1) for this owned window; zero while idle.
+    fn recordingLevel(&self, id: String) -> JsFuture<f64>;
+    /// Reports whether the current recording has detected speech.
+    fn recordingHasSpeech(&self, id: String) -> JsFuture<bool>;
+    /// Ends active capture and delivers its WAV to the pending record call.
+    fn finishRecording(&self, id: String) -> JsFuture<()>;
+    /// Discards active capture without returning audio.
+    fn cancelRecording(&self, id: String) -> JsFuture<()>;
+    /// Changes the window geometry without resetting the live UI or camera.
+    fn setFullscreen(&self, id: String, fullscreen: bool) -> JsFuture<()>;
+    /// Captures a temporary file from a user-enabled camera; null while off, hidden or unsupported.
+    fn captureCameraFrame(&self, id: String) -> JsFuture<JsNullable<ToolPkgFloatingWindowCameraFrame>>;
 }
 /// Groups runtime presentation services for plugin-owned user interfaces.
 pub struct ToolPkgUiApi {
     /// Controls live floating windows independently of launcher widgets.
     pub floatingWindows: ToolPkgFloatingWindowApi,
 }
+/// Carries one exact argument displayed to the user before tool execution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolPkgToolPermissionParameter {
+    pub name: String,
+    pub value: String,
+}
+/// Identifies the tool and its public arguments awaiting approval.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolPkgToolPermissionTool {
+    pub name: String,
+    pub parameters: Vec<ToolPkgToolPermissionParameter>,
+}
+/// Identifies one pending request across every chat and approval surface.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolPkgToolPermissionRequest {
+    pub requestId: String,
+    pub chatId: String,
+    pub tool: ToolPkgToolPermissionTool,
+    pub description: String,
+    pub requestedAtMillis: i64,
+}
+/// Names the decisions supported by the existing runtime approval broker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ToolPkgToolPermissionDecision {
+    #[serde(rename = "allow")]
+    Allow,
+    #[serde(rename = "deny")]
+    Deny,
+    #[serde(rename = "allow_session")]
+    AllowSession,
+}
+/// Exposes current approvals to enabled packages registering a permission hook.
+pub struct ToolPkgToolPermissionApi;
+pub trait ToolPkgToolPermissionApiMethods: Send + Sync {
+    /// Lists unresolved requests in creation order, across chats.
+    fn list(&self) -> JsFuture<Vec<ToolPkgToolPermissionRequest>>;
+    /// Resolves an existing request once, using its exact chat and request identity.
+    fn respond(&self, chatId: String, requestId: String, result: ToolPkgToolPermissionDecision) -> JsFuture<()>;
+}
+/// Carries the complete pending snapshot after creation, resolution, timeout or cancellation.
+pub struct ToolPkgToolPermissionEventPayload {
+    pub requests: Vec<ToolPkgToolPermissionRequest>,
+}
+/// Names a pending approval snapshot notification.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ToolPkgToolPermissionEventName {
+    #[serde(rename = "requests_changed")]
+    RequestsChanged,
+}
+/// Combines dispatch metadata with pending tool approvals.
+pub struct ToolPkgToolPermissionHookEvent {
+    pub base_hook_event_base:
+        ToolPkgHookEventBase<ToolPkgToolPermissionEventName, ToolPkgToolPermissionEventPayload>,
+}
+/// Registers a trusted approval presenter and replays the current pending snapshot.
+pub struct ToolPkgToolPermissionHookRegistration {
+    pub id: String,
+    pub function: Arc<dyn Fn(ToolPkgToolPermissionHookEvent) -> ToolPkgHookReturn + Send + Sync>,
+}
 /// Provides runtime and registration services for the current ToolPkg package.
 pub struct ToolPkgRegistry {
+    /// Observes and resolves tool approvals independently of their presentation surface.
+    pub toolPermissions: ToolPkgToolPermissionApi,
     /// Groups runtime presentation services for plugin-owned user interfaces.
     pub ui: ToolPkgUiApi,
     /// Exposes inter-context messaging for this ToolPkg registry.
@@ -3169,7 +3743,9 @@ pub trait ToolPkgRegistryMethods: Send + Sync {
     fn registerNavigationEntry(&self, definition: ToolPkgNavigationEntryRegistration) -> ();
     /// Registers a plugin widget on the desktop surface.
     fn registerDesktopWidget(&self, definition: ToolPkgDesktopWidgetRegistration) -> ();
-    /// Registers a callback for an application or activity lifecycle event.
+    /// Registers a durable callback for an application or activity lifecycle event.
+    /// Application foreground/background use host-normalized main UI visibility,
+    /// independent of focus and plugin windows; activation replays the latest state.
     fn registerAppLifecycleHook(&self, definition: ToolPkgAppLifecycleHookRegistration) -> ();
     /// Registers a callback that inspects or transforms messages.
     fn registerMessageProcessingPlugin(
@@ -3221,6 +3797,8 @@ pub trait ToolPkgRegistryMethods: Send + Sync {
     ) -> ();
     /// Registers a callback for tool permission and execution stages.
     fn registerToolLifecycleHook(&self, definition: ToolPkgToolLifecycleHookRegistration) -> ();
+    /// Observes pending approval changes; enables the package's permission presentation API.
+    fn registerToolPermissionHook(&self, definition: ToolPkgToolPermissionHookRegistration) -> ();
     /// Registers a callback around user-input processing.
     fn registerPromptInputHook(&self, definition: ToolPkgPromptInputHookRegistration) -> ();
     /// Registers a callback around prompt-history preparation.

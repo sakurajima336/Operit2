@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:operit2/l10n/generated/app_localizations.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../../common/markdown/StreamMarkdownRenderer.dart';
 import '../../../../../common/markdown/StreamMarkdownRendererState.dart';
@@ -100,6 +101,7 @@ class _AiMessageComposableState extends State<AiMessageComposable> {
       child: StreamingStructuredMessageRenderer(
         parts: widget.message.parts,
         contentStream: widget.message.contentStream,
+        isComplete: widget.message.completedAt > 0,
         textColor: aiTextColor,
         backgroundColor: colorScheme.surface,
         nodeGrouper: nodeGrouper,
@@ -230,7 +232,7 @@ class _CursorAiMessageHeader extends StatelessWidget {
                         primaryTitle,
                         softWrap: true,
                         style: theme.textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w600,
+                          fontWeight: OperitFontWeight.bold,
                           color: colorScheme.onSurface.withValues(alpha: 0.85),
                         ),
                       ),

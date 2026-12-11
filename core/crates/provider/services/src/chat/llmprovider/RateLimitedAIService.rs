@@ -8,7 +8,7 @@ use crate::chat::llmprovider::SlidingWindowRateLimiter::SlidingWindowRateLimiter
 use operit_model::OpenAIModels::ModelOption;
 use operit_model::PromptTurn::PromptTurn;
 use operit_model::ToolPrompt::ToolPrompt;
-use operit_util::stream::RevisableTextStream::RevisableTextStreamLike;
+use operit_model::AiResponseStream::AiResponseStream;
 
 pub struct RateLimitedAIService {
     delegate: Box<dyn AIService>,
@@ -17,6 +17,7 @@ pub struct RateLimitedAIService {
 }
 
 impl RateLimitedAIService {
+    /// Wraps a provider with shared request limits.
     pub fn new(
         delegate: Box<dyn AIService>,
         rateLimiter: Option<Arc<SlidingWindowRateLimiter>>,
@@ -33,6 +34,11 @@ impl RateLimitedAIService {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for RateLimitedAIService {
+    /// Forwards server usage independently of the live display counters.
+    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+        self.delegate.reported_token_usage()
+    }
+
     fn input_token_count(&self) -> i64 {
         self.delegate.input_token_count()
     }
@@ -43,6 +49,14 @@ impl AIService for RateLimitedAIService {
 
     fn output_token_count(&self) -> i64 {
         self.delegate.output_token_count()
+    }
+
+    fn cache_write_input_token_count(&self) -> i64 {
+        self.delegate.cache_write_input_token_count()
+    }
+
+    fn reasoning_token_count(&self) -> i64 {
+        self.delegate.reasoning_token_count()
     }
 
     fn provider_model(&self) -> String {
@@ -61,24 +75,19 @@ impl AIService for RateLimitedAIService {
         self.delegate.get_models_list().await
     }
 
+    /// Keeps admission asynchronous and returns its concurrency permit on every exit.
     async fn send_message(
         &mut self,
         request: SendMessageRequest,
-    ) -> Result<Box<dyn RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         if let Some(rateLimiter) = &self.rateLimiter {
             rateLimiter.acquire().await;
         }
-        if let Some(semaphore) = &self.concurrencySemaphore {
-            semaphore.acquire();
-        }
-
-        let result = self.delegate.send_message(request).await;
-
-        if let Some(semaphore) = &self.concurrencySemaphore {
-            semaphore.release();
-        }
-
-        result
+        let _permit = match &self.concurrencySemaphore {
+            Some(semaphore) => Some(semaphore.acquire().await),
+            None => None,
+        };
+        self.delegate.send_message(request).await
     }
 
     async fn test_connection(&self) -> Result<String, AiServiceError> {

@@ -5,6 +5,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -155,6 +156,7 @@ class WindowsWebViewController extends PlatformWebViewController {
       <StreamSubscription<dynamic>>[];
 
   late final Future<void> _initializationFuture;
+  Future<void>? _disposeFuture;
   WindowsNavigationDelegate? _currentNavigationDelegate;
   String? _currentUrl;
   String? _pageStartedUrl;
@@ -175,7 +177,7 @@ class WindowsWebViewController extends PlatformWebViewController {
   _onJavaScriptAlertDialogCallback;
   Future<bool> Function(JavaScriptConfirmDialogRequest)?
   _onJavaScriptConfirmDialogCallback;
-  Future<String> Function(JavaScriptTextInputDialogRequest)?
+  Future<String?> Function(JavaScriptTextInputDialogRequest)?
   _onJavaScriptTextInputDialogCallback;
   void Function(ScrollPositionChange)? _onScrollPositionChangeCallback;
 
@@ -212,6 +214,7 @@ class WindowsWebViewController extends PlatformWebViewController {
   }
 
   /// Resizes the real WebView compositor surface.
+  @override
   Future<void> resizeBrowserSurface(Size size, double scaleFactor) async {
     await _ensureInitialized();
     await _webviewController.setSurfaceSize(size, scaleFactor);
@@ -275,6 +278,49 @@ class WindowsWebViewController extends PlatformWebViewController {
     );
   }
 
+  /// Exposes browser-produced compressed frames to the owner Host.
+  Stream<String> get browserSurfaceStreamFrames =>
+      _webviewController.surfaceStreamFrames;
+
+  /// Starts capture only after the real WebView is initialized.
+  Future<void> startBrowserSurfaceStream() async {
+    await _ensureInitialized();
+    await _webviewController.startSurfaceStream();
+  }
+
+  /// Acknowledges local compositor output independently of remote presentation.
+  Future<void> acknowledgeBrowserSurfaceStream(int sessionId) =>
+      _webviewController.ackSurfaceStream(sessionId);
+
+  /// Releases continuous capture while preserving the browser session.
+  Future<void> stopBrowserSurfaceStream() =>
+      _webviewController.stopSurfaceStream();
+
+  /// Encodes an on-demand WebView2 viewport capture as PNG.
+  @override
+  Future<Uint8List> captureScreenshot() async {
+    final frame = await captureBrowserSurfaceFrame();
+    if (frame.codec != 'raw/bgra') {
+      throw StateError('Unexpected browser frame codec: ${frame.codec}');
+    }
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      frame.data,
+      frame.width.toInt(),
+      frame.height.toInt(),
+      ui.PixelFormat.bgra8888,
+      completer.complete,
+    );
+    final image = await completer.future;
+    try {
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) throw StateError('Failed to encode browser screenshot');
+      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    } finally {
+      image.dispose();
+    }
+  }
+
   /// Applies the host color preference after the native WebView is ready.
   Future<void> setPreferredColorScheme(Brightness brightness) async {
     await _ensureInitialized();
@@ -285,6 +331,12 @@ class WindowsWebViewController extends PlatformWebViewController {
 
   Future<void> _initialize() async {
     await _webviewController.initialize();
+    _webviewController.setExternalNavigationRequestedDelegate((url) async {
+      final callback = _currentNavigationDelegate?._onNavigationRequest;
+      if (callback != null) {
+        await callback(NavigationRequest(url: url, isMainFrame: true));
+      }
+    });
     _webviewController.setJavaScriptDialogRequestedDelegate(
       _handleJavaScriptDialogRequested,
     );
@@ -316,11 +368,77 @@ class WindowsWebViewController extends PlatformWebViewController {
       _webviewController.onLoadError.listen(_handleLoadError),
       _webviewController.httpResponseError.listen(_handleHttpResponseError),
       _webviewController.webMessage.listen(_handleWebMessage),
+      _webviewController.onDownloadEvent.listen(_handleDownload),
     ]);
+  }
+
+  /// Imports the original WebView2 response, including POST and blob downloads.
+  void _handleDownload(native_webview.WebviewDownloadEvent event) {
+    final state = switch (event.kind) {
+      native_types.WebviewDownloadEventKind.downloadStarted ||
+      native_types.WebviewDownloadEventKind.downloadProgress =>
+        WebViewDownloadState.running,
+      native_types.WebviewDownloadEventKind.downloadCompleted =>
+        WebViewDownloadState.completed,
+      native_types.WebviewDownloadEventKind.downloadFailed =>
+        WebViewDownloadState.failed,
+      native_types.WebviewDownloadEventKind.downloadCancelled =>
+        WebViewDownloadState.cancelled,
+    };
+    final file = File(event.resultFilePath);
+    reportDownloadEvent(
+      WebViewDownloadEvent(
+        id: event.resultFilePath,
+        url: event.url,
+        fileName: path.basename(event.resultFilePath),
+        state: state,
+        receivedBytes: event.bytesReceived,
+        totalBytes: event.totalBytesToReceive > 0
+            ? event.totalBytesToReceive
+            : null,
+        error: event.error,
+        cancel: () => _webviewController.cancelDownload(event.resultFilePath),
+        readBytes: state == WebViewDownloadState.completed
+            ? () async {
+                try {
+                  return await file.readAsBytes();
+                } finally {
+                  await _webviewController.releaseDownload(
+                    event.resultFilePath,
+                  );
+                }
+              }
+            : null,
+      ),
+    );
+    if (state == WebViewDownloadState.failed ||
+        state == WebViewDownloadState.cancelled) {
+      unawaited(_webviewController.releaseDownload(event.resultFilePath));
+    }
   }
 
   /// Reuses the controller's initialization future so rebuilds keep the surface mounted.
   Future<void> _ensureInitialized() => _initializationFuture;
+
+  /// Releases the WebView2 instance once, including when initialization is pending.
+  @override
+  Future<void> dispose() => _disposeFuture ??= _dispose();
+
+  /// Removes event listeners before closing the native controller.
+  Future<void> _dispose() async {
+    try {
+      await _initializationFuture;
+    } finally {
+      try {
+        await Future.wait(
+          _subscriptions.map((subscription) => subscription.cancel()),
+        );
+      } finally {
+        _subscriptions.clear();
+        await _webviewController.dispose();
+      }
+    }
+  }
 
   void _handleUrlChanged(String url) {
     _currentUrl = url;
@@ -450,14 +568,16 @@ class WindowsWebViewController extends PlatformWebViewController {
         if (callback == null) {
           return null;
         }
-        final String text = await callback(
+        final String? text = await callback(
           JavaScriptTextInputDialogRequest(
             message: message,
             url: url,
             defaultText: defaultText,
           ),
         );
-        return <String, Object?>{'action': 'confirm', 'text': text};
+        return text == null
+            ? <String, Object?>{'action': 'cancel'}
+            : <String, Object?>{'action': 'confirm', 'text': text};
     }
 
     return null;
@@ -1044,7 +1164,7 @@ class WindowsWebViewController extends PlatformWebViewController {
 
   @override
   Future<void> setOnJavaScriptTextInputDialog(
-    Future<String> Function(JavaScriptTextInputDialogRequest request)
+    Future<String?> Function(JavaScriptTextInputDialogRequest request)
     onJavaScriptTextInputDialog,
   ) async {
     await _ensureInitialized();

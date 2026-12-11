@@ -7,6 +7,49 @@ use std::time::Duration;
 const CHAT_ID: &str = "chat-variants";
 const MESSAGE_TIMESTAMP: i64 = 123;
 
+/// Bounds SQLite work on all context queries, including histories without a summary checkpoint.
+#[test]
+fn context_summary_lookup_runs_once_for_long_histories() {
+    use rusqlite::{params, Connection, StatementStatus};
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch("CREATE TABLE messages(chatId TEXT,sender TEXT,timestamp INTEGER);
+        CREATE UNIQUE INDEX index_messages_chatId_timestamp ON messages(chatId,timestamp);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO messages SELECT 'long-chat','ai',i FROM n;
+        INSERT INTO messages VALUES('other-chat','summary',10001);").unwrap();
+    for summaries in [false, true] {
+        if summaries {
+            connection.execute("UPDATE messages SET sender='summary' WHERE chatId='long-chat' AND timestamp IN (2000,8000)", []).unwrap();
+        }
+        for (sql, upper, before, expectedStart, expectedEnd) in [
+            (RUNTIME_CHAT_MESSAGES_SQL, None, None, if summaries { 8000 } else { 1 }, 10000),
+            (RUNTIME_CHAT_MESSAGES_UP_TO_SQL, Some(6000), None, if summaries { 2000 } else { 1 }, 6000),
+            (RUNTIME_CHAT_MESSAGES_UP_TO_SQL, Some(2000), None, if summaries { 2000 } else { 1 }, 2000),
+            (MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL, Some(4000), Some(6000), if summaries { 2001 } else { 1 }, 4000),
+            (MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL, None, None, if summaries { 8001 } else { 1 }, 10000),
+            (MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL, Some(6000), None, if summaries { 2001 } else { 1 }, 6000),
+            (MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL, None, Some(2000), 1, 1999),
+            (MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL, Some(1000), Some(6000), if summaries { 2001 } else { 1 }, 1000),
+        ] {
+            let mut statement = connection.prepare(sql).unwrap();
+            let mut rows = match statement.parameter_count() {
+                1 => statement.query(params!["long-chat"]).unwrap(),
+                2 => statement.query(params!["long-chat", upper]).unwrap(),
+                3 => statement.query(params!["long-chat", before, upper]).unwrap(),
+                _ => unreachable!(),
+            };
+            let mut timestamps = Vec::<i64>::new();
+            while let Some(row) = rows.next().unwrap() { timestamps.push(row.get("timestamp").unwrap()); }
+            drop(rows);
+            assert_eq!(timestamps, (expectedStart..=expectedEnd).collect::<Vec<_>>());
+            // Count VM work instead of depending on machine speed or asserting a planner's text.
+            assert!(statement.get_status(StatementStatus::VmStep) < 1_000_000,
+                "summary lookup repeated per message: summaries={summaries}, steps={}",
+                statement.get_status(StatementStatus::VmStep));
+        }
+    }
+}
+
 /// Depth lookup preserves request order and counts unselected messages, unsaved snapshots and new inserts correctly.
 #[test]
 fn display_depth_lookup_reads_only_ordered_message_identities() {
@@ -209,7 +252,7 @@ fn missing_workspace_chat_deletion_preserves_lock_policy_and_removes_history() {
     assert!(database.chatDao().getChatById(CHAT_ID).unwrap().is_none());
     assert!(database
         .messageDao()
-        .getMessagesForChat(CHAT_ID)
+        .getMessagesForChatAsc(CHAT_ID, 80)
         .unwrap()
         .is_empty());
     assert!(histories.value().is_empty());
@@ -516,6 +559,54 @@ fn chatOrderFixture(name: &str) -> (ChatHistoryManager, Arc<AppDatabase>) {
     (manager, database)
 }
 
+/// Reuses only a truly blank draft, preserving named histories and emitting one metadata operation.
+#[test]
+fn new_chat_reuse_preserves_named_empty_history_and_promotes_only_the_draft() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (manager, database) = chatOrderFixture("reuse-blank-draft");
+    let mut draft = ChatEntity::new("draft".into(), String::new(), 5);
+    draft.displayOrder = 99;
+    draft.pluginExtensions.insert("fixture.owner".into(), serde_json::json!({"retained": true}));
+    database.chatDao().insertChat(draft.clone()).unwrap();
+    database.chatDao().insertChat(ChatEntity::new("named".into(), "Earlier conversation".into(), 500)).unwrap();
+    let named = database.chatDao().getAllChatsDirectly().unwrap().into_iter()
+        .filter(|chat| chat.id != "draft").collect::<Vec<_>>();
+    let operations: i64 = database.store().queryScalar("SELECT COUNT(*) FROM sync_sql_operations", sqliteParams![]).unwrap();
+
+    assert_eq!(manager.reuseEmptyChat(Some("named"), None).unwrap().as_deref(), Some("draft"));
+
+    assert_eq!(sidebarChatIds(&manager)[..2], ["pinned", "draft"]);
+    let promoted = database.chatDao().getChatById("draft").unwrap().unwrap();
+    assert!(promoted.updatedAt > draft.updatedAt);
+    assert_eq!(promoted, ChatEntity { updatedAt: promoted.updatedAt, displayOrder: promoted.displayOrder, ..draft });
+    for chat in named {
+        assert_eq!(database.chatDao().getChatById(&chat.id).unwrap().unwrap(), chat);
+    }
+    assert_eq!(database.store().queryScalar::<i64>("SELECT COUNT(*) FROM sync_sql_operations", sqliteParams![]).unwrap(), operations + 1);
+    let synced: i64 = database.store().queryScalar("SELECT COUNT(*) FROM sync_sql_chat_rows WHERE id='draft' AND displayOrder=?1 AND updatedAt=?2", sqliteParams![promoted.displayOrder, promoted.updatedAt]).unwrap();
+    assert_eq!(synced, 1);
+}
+
+/// Keeps workspace boundaries and current-draft priority while excluding even assistant-only histories.
+#[test]
+fn new_chat_reuse_respects_workspace_and_all_message_senders() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (manager, database) = chatOrderFixture("reuse-blank-workspace");
+    for (id, workspace, timestamp) in [("current", None, 1), ("newer", None, 2), ("bound", Some("workspace"), 3)] {
+        let mut chat = ChatEntity::new(id.into(), if id == "newer" { "New Chat".into() } else { String::new() }, timestamp);
+        chat.workspaceId = workspace.map(str::to_string);
+        database.chatDao().insertChat(chat).unwrap();
+    }
+    assert_eq!(manager.reuseEmptyChat(None, None).unwrap().as_deref(), Some("newer"));
+    assert_eq!(manager.reuseEmptyChat(Some("current"), None).unwrap().as_deref(), Some("current"));
+    assert_eq!(manager.reuseEmptyChat(Some("current"), Some("workspace")).unwrap().as_deref(), Some("bound"));
+    assert_eq!(manager.reuseEmptyChat(None, Some("missing")).unwrap(), None);
+    for id in ["current", "newer"] {
+        manager.addMessage(id.into(), ChatMessage::new_with_markdown_timestamp("ai".into(), "opening".into(), 100)).unwrap();
+    }
+    assert_eq!(manager.reuseEmptyChat(Some("current"), None).unwrap(), None);
+}
+
 /// Detaches one branch while retaining its messages, descendants, and all other metadata.
 #[test]
 fn promote_chat_to_root_preserves_contents_and_publishes_metadata() {
@@ -535,7 +626,7 @@ fn promote_chat_to_root_preserves_contents_and_publishes_metadata() {
     let mut expected = database.chatDao().getChatById("recent").unwrap().unwrap();
     let parent = database.chatDao().getChatById("pinned").unwrap();
     let child = database.chatDao().getChatById("older").unwrap();
-    let messages = manager.loadChatMessages("recent").unwrap();
+    let messages = manager.loadChatMessagesRange("recent".to_string(), "asc".to_string(), 0, 79).unwrap();
     let clock = manager.syncClock().unwrap();
     let histories = manager.chatHistoriesFlow().unwrap();
 
@@ -547,7 +638,7 @@ fn promote_chat_to_root_preserves_contents_and_publishes_metadata() {
     assert_eq!(promoted, expected);
     assert_eq!(database.chatDao().getChatById("pinned").unwrap(), parent);
     assert_eq!(database.chatDao().getChatById("older").unwrap(), child);
-    assert_eq!(manager.loadChatMessages("recent").unwrap(), messages);
+    assert_eq!(manager.loadChatMessagesRange("recent".to_string(), "asc".to_string(), 0, 79).unwrap(), messages);
     assert!(manager.getBranches("pinned".to_string()).unwrap().is_empty());
     assert_eq!(manager.getBranches("recent".to_string()).unwrap()[0].id, "older");
     assert_eq!(histories.value().into_iter().find(|chat| chat.id == "recent").unwrap().parentChatId, None);
@@ -781,7 +872,7 @@ fn failed_message_update_keeps_the_complete_previous_revision() {
     manager
         .addMessage("older".to_string(), message.clone())
         .unwrap();
-    let before = manager.loadChatMessages("older").unwrap();
+    let before = manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap();
     let clockBefore = manager.syncClock().unwrap();
     database.store().executeBatch(
         "CREATE TRIGGER reject_parts BEFORE INSERT ON message_parts BEGIN SELECT RAISE(ABORT, 'injected part failure'); END;"
@@ -789,32 +880,33 @@ fn failed_message_update_keeps_the_complete_previous_revision() {
     message.provider = "changed-provider".to_string();
     message.replace_with_markdown("changed".to_string());
     assert!(manager.updateMessage("older".to_string(), message).is_err());
-    assert_eq!(manager.loadChatMessages("older").unwrap(), before);
+    assert_eq!(manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap(), before);
     assert_eq!(manager.syncClock().unwrap(), clockBefore);
 }
 
-/// Rejects an empty revision while continuing to store a canonical empty Markdown response.
+/// Saves empty replies and reads historical revisions without part rows.
 #[test]
-fn empty_part_list_cannot_create_a_message_without_base_parts() {
+fn empty_and_missing_message_parts_remain_readable() {
     let _guard = DATABASE_MUTEX.lock().unwrap();
     let (manager, database) = chatOrderFixture("atomic-empty-message");
     let mut message =
         ChatMessage::new_with_markdown_timestamp("ai".to_string(), String::new(), 100);
     message.parts.clear();
-    assert!(manager.updateMessage("older".to_string(), message).is_err());
-    assert!(database
-        .messageDao()
-        .getMessageByTimestamp("older", 100)
-        .unwrap()
-        .is_none());
-    let message = ChatMessage::new_with_markdown_timestamp("ai".to_string(), String::new(), 100);
-    manager.addMessage("older".to_string(), message).unwrap();
+    manager.updateMessage("older".to_string(), message.clone()).unwrap();
+    manager.addMessageVariant("older".to_string(), 100, message).unwrap();
     let loaded = manager
         .loadChatMessagesDesc("older".to_string(), 10, None)
         .unwrap();
     assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].selectedVariantIndex, 1);
     assert_eq!(loaded[0].parts.len(), 1);
     assert_eq!(loaded[0].displayText(), "");
+    database.store().executeBatch("DELETE FROM message_parts WHERE chatId = 'older' AND messageTimestamp = 100").unwrap();
+    let loaded = manager.loadChatMessagesDesc("older".to_string(), 10, None).unwrap();
+    assert_eq!(loaded[0].selectedVariantIndex, 1);
+    assert!(loaded[0].parts.is_empty());
+    manager.exportChatHistoriesToJson().unwrap();
+    manager.selectMessageVariant("older".to_string(), 100, 0).unwrap();
 }
 
 /// Keeps the base selection and variant numbering unchanged after a failed regenerated response.
@@ -827,7 +919,7 @@ fn failed_variant_insert_does_not_leave_an_empty_revision() {
     manager
         .addMessage("older".to_string(), message.clone())
         .unwrap();
-    let before = manager.loadChatMessages("older").unwrap();
+    let before = manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap();
     let clockBefore = manager.syncClock().unwrap();
     database.store().executeBatch(
         "CREATE TRIGGER reject_variant_parts BEFORE INSERT ON message_parts WHEN NEW.variantIndex > 0 BEGIN SELECT RAISE(ABORT, 'injected variant failure'); END;"
@@ -840,7 +932,7 @@ fn failed_variant_insert_does_not_leave_an_empty_revision() {
         .getVariantsForMessage("older", 100)
         .unwrap()
         .is_empty());
-    assert_eq!(manager.loadChatMessages("older").unwrap(), before);
+    assert_eq!(manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap(), before);
     assert_eq!(manager.syncClock().unwrap(), clockBefore);
     database
         .store()
@@ -868,7 +960,7 @@ fn failed_message_deletions_preserve_parts_and_variants() {
         manager
             .addMessageVariant("older".to_string(), 100, message)
             .unwrap();
-        let before = manager.loadChatMessages("older").unwrap();
+        let before = manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap();
         let clockBefore = manager.syncClock().unwrap();
         database.store().executeBatch(
             "CREATE TRIGGER reject_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;"
@@ -880,7 +972,7 @@ fn failed_message_deletions_preserve_parts_and_variants() {
             _ => unreachable!(),
         };
         assert!(result.is_err());
-        assert_eq!(manager.loadChatMessages("older").unwrap(), before);
+        assert_eq!(manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap(), before);
         assert_eq!(
             database
                 .messagePartDao()
@@ -968,9 +1060,9 @@ fn message_snapshots_preserve_paging_and_summary_boundaries() {
     }
 }
 
-/// Rejects incomplete imported records without replacing the existing chat contents or sync state.
+/// Imports an empty reply and preserves existing chat and sync state if its write fails.
 #[test]
-fn incomplete_import_cannot_commit_a_message_without_parts() {
+fn empty_reply_import_is_atomic() {
     let _guard = DATABASE_MUTEX.lock().unwrap();
     let (manager, database) = chatOrderFixture("atomic-incomplete-import");
     let message =
@@ -978,14 +1070,50 @@ fn incomplete_import_cannot_commit_a_message_without_parts() {
     manager
         .addMessage("older".to_string(), message.clone())
         .unwrap();
-    let before = manager.loadChatMessages("older").unwrap();
+    let before = manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap();
     let clockBefore = manager.syncClock().unwrap();
     let chat = database.chatDao().getChatById("older").unwrap().unwrap();
     let message = MessageEntity::fromChatMessage("older".to_string(), message, 0, 0);
+    database.store().executeBatch(
+        "CREATE TRIGGER reject_empty_parts BEFORE INSERT ON message_parts WHEN NEW.content = '' BEGIN SELECT RAISE(ABORT, 'injected import failure'); END;"
+    ).unwrap();
     assert!(manager
         .syncStore
-        .commitImportedChatRecords(chat, vec![message], Vec::new(), Vec::new())
+        .commitImportedChatRecords(chat.clone(), vec![message.clone()], Vec::new(), Vec::new())
         .is_err());
-    assert_eq!(manager.loadChatMessages("older").unwrap(), before);
+    assert_eq!(manager.loadChatMessagesRange("older".to_string(), "asc".to_string(), 0, 79).unwrap(), before);
     assert_eq!(manager.syncClock().unwrap(), clockBefore);
+    database.store().executeBatch("DROP TRIGGER reject_empty_parts").unwrap();
+    manager.syncStore.commitImportedChatRecords(chat, vec![message], Vec::new(), Vec::new()).unwrap();
+    assert_eq!(manager.loadChatMessagesDesc("older".to_string(), 10, None).unwrap()[0].displayText(), "");
+}
+
+/// Aggregates input and clamped cached input tokens per chat cleanly.
+#[test]
+fn cached_token_totals_aggregate_and_clamp_per_chat() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (manager, _) = chatOrderFixture("cached-token-totals");
+
+    let mut msg1 = ChatMessage::new_with_markdown_timestamp("ai".into(), "a".into(), 10);
+    msg1.inputTokens = 1000;
+    msg1.cachedInputTokens = 650;
+    manager.addMessage("recent".into(), msg1).unwrap();
+
+    let mut msg2 = ChatMessage::new_with_markdown_timestamp("ai".into(), "b".into(), 20);
+    msg2.inputTokens = 500;
+    msg2.cachedInputTokens = 900;
+    manager.addMessage("recent".into(), msg2).unwrap();
+
+    let mut unmeasured = ChatMessage::new_with_markdown_timestamp("ai".into(), "c".into(), 30);
+    unmeasured.inputTokens = 0;
+    unmeasured.cachedInputTokens = 200;
+    manager.addMessage("recent".into(), unmeasured).unwrap();
+
+    let mut other = ChatMessage::new_with_markdown_timestamp("ai".into(), "d".into(), 40);
+    other.inputTokens = 400;
+    other.cachedInputTokens = 100;
+    manager.addMessage("older".into(), other).unwrap();
+
+    assert_eq!(manager.getChatCachedTokenTotals("recent").unwrap(), (1500, 1150));
+    assert_eq!(manager.getChatCachedTokenTotals("older").unwrap(), (400, 100));
 }

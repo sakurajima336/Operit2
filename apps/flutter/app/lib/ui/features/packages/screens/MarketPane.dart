@@ -19,10 +19,12 @@ import '../components/StoreVisuals.dart';
 import '../market/MarketInstallStateStore.dart';
 import '../market/ArtifactMarketSupport.dart';
 import '../market/MarketRecommendations.dart';
-import '../market/MarketStatsSupport.dart';
+import '../market/MarketFilters.dart';
 import '../model/ExtensionCatalogController.dart';
 import '../model/GitHubAccountState.dart';
 import 'StoreBrowseScreen.dart';
+import 'package:operit2/l10n/generated/app_localizations.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 /// Market section: featured entries, official offline extensions, community
 /// shelves, categories, search and the way into the creator center.
@@ -43,7 +45,7 @@ class _MarketPaneState extends State<MarketPane> {
   late final MarketInstallStateStore _installState;
   late final GitHubAccountState _account = GitHubAccountState.of(_clients);
   StoreKind? _kind;
-  MarketSortOption _kindSort = MarketSortOption.updated;
+  MarketFilters _kindFilters = const MarketFilters();
   int _homeGeneration = 0;
   bool _homeLoading = true;
   String? _homeError;
@@ -67,8 +69,8 @@ class _MarketPaneState extends State<MarketPane> {
 
   ExtensionCatalogController get _controller => widget.controller;
   GeneratedCoreProxyClients get _clients => widget.controller.clients;
-  GeneratedProvidersMarketStatsApiServiceCoreProxy get _market =>
-      _clients.providersMarketStatsApiService;
+  GeneratedApplicationMarketStatsApiServiceCoreProxy get _market =>
+      _clients.application.marketStatsApiService();
 
   @override
   void initState() {
@@ -224,7 +226,9 @@ class _MarketPaneState extends State<MarketPane> {
     } else if (kind != null) {
       body = StoreMarketListing(
         clients: _clients,
-        sort: _kindSort,
+        sort: _kindFilters.sort,
+        timeRange: _kindFilters.timeRange,
+        categoryId: _kindFilters.categoryId,
         type: kind.marketType,
       );
       bodyKey = 'kind:${kind.id}';
@@ -303,9 +307,12 @@ class _MarketPaneState extends State<MarketPane> {
               ),
               if (showSort)
                 MarketSortMenu(
-                  sort: _kindSort,
+                  clients: _clients,
+                  categories: _categories.isEmpty ? null : _categories,
+                  filters: _kindFilters,
                   compact: compactActions,
-                  onChanged: (sort) => setState(() => _kindSort = sort),
+                  onChanged: (filters) =>
+                      setState(() => _kindFilters = filters),
                 ),
               const SizedBox(width: 4),
               _CreatorEntry(account: _account, compact: compactActions),
@@ -428,9 +435,7 @@ class _MarketPaneState extends State<MarketPane> {
                       onTap: (category) => openMarketBrowse(
                         heading: marketCategoryText(
                           category,
-                          languageCode: Localizations.localeOf(
-                            context,
-                          ).languageCode,
+                          AppLocalizations.of(context)!,
                         ).name,
                         categoryId: category.id,
                       ),
@@ -878,10 +883,7 @@ class _CategoryTile extends StatelessWidget {
       'category:${category.id}',
     );
     final ink = palette.onContainer;
-    final text = marketCategoryText(
-      category,
-      languageCode: Localizations.localeOf(context).languageCode,
-    );
+    final text = marketCategoryText(category, AppLocalizations.of(context)!);
     final description = text.description;
     return ConstrainedBox(
       constraints: BoxConstraints(minHeight: 80 * storeTextScale(context)),
@@ -917,7 +919,7 @@ class _CategoryTile extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 72,
                         height: 1,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: OperitFontWeight.bold,
                         color: ink.withValues(alpha: 0.08),
                       ),
                     ),
@@ -934,7 +936,7 @@ class _CategoryTile extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleSmall?.copyWith(
                             color: ink,
-                            fontWeight: FontWeight.w700,
+                            fontWeight: OperitFontWeight.bold,
                           ),
                         ),
                         if (description.isNotEmpty) ...<Widget>[

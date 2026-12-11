@@ -17,7 +17,7 @@ fn shared_responses_wrappers_keep_tool_images_in_function_output() {
     ] {
         let responses_provider = OpenAIResponsesProvider::new(
             "https://example.test/v1/responses".to_string(),
-            "test-key".to_string(),
+            "test-key".to_string().into(),
             "test-model".to_string(),
             provider_type.to_string(),
             Vec::new(),
@@ -67,13 +67,10 @@ fn shared_responses_history_images_and_encrypted_reasoning_are_preserved() {
         "encrypted_content": "encrypted-reasoning",
         "summary": []
     }))
-    .unwrap();
+    .unwrap().unwrap();
     let mut request = send_request(vec![
         PromptTurn::new(PromptTurnKind::USER, format!("user text{}", image.link())),
-        PromptTurn::new(
-            PromptTurnKind::ASSISTANT,
-            format!("assistant text{}\n{metadata}", image.link()),
-        ),
+        PromptTurn::from_parts(PromptTurnKind::ASSISTANT, crate::chat::llmprovider::ProviderResponse::response_parts(vec![operit_model::AiResponseStream::AiResponseEvent::text(format!("assistant text{}", image.link())), metadata])),
     ]);
     request.thinking = RequestThinking {
         spec: ModelThinkingSpec {
@@ -84,7 +81,7 @@ fn shared_responses_history_images_and_encrypted_reasoning_are_preserved() {
     };
     let provider = OpenAIResponsesProvider::new(
         "https://example.test/v1/responses".to_string(),
-        "test-key".to_string(),
+        "test-key".to_string().into(),
         "test-model".to_string(),
         "OPENAI_RESPONSES_GENERIC".to_string(),
         Vec::new(),

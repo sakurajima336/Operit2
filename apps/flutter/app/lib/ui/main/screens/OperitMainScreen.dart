@@ -21,6 +21,7 @@ import '../../features/chat/components/NewChatIntro.dart';
 import '../../features/chat/viewmodel/ChatSelectionTransition.dart';
 import '../components/AppContent.dart';
 import '../components/DrawerConversationState.dart';
+import '../components/SidebarChatCreation.dart';
 import '../layout/NavigationLayoutMetrics.dart';
 import '../layout/PhoneLayout.dart';
 import '../MainLayoutController.dart';
@@ -50,6 +51,12 @@ StartupConversationResolution resolveStartupConversation({
   }
   return StartupConversationResolution.openExisting;
 }
+
+/// Chooses which conversation startup opens: an accumulated empty conversation
+/// when one exists (newest first), otherwise the top of the sidebar order.
+core_proxy.ChatHistoryListItem resolveStartupOpenTarget(
+  List<core_proxy.ChatHistoryListItem> histories,
+) => pickReusableEmptyChat(histories: histories) ?? histories.first;
 
 class OperitMainScreen extends StatefulWidget {
   const OperitMainScreen({super.key});
@@ -85,6 +92,7 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
   bool _isNavigatingBack = false;
   bool _requestedInitialToolPkgNavigationRefresh = false;
   StreamSubscription<void>? _toolPkgCatalogChangeSubscription;
+  StreamSubscription<int>? _coreCatalogRevisionSubscription;
   int _backPressedTime = 0;
 
   /// Initializes navigation services and drawer data subscriptions.
@@ -115,6 +123,12 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
         unawaited(_refreshToolPkgNavigationModel());
       }
     });
+    _coreCatalogRevisionSubscription = _clients.application
+        .extensionCatalogRevisionFlow()
+        .distinct()
+        .listen((_) {
+          ToolPkgCatalogChangeBus.notifyCatalogChanged(reloadPluginCode: false);
+        });
     unawaited(_loadSidebarDockPreferences());
     unawaited(_initializeDrawerData());
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -267,9 +281,10 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
         }
         return;
       case StartupConversationResolution.openExisting:
+        final target = resolveStartupOpenTarget(state.histories);
         try {
           await _clients.chatRuntimeHolderMain.switchChat(
-            chatId: state.histories.first.id,
+            chatId: target.id,
           );
         } catch (error, stackTrace) {
           debugPrint(
@@ -299,6 +314,7 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
 
   @override
   void dispose() {
+    _coreCatalogRevisionSubscription?.cancel();
     unawaited(DesktopWidgets.setActionHandler(null));
     unawaited(DesktopWidgets.setSnapshotRenderer(null));
     _softwareDesignCatalog.dispose();
@@ -724,9 +740,13 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
     }
   }
 
+  /// Dismisses visible shell surfaces before navigating or confirming exit.
   void _handleSystemBack(OperitScreen currentScreen) {
     if (_drawerOpenState.value) {
       _drawerOpenState.value = false;
+      return;
+    }
+    if (_mainLayoutController.handleBack()) {
       return;
     }
     if (_routerState.canPop) {
@@ -800,8 +820,11 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
               controller: _mainLayoutController,
               child: TopBarScope(
                 controller: _topBarController,
-                child: ValueListenableBuilder<bool>(
-                  valueListenable: _drawerOpenState,
+                child: ListenableBuilder(
+                  listenable: Listenable.merge(<Listenable>[
+                    _drawerOpenState,
+                    _mainLayoutController,
+                  ]),
                   child: Scaffold(
                     body: useTabletLayout
                         ? TabletLayout(
@@ -849,12 +872,14 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
                             ),
                           ),
                   ),
-                  builder: (context, drawerOpen, child) {
-                    final phoneDrawerOpen = !useTabletLayout && drawerOpen;
+                  builder: (context, child) {
+                    final phoneDrawerOpen =
+                        !useTabletLayout && _drawerOpenState.value;
                     return PopScope(
                       canPop:
                           defaultTargetPlatform != TargetPlatform.android &&
                           !phoneDrawerOpen &&
+                          !_mainLayoutController.hasBackAction &&
                           !_routerState.canPop,
                       onPopInvokedWithResult: (didPop, result) {
                         if (didPop) {

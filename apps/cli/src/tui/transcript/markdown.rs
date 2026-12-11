@@ -1,18 +1,20 @@
+use operit_model::MessagePart::{MessagePart, MessagePartKind};
+use operit_plugin_sdk::js_sdk::tool_types::BuiltinToolName;
 use operit_util::streamnative::NativeMarkdownSplitter::{
-    MarkdownNodeStable, MarkdownProcessorType,
+    MarkdownNodeStable, MarkdownProcessorType, NativeMarkdownSplitter,
 };
 use operit_util::streamnative::NativeMarkdownStreamOperators::NativeMarkdownStreamOperators;
 use operit_util::ChatMarkupRegex::{attr_value, tag_body, ChatMarkupRegex};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use super::fold::{
     count_search_nodes, count_tool_nodes, details_should_auto_expand, details_summary_and_body,
     fold_group_kind, fold_group_title, group_markdown_nodes, group_should_auto_expand,
     match_tool_merge, think_is_in_progress, think_should_auto_expand, xml_inner_body, xml_tag_name,
-    FoldRenderContext, FoldedLines, GroupedItem, ToolMergeNode,
+    FoldRenderContext, FoldedLines, GroupedItem, ToolMergeKind, ToolMergeNode,
 };
 use super::i18n::{TuiLanguage, TuiText};
 use super::theme;
@@ -57,6 +59,146 @@ pub(super) fn render_markdown_lines_folded(
 ) -> FoldedLines {
     let nodes = content.nativeMarkdownSplitByBlock();
     render_markdown_nodes_folded(&nodes, content_width, text, fold)
+}
+
+/// Renders semantic parts directly; only exact adjacent call identities share a row.
+pub(super) fn render_message_parts(
+    parts: &[MessagePart],
+    content_width: usize,
+    text: TuiText,
+    fold: &FoldRenderContext,
+) -> FoldedLines {
+    render_message_part_range(parts, content_width, text, fold, true)
+}
+
+/// Groups consecutive typed calls while preserving the event order inside expanded groups.
+fn render_message_part_range(
+    parts: &[MessagePart],
+    content_width: usize,
+    text: TuiText,
+    fold: &FoldRenderContext,
+    group_tools: bool,
+) -> FoldedLines {
+    let mut output = FoldedLines::default();
+    let mut index = 0;
+    while let Some(part) = parts.get(index) {
+        if group_tools && part.kind == MessagePartKind::ToolCall {
+            let end = index
+                + parts[index..]
+                    .iter()
+                    .take_while(|part| {
+                        matches!(
+                            part.kind,
+                            MessagePartKind::ToolCall | MessagePartKind::ToolResult
+                        )
+                    })
+                    .count();
+            let count = parts[index..end]
+                .iter()
+                .filter(|part| part.kind == MessagePartKind::ToolCall)
+                .count();
+            if count > 1 {
+                let key = format!("tools-{}", part.partId);
+                let expanded = fold.is_expanded(&key, false);
+                let start = output.lines.len();
+                output.lines.push(fold_header_line(
+                    expanded,
+                    title_line(&text.tools_group_title_with_count(count)),
+                ));
+                if expanded {
+                    let mut inner = render_message_part_range(
+                        &parts[index..end],
+                        content_width.saturating_sub(2).max(1),
+                        text,
+                        fold,
+                        false,
+                    );
+                    indent_folded_lines(&mut inner, 2);
+                    output.extend(inner);
+                }
+                output.push_hit_range(start..output.lines.len(), fold.target(key, expanded));
+                index = end;
+                continue;
+            }
+        }
+        match part.kind {
+            MessagePartKind::Markdown | MessagePartKind::Status => {
+                output.extend(render_literal_markdown(&part.content, content_width, text))
+            }
+            MessagePartKind::Thinking => output.extend(render_thinking_body(
+                &part.content,
+                format!("think-{}", part.partId),
+                part.incomplete,
+                part.incomplete,
+                content_width,
+                text,
+                Some(fold),
+            )),
+            MessagePartKind::ToolCall => {
+                let name = match part.toolName.as_deref() {
+                    Some(name) => name,
+                    None => "…",
+                };
+                let params = match part.toolParameters() {
+                    Ok(params) if !part.incomplete => params.into_iter().collect(),
+                    _ => vec![("fragment".into(), part.content.clone())],
+                };
+                let result = parts.get(index + 1).filter(|result| {
+                    result.kind == MessagePartKind::ToolResult
+                        && part.toolCallId.is_some()
+                        && result.toolCallId == part.toolCallId
+                });
+                if let Some(result) = result {
+                    let call = ToolMergeNode {
+                        kind: ToolMergeKind::Call,
+                        tool_name: name.into(),
+                        match_tool_name: name.into(),
+                        params,
+                        result_text: String::new(),
+                        is_success: false,
+                    };
+                    let result = ToolMergeNode {
+                        kind: ToolMergeKind::Result,
+                        tool_name: name.into(),
+                        match_tool_name: name.into(),
+                        params: Vec::new(),
+                        result_text: result.content.clone(),
+                        is_success: result.attributes.get("status").map(String::as_str)
+                            == Some("success"),
+                    };
+                    output.extend(render_merged_tool_pair(
+                        &(call, result),
+                        content_width,
+                        Some(fold),
+                        format!("tool-{}", part.partId),
+                        0,
+                    ));
+                    index += 1;
+                } else {
+                    output
+                        .lines
+                        .extend(render_tool_call_part(name, &params, content_width));
+                }
+            }
+            MessagePartKind::ToolResult => output.lines.extend(render_tool_result_part(
+                part.attributes.get("status").map(String::as_str),
+                &part.content,
+                content_width,
+            )),
+        }
+        index += 1;
+    }
+    output
+}
+
+/// Parses presentation Markdown with semantic XML processors disabled.
+fn render_literal_markdown(content: &str, width: usize, text: TuiText) -> FoldedLines {
+    render_markdown_nodes_folded(
+        &NativeMarkdownSplitter::split_literal_markdown(content),
+        width,
+        text,
+        None,
+    )
 }
 
 pub(super) fn render_markdown_lines_cached(
@@ -405,9 +547,27 @@ fn render_think_panel(
     text: TuiText,
     fold: Option<&FoldRenderContext>,
 ) -> FoldedLines {
-    let stable_key = format!("think-{index}");
-    let in_progress = think_is_in_progress(node);
-    let auto_expand = think_should_auto_expand(node);
+    render_thinking_body(
+        xml_inner_body(&node.content),
+        format!("think-{index}"),
+        think_is_in_progress(node),
+        think_should_auto_expand(node),
+        content_width,
+        text,
+        fold,
+    )
+}
+
+/// Renders one typed thinking body without parsing a surrounding tag.
+fn render_thinking_body(
+    body: &str,
+    stable_key: String,
+    in_progress: bool,
+    auto_expand: bool,
+    content_width: usize,
+    text: TuiText,
+    fold: Option<&FoldRenderContext>,
+) -> FoldedLines {
     let expanded = fold
         .map(|context| context.is_expanded(&stable_key, auto_expand))
         .unwrap_or(auto_expand);
@@ -421,10 +581,10 @@ fn render_think_panel(
     let header_start = output.lines.len();
     output.lines.push(fold_header_line(expanded, title));
     if expanded {
-        let body = xml_inner_body(&node.content).trim();
+        let body = body.trim();
         if !body.is_empty() {
             let inner_width = content_width.saturating_sub(2).max(1);
-            let mut inner = render_markdown_lines(body, inner_width, text);
+            let mut inner = render_literal_markdown(body, inner_width, text).lines;
             indent_lines(&mut inner, 2);
             output.lines.extend(inner);
         }
@@ -539,9 +699,8 @@ fn render_merged_tool_call_result_line(
     is_success: bool,
     content_width: usize,
 ) -> Line<'static> {
-    let (display_name, display_params) = normalize_tool_display_for_strict_proxy(tool_name, params);
-    let display_name = display_name.trim().to_string();
-    let summary = render_tool_param_summary(&display_params, "");
+    let display_name = tool_name.trim().to_string();
+    let summary = render_tool_param_summary(params, "");
     let leading_symbol = tool_leading_symbol(&display_name);
     let status_mark = if is_success { "✓" } else { "×" };
     let prefix_width = display_width(leading_symbol) + 1 + display_width(&display_name);
@@ -594,9 +753,7 @@ fn render_merged_tool_detail_lines(
     content_width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let (_, display_params) =
-        normalize_tool_display_for_strict_proxy(&pair.0.tool_name, &pair.0.params);
-    for (name, value) in &display_params {
+    for (name, value) in &pair.0.params {
         let raw = format!("{name}={}", normalize_tool_display_text(value));
         lines.push(Line::from(Span::styled(
             compact_tool_summary(&raw, content_width.saturating_sub(2).max(1)),
@@ -1088,7 +1245,7 @@ fn render_tool_xml(
         return;
     }
 
-    let params = extract_param_pairs(body);
+    let (name, params) = normalize_tool_display_for_strict_proxy(&name, &extract_param_pairs(body));
     lines.extend(render_tool_call_part(&name, &params, content_width));
 }
 
@@ -1098,10 +1255,8 @@ pub(super) fn render_tool_call_part(
     params: &[(String, String)],
     content_width: usize,
 ) -> Vec<Line<'static>> {
-    let is_strict_proxy = name == "package_proxy" || name == "proxy";
-    let (display_name, display_params) = normalize_tool_display_for_strict_proxy(name, params);
-    let display_name = display_name.trim().to_string();
-    let summary = render_tool_param_summary(&display_params, if is_strict_proxy { "" } else { "" });
+    let display_name = name.trim().to_string();
+    let summary = render_tool_param_summary(params, "");
     let leading_symbol = tool_leading_symbol(&display_name);
     let name_width = display_width(&display_name);
     let prefix_width = display_width(leading_symbol) + 1 + name_width;
@@ -1135,19 +1290,6 @@ pub(super) fn render_tool_call_part(
         ));
     }
     vec![Line::from(header)]
-}
-
-/// Renders a structured tool-call parameter map without parsing XML attributes.
-pub(super) fn render_tool_call_part_from_attributes(
-    name: &str,
-    attributes: &BTreeMap<String, String>,
-    content_width: usize,
-) -> Vec<Line<'static>> {
-    let params = attributes
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect::<Vec<_>>();
-    render_tool_call_part(name, &params, content_width)
 }
 
 fn render_attachment_xml(content: &str, lines: &mut Vec<Line<'static>>) {
@@ -1198,103 +1340,14 @@ fn render_media_link_xml(content: &str, lines: &mut Vec<Line<'static>>) {
     ]));
 }
 
-/// Maps generic tool categories and qualified plugin calls to compact transcript symbols.
+/// Classifies the canonical built-in catalog exhaustively, plus historical tools.
 fn tool_leading_symbol(tool_name: &str) -> &'static str {
     if tool_name.split_once(':').is_some() {
         return "→";
     }
     match tool_name {
-        "list_files"
-        | "read_file"
-        | "read_file_part"
-        | "read_file_full"
-        | "read_file_binary"
-        | "write_file"
-        | "write_file_binary"
-        | "delete_file"
-        | "file_exists"
-        | "move_file"
-        | "copy_file"
-        | "file_info"
-        | "create_file"
-        | "edit_file"
-        | "zip_files"
-        | "unzip_files"
-        | "open_file"
-        | "share_file"
-        | "download_file"
-        | "apply_file"
-        | "browser_file_upload"
-        | "read_environment_variable"
-        | "write_environment_variable" => "▣",
-        "search_tools" | "find_chat" => "⌕",
-        "get_terminal_info"
-        | "create_terminal_session"
-        | "execute_in_terminal_session"
-        | "execute_in_terminal_session_streaming"
-        | "execute_hidden_terminal_command"
-        | "close_terminal_session"
-        | "input_in_terminal_session"
-        | "get_terminal_session_screen"
-        | "execute_cli_command" => ">",
-        "browser_run_code" | "grep_code" => "{}",
-        "visit_web" | "http_request" => "◎",
-        "sleep"
-        | "use_package"
-        | "proxy"
-        | "package_proxy"
-        | "start_chat_service"
-        | "stop_chat_service"
-        | "create_new_chat"
-        | "list_chats"
-        | "agent_status"
-        | "list_core_nodes"
-        | "switch_core"
-        | "switch_chat"
-        | "update_chat_title"
-        | "delete_chat"
-        | "send_message_to_ai"
-        | "send_message_to_ai_streaming"
-        | "get_chat_messages"
-        | "toast"
-        | "send_notification"
-        | "modify_system_setting"
-        | "get_system_setting"
-        | "install_app"
-        | "uninstall_app"
-        | "list_installed_apps"
-        | "start_app"
-        | "stop_app"
-        | "get_notifications"
-        | "get_app_usage_time"
-        | "get_device_location"
-        | "device_info"
-        | "make_directory"
-        | "find_files"
-        | "grep_context"
-        | "multipart_request"
-        | "manage_cookies"
-        | "browser_click"
-        | "browser_close"
-        | "browser_close_all"
-        | "browser_console_messages"
-        | "browser_drag"
-        | "browser_evaluate"
-        | "browser_fill_form"
-        | "browser_handle_dialog"
-        | "browser_hover"
-        | "browser_navigate"
-        | "browser_navigate_back"
-        | "browser_network_requests"
-        | "browser_press_key"
-        | "browser_resize"
-        | "browser_select_option"
-        | "browser_snapshot"
-        | "browser_tabs"
-        | "browser_take_screenshot"
-        | "browser_type"
-        | "browser_wait_for"
-        | "get_memory_by_title"
+        "search_tools" => return "⌕",
+        "get_memory_by_title"
         | "create_memory"
         | "update_memory"
         | "delete_memory"
@@ -1302,8 +1355,175 @@ fn tool_leading_symbol(tool_name: &str) -> &'static str {
         | "update_user_preferences"
         | "link_memories"
         | "update_memory_link"
-        | "delete_memory_link" => "→",
-        _ => panic!("unclassified tool for tui display: {tool_name}"),
+        | "delete_memory_link" => return "→",
+        _ => {}
+    }
+    let tool = BuiltinToolName::from_name(tool_name)
+        .unwrap_or_else(|| panic!("unclassified tool for tui display: {tool_name}"));
+    // New built-in tools must receive a symbol here before the CLI can compile.
+    match tool {
+        BuiltinToolName::ListFiles
+        | BuiltinToolName::ReadFile
+        | BuiltinToolName::ReadFilePart
+        | BuiltinToolName::ReadFileFull
+        | BuiltinToolName::ReadFileBinary
+        | BuiltinToolName::WriteFile
+        | BuiltinToolName::WriteFileBinary
+        | BuiltinToolName::DeleteFile
+        | BuiltinToolName::FileExists
+        | BuiltinToolName::MoveFile
+        | BuiltinToolName::CopyFile
+        | BuiltinToolName::FileInfo
+        | BuiltinToolName::ZipFiles
+        | BuiltinToolName::UnzipFiles
+        | BuiltinToolName::OpenFile
+        | BuiltinToolName::ShareFile
+        | BuiltinToolName::DownloadFile
+        | BuiltinToolName::ApplyFile
+        | BuiltinToolName::CreateFile
+        | BuiltinToolName::EditFile
+        | BuiltinToolName::StorageRequest
+        | BuiltinToolName::BrowserFileUpload
+        | BuiltinToolName::ReadEnvironmentVariable
+        | BuiltinToolName::WriteEnvironmentVariable => "▣",
+        BuiltinToolName::FindChat => "⌕",
+        BuiltinToolName::ExecuteCliCommand
+        | BuiltinToolName::GetTerminalInfo
+        | BuiltinToolName::ExecuteInTerminalSession
+        | BuiltinToolName::ExecuteInTerminalSessionStreaming
+        | BuiltinToolName::TerminalObserve
+        | BuiltinToolName::ExecuteHiddenTerminalCommand
+        | BuiltinToolName::CreateTerminalSession
+        | BuiltinToolName::CloseTerminalSession
+        | BuiltinToolName::InputInTerminalSession
+        | BuiltinToolName::GetTerminalSessionScreen => ">",
+        BuiltinToolName::GrepCode | BuiltinToolName::BrowserRunCode => "{}",
+        BuiltinToolName::WebSocket | BuiltinToolName::HttpRequest | BuiltinToolName::VisitWeb => {
+            "◎"
+        }
+        BuiltinToolName::ListWindows
+        | BuiltinToolName::FocusWindow
+        | BuiltinToolName::GetPageInfo
+        | BuiltinToolName::Tap
+        | BuiltinToolName::LongPress
+        | BuiltinToolName::ClickElement
+        | BuiltinToolName::SetInputText
+        | BuiltinToolName::PressKey
+        | BuiltinToolName::Swipe
+        | BuiltinToolName::EdgeExecute
+        | BuiltinToolName::IoExecute
+        | BuiltinToolName::MakeDirectory
+        | BuiltinToolName::FindFiles
+        | BuiltinToolName::BrowserClick
+        | BuiltinToolName::BrowserClose
+        | BuiltinToolName::BrowserCloseAll
+        | BuiltinToolName::BrowserConsoleMessages
+        | BuiltinToolName::BrowserDrag
+        | BuiltinToolName::BrowserEvaluate
+        | BuiltinToolName::BrowserFillForm
+        | BuiltinToolName::BrowserDialog
+        | BuiltinToolName::BrowserHover
+        | BuiltinToolName::BrowserNavigate
+        | BuiltinToolName::BrowserNavigateBack
+        | BuiltinToolName::BrowserNetworkRequests
+        | BuiltinToolName::BrowserPressKey
+        | BuiltinToolName::BrowserResize
+        | BuiltinToolName::BrowserSelectOption
+        | BuiltinToolName::BrowserWaitFor
+        | BuiltinToolName::BrowserSnapshot
+        | BuiltinToolName::BrowserTakeScreenshot
+        | BuiltinToolName::BrowserType
+        | BuiltinToolName::BrowserTabs
+        | BuiltinToolName::MultipartRequest
+        | BuiltinToolName::ManageCookies
+        | BuiltinToolName::Sleep
+        | BuiltinToolName::GetSystemSetting
+        | BuiltinToolName::ModifySystemSetting
+        | BuiltinToolName::Toast
+        | BuiltinToolName::SetClipboardText
+        | BuiltinToolName::SendNotification
+        | BuiltinToolName::InstallApp
+        | BuiltinToolName::UninstallApp
+        | BuiltinToolName::ListInstalledApps
+        | BuiltinToolName::StartApp
+        | BuiltinToolName::StopApp
+        | BuiltinToolName::DeviceInfo
+        | BuiltinToolName::GetNotifications
+        | BuiltinToolName::GetAppUsageTime
+        | BuiltinToolName::GetDeviceLocation
+        | BuiltinToolName::CaptureScreenshot
+        | BuiltinToolName::RequestBluetoothPermission
+        | BuiltinToolName::GetBluetoothState
+        | BuiltinToolName::RequestEnableBluetooth
+        | BuiltinToolName::ListBluetoothBondedDevices
+        | BuiltinToolName::ScanBluetoothDevices
+        | BuiltinToolName::BluetoothConnect
+        | BuiltinToolName::BluetoothListen
+        | BuiltinToolName::BluetoothAccept
+        | BuiltinToolName::BluetoothSend
+        | BuiltinToolName::BluetoothRead
+        | BuiltinToolName::BluetoothSendAndRead
+        | BuiltinToolName::BluetoothClose
+        | BuiltinToolName::BluetoothBleConnect
+        | BuiltinToolName::BluetoothBleDiscoverServices
+        | BuiltinToolName::BluetoothBleReadCharacteristic
+        | BuiltinToolName::BluetoothBleWriteCharacteristic
+        | BuiltinToolName::BluetoothBleWriteAndReadCharacteristic
+        | BuiltinToolName::BluetoothBleSubscribeCharacteristic
+        | BuiltinToolName::BluetoothBleReadNotifications
+        | BuiltinToolName::ModelsListSummaries
+        | BuiltinToolName::TtsSynthesize
+        | BuiltinToolName::TtsSpeak
+        | BuiltinToolName::TtsCancel
+        | BuiltinToolName::SttTranscribe
+        | BuiltinToolName::TtsListConfigs
+        | BuiltinToolName::TtsGetCurrentConfigId
+        | BuiltinToolName::TtsSetCurrentConfigId
+        | BuiltinToolName::MediaRegister
+        | BuiltinToolName::MediaRegisterFromPath
+        | BuiltinToolName::ThemeListConfigs
+        | BuiltinToolName::ThemeApplyConfig
+        | BuiltinToolName::UsePackage
+        | BuiltinToolName::CatalogReadToolSources
+        | BuiltinToolName::ListCoreNodes
+        | BuiltinToolName::SwitchCore
+        | BuiltinToolName::PackageProxy
+        | BuiltinToolName::PackageWait
+        | BuiltinToolName::MusicPlay
+        | BuiltinToolName::MusicPause
+        | BuiltinToolName::MusicResume
+        | BuiltinToolName::MusicStop
+        | BuiltinToolName::MusicSeek
+        | BuiltinToolName::MusicSetVolume
+        | BuiltinToolName::MusicStatus
+        | BuiltinToolName::StartChatService
+        | BuiltinToolName::StopChatService
+        | BuiltinToolName::CreateNewChat
+        | BuiltinToolName::ListChats
+        | BuiltinToolName::AgentStatus
+        | BuiltinToolName::SwitchChat
+        | BuiltinToolName::UpdateChatTitle
+        | BuiltinToolName::UpdateChatGroup
+        | BuiltinToolName::UpdateChatPinned
+        | BuiltinToolName::UpdateChatLocked
+        | BuiltinToolName::PromoteChatToRoot
+        | BuiltinToolName::ReorderChats
+        | BuiltinToolName::DeleteChat
+        | BuiltinToolName::SendMessageToAi
+        | BuiltinToolName::SendMessageToAiStreaming
+        | BuiltinToolName::ChatSendMessage
+        | BuiltinToolName::ChatObserve
+        | BuiltinToolName::ChatDeliverPrepared
+        | BuiltinToolName::ChatListScheduledMessages
+        | BuiltinToolName::ChatScheduleMessage
+        | BuiltinToolName::ChatCancelScheduledMessage
+        | BuiltinToolName::ChatCancel
+        | BuiltinToolName::ChatReadExtension
+        | BuiltinToolName::ChatWriteExtension
+        | BuiltinToolName::ChatDeleteExtension
+        | BuiltinToolName::CallChatModel
+        | BuiltinToolName::GetChatMessages
+        | BuiltinToolName::GetChatMessagesRange => "→",
     }
 }
 
@@ -1314,17 +1534,13 @@ pub(super) fn render_tool_result_part(
     content_width: usize,
 ) -> Vec<Line<'static>> {
     let content = content.trim();
-    let error = extract_first_tag_body(content, "error").map(str::trim);
-    let is_error = status
-        .map(|value| value.eq_ignore_ascii_case("error"))
-        .unwrap_or(false)
-        || error.is_some();
+    let is_error = status != Some("success");
     let result_limit = content_width
         .saturating_sub(TOOL_RESULT_PREFIX_DISPLAY_WIDTH)
         .min(TOOL_RESULT_INLINE_DETAIL_CHAR_LIMIT)
         .max(8);
     let result = compact_tool_summary(
-        &normalize_tool_display_text(error.unwrap_or(content)),
+        &normalize_tool_display_text(content),
         result_limit,
     );
     let mut header = vec![
@@ -1354,13 +1570,7 @@ pub(super) fn render_tool_result_part(
             Style::default().fg(theme::TOOL_RESULT),
         ));
     }
-    let mut result_lines = vec![Line::from(header)];
-    if content.contains("<file-diff") {
-        for file in super::diff::parse_file_diffs_from_text(content) {
-            result_lines.extend(super::diff::render_inline_diff_card(&file, 25));
-        }
-    }
-    result_lines
+    vec![Line::from(header)]
 }
 
 fn render_tool_param_summary(params: &[(String, String)], body: &str) -> String {
@@ -1377,11 +1587,12 @@ fn render_tool_param_summary(params: &[(String, String)], body: &str) -> String 
         .join(", ")
 }
 
-fn normalize_tool_display_for_strict_proxy(
+/// Decodes the explicitly imported XML tool display at its markup boundary.
+pub(super) fn normalize_tool_display_for_strict_proxy(
     tool_name: &str,
     params: &[(String, String)],
 ) -> (String, Vec<(String, String)>) {
-    if tool_name != "package_proxy" && tool_name != "proxy" {
+    if tool_name != "package_proxy" {
         return (tool_name.to_string(), params.to_vec());
     }
 
@@ -1538,13 +1749,6 @@ struct SimpleXmlBlock<'a> {
     body: &'a str,
 }
 
-fn extract_first_tag_body<'a>(content: &'a str, tag_name: &str) -> Option<&'a str> {
-    extract_tag_blocks(content, tag_name)
-        .into_iter()
-        .next()
-        .map(|block| block.body)
-}
-
 fn extract_tag_blocks<'a>(content: &'a str, tag_name: &str) -> Vec<SimpleXmlBlock<'a>> {
     let mut blocks = Vec::new();
     let mut cursor = 0usize;
@@ -1586,8 +1790,7 @@ fn is_xml_tag_boundary(byte: u8) -> bool {
 }
 
 fn normalize_tool_display_text(value: &str) -> String {
-    xml_unescape(value)
-        .replace("\r\n", "\n")
+    value.replace("\r\n", "\n")
         .replace('\r', "\n")
         .lines()
         .map(str::trim)
@@ -1890,12 +2093,12 @@ mod tests {
     use crate::tui::fold::TranscriptFoldState;
     use operit_util::streamnative::NativeMarkdownStreamOperators::NativeMarkdownStreamOperators;
 
-    /// JSON scripts preserve quotes, backslashes, entities, and final newlines in both proxies.
+    /// Package proxy scripts preserve quotes, backslashes, entities, and final newlines.
     #[test]
     fn proxy_json_parameters_preserve_script_text() {
         let content = "print(\"&lt;tag&gt; \\\"quoted\\\"\")  \n\n";
         let payload = serde_json::json!({"path": "/tmp/demo.py", "content": content}).to_string();
-        for name in ["package_proxy", "proxy"] {
+        for name in ["package_proxy"] {
             let escaped = payload.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
             let markup = format!("<param name=\"tool_name\">files:write</param><param name=\"params\">{escaped}</param>");
             let (target, params) = normalize_tool_display_for_strict_proxy(name, &extract_param_pairs(&markup));
@@ -1903,6 +2106,42 @@ mod tests {
             let params = params.into_iter().collect::<std::collections::BTreeMap<_, _>>();
             assert_eq!(params["path"], "/tmp/demo.py");
             assert_eq!(params["content"], content);
+        }
+    }
+
+    /// Covers wait calls in both pending and completed transcript rows.
+    #[test]
+    fn renders_package_wait_in_all_tool_rows() {
+        let wait_params = vec![("execution_id".to_string(), "execution-test".to_string())];
+        for (name, params) in [
+            ("package_wait", &wait_params),
+            ("\n package_wait \r\n", &wait_params),
+        ] {
+            let lines = render_tool_call_part(name, params, 120);
+            assert_eq!(lines.len(), 1);
+            let text = lines[0].to_string();
+            assert!(text.starts_with("→ package_wait "), "{text}");
+            assert!(text.contains("execution_id=execution-test"), "{text}");
+            for (success, status) in [(true, "✓"), (false, "×")] {
+                let text =
+                    render_merged_tool_call_result_line(name, params, success, 120).to_string();
+                assert!(text.starts_with("→ package_wait "), "{text}");
+                assert!(text.contains("execution_id=execution-test"), "{text}");
+                assert!(text.ends_with(status), "{text}");
+            }
+        }
+    }
+
+    /// Ensures every canonical built-in can render tool rows.
+    #[test]
+    fn renders_complete_builtin_tool_catalog() {
+        for tool in BuiltinToolName::ALL {
+            let name = tool.as_str();
+            let lines = render_tool_call_part(name, &[], 120);
+            assert_eq!(lines.len(), 1, "{name}");
+            assert!(lines[0].to_string().contains(name), "{name}");
+            let completed = render_merged_tool_call_result_line(name, &[], true, 120);
+            assert!(completed.to_string().ends_with('✓'), "{name}");
         }
     }
 

@@ -30,6 +30,7 @@ pub const TOOLPKG_EVENT_CHAT_RUNTIME: &str = "toolpkg_chat_runtime";
 pub const TOOLPKG_EVENT_NAVIGATION_ENTRY_ACTION: &str = "toolpkg_navigation_entry_action";
 pub const TOOLPKG_EVENT_HOST_EVENT: &str = "toolpkg_host_event";
 pub const TOOLPKG_EVENT_TOOL_LIFECYCLE: &str = "toolpkg_tool_lifecycle";
+pub const TOOLPKG_EVENT_TOOL_PERMISSION: &str = "toolpkg_tool_permission";
 pub const TOOLPKG_EVENT_PROMPT_INPUT: &str = "toolpkg_prompt_input";
 pub const TOOLPKG_EVENT_PROMPT_HISTORY: &str = "toolpkg_prompt_history";
 pub const TOOLPKG_EVENT_PROMPT_ESTIMATE_HISTORY: &str = "toolpkg_prompt_estimate_history";
@@ -44,6 +45,13 @@ pub const TOOLPKG_EVENT_AI_PROVIDER_SEND_MESSAGE: &str = "toolpkg_ai_provider_se
 pub const TOOLPKG_EVENT_AI_PROVIDER_TEST_CONNECTION: &str = "toolpkg_ai_provider_test_connection";
 pub const TOOLPKG_EVENT_AI_PROVIDER_CALCULATE_INPUT_TOKENS: &str =
     "toolpkg_ai_provider_calculate_input_tokens";
+/// Asks a ToolPkg AI provider for the account's allowance (Usage & Quota page).
+pub const TOOLPKG_EVENT_AI_PROVIDER_USAGE: &str = "toolpkg_ai_provider_usage";
+/// Presses a ToolPkg AI provider's vendor daily check-in (签到).
+pub const TOOLPKG_EVENT_AI_PROVIDER_CHECKIN: &str = "toolpkg_ai_provider_checkin";
+pub const TOOLPKG_EVENT_AI_PROVIDER_AUTH_START: &str = "toolpkg_ai_provider_auth_start";
+pub const TOOLPKG_EVENT_AI_PROVIDER_AUTH_COMPLETE: &str = "toolpkg_ai_provider_auth_complete";
+pub const TOOLPKG_EVENT_AI_PROVIDER_AUTH_REFRESH: &str = "toolpkg_ai_provider_auth_refresh";
 
 pub const TOOLPKG_REGISTRATION_TOOLBOX_UI_MODULE: &str = "ToolPkg.registerToolboxUiModule";
 pub const TOOLPKG_REGISTRATION_UI_ROUTE: &str = "ToolPkg.registerUiRoute";
@@ -67,6 +75,7 @@ pub const TOOLPKG_EVENT_CHAT_RESPONSE: &str = "chat_response";
 pub const TOOLPKG_REGISTRATION_CHAT_RUNTIME_HOOK: &str = "ToolPkg.registerChatRuntimeHook";
 pub const TOOLPKG_REGISTRATION_HOST_EVENT_HOOK: &str = "ToolPkg.registerHostEventHook";
 pub const TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_HOOK: &str = "ToolPkg.registerToolLifecycleHook";
+pub const TOOLPKG_REGISTRATION_TOOL_PERMISSION_HOOK: &str = "ToolPkg.registerToolPermissionHook";
 pub const TOOLPKG_REGISTRATION_PROMPT_INPUT_HOOK: &str = "ToolPkg.registerPromptInputHook";
 pub const TOOLPKG_REGISTRATION_PROMPT_HISTORY_HOOK: &str = "ToolPkg.registerPromptHistoryHook";
 pub const TOOLPKG_REGISTRATION_PROMPT_ESTIMATE_HISTORY_HOOK: &str =
@@ -99,6 +108,8 @@ pub const TOOLPKG_NAV_SURFACE_CHAT_INPUT_MENU_SECTIONS: &str = "chat_input_menu_
 pub const TOOLPKG_NAV_SURFACE_CHAT_MESSAGE_AFTER: &str = "chat_message_after";
 /// Opens plugin-owned pages inside the workspace without sidebar docking ownership.
 pub const TOOLPKG_NAV_SURFACE_WORKSPACE: &str = "workspace";
+/// Opens workspace files with matching filename extensions in a Compose route.
+pub const TOOLPKG_NAV_SURFACE_WORKSPACE_FILE: &str = "workspace_file";
 /// Embeds plugin-owned content on the workspace overview page.
 pub const TOOLPKG_NAV_SURFACE_WORKSPACE_HOME: &str = "workspace_home";
 
@@ -111,6 +122,7 @@ pub(crate) fn isToolPkgEmbeddedUiSurface(surface: &str) -> bool {
         | TOOLPKG_NAV_SURFACE_CHAT_INPUT_MENU_SECTIONS
         | TOOLPKG_NAV_SURFACE_CHAT_MESSAGE_AFTER
         | TOOLPKG_NAV_SURFACE_WORKSPACE
+        | TOOLPKG_NAV_SURFACE_WORKSPACE_FILE
         | TOOLPKG_NAV_SURFACE_WORKSPACE_HOME
     )
 }
@@ -128,6 +140,7 @@ pub(crate) fn requireToolPkgNavigationSurface(surface: &str) -> Result<(), Strin
         | TOOLPKG_NAV_SURFACE_CHAT_INPUT_MENU_SECTIONS
         | TOOLPKG_NAV_SURFACE_CHAT_MESSAGE_AFTER
         | TOOLPKG_NAV_SURFACE_WORKSPACE
+        | TOOLPKG_NAV_SURFACE_WORKSPACE_FILE
         | TOOLPKG_NAV_SURFACE_WORKSPACE_HOME => Ok(()),
         _ => Err(format!("is unsupported: {surface}")),
     }

@@ -141,6 +141,16 @@ pub struct ToolPkgFunctionHookRuntime {
     pub functionSource: Option<String>,
 }
 
+/// Describes one declared argument of a ToolPkg Core command.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolPkgCommandArgRuntime {
+    pub name: String,
+    #[serde(default = "defaultTrue")]
+    pub required: bool,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolPkgCoreCommandRuntime {
     pub id: String,
@@ -148,6 +158,8 @@ pub struct ToolPkgCoreCommandRuntime {
     pub title: LocalizedText,
     pub description: LocalizedText,
     pub usage: String,
+    #[serde(default)]
+    pub args: Vec<ToolPkgCommandArgRuntime>,
     pub function: String,
     #[serde(rename = "functionSource", alias = "function_source")]
     pub functionSource: Option<String>,
@@ -194,11 +206,42 @@ pub struct ToolPkgAiProviderHandlerRuntime {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolPkgAiProviderEndpointOption {
+    pub endpoint: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolPkgAiProviderAuthMethod {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub start: Option<ToolPkgAiProviderHandlerRuntime>,
+    #[serde(default)]
+    pub complete: Option<ToolPkgAiProviderHandlerRuntime>,
+    #[serde(default)]
+    pub refresh: Option<ToolPkgAiProviderHandlerRuntime>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolPkgAiProviderRuntime {
     pub id: String,
     #[serde(rename = "displayName")]
     pub displayName: String,
     pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub displayNames: BTreeMap<String, String>,
+    #[serde(default)]
+    pub defaultEndpoint: String,
+    #[serde(default)]
+    pub endpointOptions: Vec<ToolPkgAiProviderEndpointOption>,
+    #[serde(default)]
+    pub authMethods: Vec<ToolPkgAiProviderAuthMethod>,
     #[serde(rename = "listModelsHandler")]
     pub listModelsHandler: ToolPkgAiProviderHandlerRuntime,
     #[serde(rename = "sendMessageHandler")]
@@ -207,6 +250,12 @@ pub struct ToolPkgAiProviderRuntime {
     pub testConnectionHandler: ToolPkgAiProviderHandlerRuntime,
     #[serde(rename = "calculateInputTokensHandler")]
     pub calculateInputTokensHandler: ToolPkgAiProviderHandlerRuntime,
+    /// Optional allowance reader shown on the Usage & Quota page.
+    #[serde(rename = "usageHandler", default)]
+    pub usageHandler: Option<ToolPkgAiProviderHandlerRuntime>,
+    /// Optional vendor daily check-in (签到) hook.
+    #[serde(rename = "checkinHandler", default)]
+    pub checkinHandler: Option<ToolPkgAiProviderHandlerRuntime>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -343,6 +392,16 @@ pub struct ToolPkgRegisteredFunctionHook {
     pub functionSource: Option<String>,
 }
 
+/// Describes one declared argument of a registered Core command.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolPkgRegisteredCommandArg {
+    pub name: String,
+    #[serde(default = "defaultTrue")]
+    pub required: bool,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolPkgRegisteredCoreCommand {
     pub id: String,
@@ -350,6 +409,8 @@ pub struct ToolPkgRegisteredCoreCommand {
     pub title: LocalizedText,
     pub description: LocalizedText,
     pub usage: String,
+    #[serde(default)]
+    pub args: Vec<ToolPkgRegisteredCommandArg>,
     pub function: String,
     #[serde(rename = "functionSource", alias = "function_source")]
     pub functionSource: Option<String>,
@@ -404,6 +465,21 @@ pub struct ToolPkgRegisteredAiProviderHandler {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolPkgRegisteredAiProviderAuthMethod {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub start: Option<ToolPkgRegisteredAiProviderHandler>,
+    #[serde(default)]
+    pub complete: Option<ToolPkgRegisteredAiProviderHandler>,
+    #[serde(default)]
+    pub refresh: Option<ToolPkgRegisteredAiProviderHandler>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolPkgRegisteredAiProvider {
     pub id: String,
     #[serde(rename = "displayName")]
@@ -411,6 +487,16 @@ pub struct ToolPkgRegisteredAiProvider {
     pub displayName: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub displayNames: BTreeMap<String, String>,
+    #[serde(default)]
+    pub defaultEndpoint: String,
+    #[serde(default)]
+    pub endpointOptions: Vec<ToolPkgAiProviderEndpointOption>,
+    #[serde(default)]
+    pub authMethods: Option<Vec<ToolPkgRegisteredAiProviderAuthMethod>>,
     #[serde(rename = "listModelsHandler", alias = "listModels", default)]
     pub listModelsHandler: ToolPkgRegisteredAiProviderHandler,
     #[serde(rename = "sendMessageHandler", alias = "sendMessage", default)]
@@ -423,6 +509,12 @@ pub struct ToolPkgRegisteredAiProvider {
         default
     )]
     pub calculateInputTokensHandler: ToolPkgRegisteredAiProviderHandler,
+    /// Optional allowance reader shown on the Usage & Quota page.
+    #[serde(rename = "usageHandler", alias = "usage", default)]
+    pub usageHandler: Option<ToolPkgRegisteredAiProviderHandler>,
+    /// Optional vendor daily check-in (签到) hook.
+    #[serde(rename = "checkinHandler", alias = "checkin", default)]
+    pub checkinHandler: Option<ToolPkgRegisteredAiProviderHandler>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -489,6 +581,8 @@ pub struct ToolPkgMainRegistration {
     pub hostEventHooks: Vec<ToolPkgRegisteredHostEventHook>,
     #[serde(rename = "toolLifecycleHooks", default)]
     pub toolLifecycleHooks: Vec<ToolPkgRegisteredFunctionHook>,
+    #[serde(default)]
+    pub toolPermissionHooks: Vec<ToolPkgRegisteredFunctionHook>,
     #[serde(rename = "promptInputHooks", default)]
     pub promptInputHooks: Vec<ToolPkgRegisteredFunctionHook>,
     #[serde(rename = "promptHistoryHooks", default)]
@@ -540,6 +634,12 @@ pub struct ToolPkgContainerRuntime {
     #[serde(rename = "publicApis", default)]
     pub publicApis: Vec<ToolPkgRegisteredFunctionHook>,
     pub requires: Vec<ToolPkgManifestRequirement>,
+    /// Suspends these containers and their dependents while this container is executable.
+    #[serde(default)]
+    pub suspends: Vec<String>,
+    /// Public API providers that may be absent or disabled without blocking this package.
+    #[serde(rename = "optional_requires", default)]
+    pub optionalRequires: Vec<ToolPkgManifestRequirement>,
     #[serde(rename = "dependencyIssues", default)]
     pub dependencyIssues: Vec<ToolPkgDependencyIssue>,
     #[serde(rename = "manifestExtensions", default)]
@@ -609,6 +709,11 @@ pub struct ToolPkgContainerRuntime {
     pub hostEventHooks: Vec<ToolPkgHostEventHookRuntime>,
     #[serde(rename = "toolLifecycleHooks")]
     pub toolLifecycleHooks: Vec<ToolPkgFunctionHookRuntime>,
+    #[serde(default)]
+    pub toolPermissionHooks: Vec<ToolPkgFunctionHookRuntime>,
+    /// The manifest's `network.tls_profiles`: whether this package's HTTP calls may name a TLS profile.
+    #[serde(rename = "networkTlsProfiles", default)]
+    pub networkTlsProfiles: bool,
     #[serde(rename = "promptInputHooks")]
     pub promptInputHooks: Vec<ToolPkgFunctionHookRuntime>,
     #[serde(rename = "promptHistoryHooks")]
@@ -664,6 +769,12 @@ pub struct ToolPkgManifest {
     pub publicApi: Option<String>,
     #[serde(default)]
     pub requires: Vec<ToolPkgManifestRequirement>,
+    /// Declares containers temporarily excluded by this package's working environment.
+    #[serde(default)]
+    pub suspends: Vec<String>,
+    /// Public API providers that may be absent or disabled without blocking this package.
+    #[serde(rename = "optional_requires", default)]
+    pub optionalRequires: Vec<ToolPkgManifestRequirement>,
     #[serde(default)]
     pub main: String,
     #[serde(rename = "display_name", default)]
@@ -695,8 +806,20 @@ pub struct ToolPkgManifest {
     pub wasmModules: Vec<ToolPkgManifestWasmModule>,
     #[serde(rename = "workspace_templates", default)]
     pub workspaceTemplates: Vec<ToolPkgManifestWorkspaceTemplate>,
+    /// Network capabilities beyond plain HTTP that the package asks for.
+    #[serde(default)]
+    pub network: Option<ToolPkgManifestNetwork>,
     #[serde(flatten)]
     pub extensionFields: BTreeMap<String, Value>,
+}
+
+/// The network capabilities a package declares in its manifest.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolPkgManifestNetwork {
+    /// Lets the package's `http_request` calls name a TLS profile (`tls_profile`): the
+    /// ClientHello of another program's TLS client, which the Host then presents.
+    #[serde(rename = "tls_profiles", default)]
+    pub tlsProfiles: bool,
 }
 
 /// Describes one unsatisfied prerequisite declared by a ToolPkg manifest.
@@ -839,12 +962,16 @@ impl ToolPkgArchiveParser {
         let entry = findManifestEntry(&index.entryNames).ok_or("ToolPkg manifest is missing")?;
         let text = Self::readZipEntryText(&mut archive, &index, &entry)
             .ok_or("Cannot read ToolPkg manifest")?;
-        let manifest = parseToolPkgManifest(&text, &entry)?;
+        let manifest = parseIndexedToolPkgManifest(&text, &entry, &index)?;
         if manifest.toolpkgId.trim().is_empty() {
             return Err("manifest.toolpkg_id is required".into());
         }
         let apiVersion = requireSupportedToolPkgApiVersion(&manifest.apiVersion)?;
         let mut requires = normalizeRequirements("manifest.requires", &manifest.requires)?;
+        let optionalRequires = normalizeRequirements("manifest.optional_requires", &manifest.optionalRequires)?;
+        if optionalRequires.iter().any(|optional| requires.iter().any(|required| required.id.eq_ignore_ascii_case(&optional.id))) {
+            return Err("A dependency cannot appear in both requires and optional_requires".to_string());
+        }
         applyCompatibilityRequirements(apiVersion, &manifest.toolpkgId, &mut requires)?;
         let base = entry.rsplit_once('/').map(|(base, _)| base).unwrap_or("");
         let mut subpackagePackages = Vec::new();
@@ -858,7 +985,7 @@ impl ToolPkgArchiveParser {
             let source = Self::readZipEntryText(&mut archive, &index, &path)
                 .ok_or_else(|| format!("Cannot read subpackage entry: {}", child.entry))?;
             let metadata = crate::JsPackageLoader::JsPackageLoader::extract_metadata(&source);
-            let package = crate::JsPackageLoader::JsPackageLoader::parse_metadata(&metadata, "")?;
+            let package = crate::JsPackageLoader::JsPackageLoader::parse_metadata_with_default_api_version(&metadata, "", &apiVersion.to_string())?;
             let displayName = if hasLocalizedTextContent(&package.display_name) {
                 package.display_name.clone()
             } else {
@@ -875,7 +1002,7 @@ impl ToolPkgArchiveParser {
                 toolCount: package.tools.len(),
             });
             subpackagePackages.push(ToolPackage {
-                name: child.id.trim().into(), is_built_in: isBuiltIn, ..package
+                name: child.id.trim().into(), api_version: apiVersion.to_string(), is_built_in: isBuiltIn, ..package
             });
         }
         let resources = manifest.resources.iter().map(|resource| {
@@ -912,7 +1039,7 @@ impl ToolPkgArchiveParser {
             manifest.extensionFields.get("market_origin")
                 .map(|value| serde_json::from_value::<ToolPkgMarketOrigin>(value.clone()))
                 .transpose().map_err(|error| error.to_string())?
-        } else if sourceType == ToolPkgSourceType::MARKET {
+        } else if matches!(sourceType, ToolPkgSourceType::MARKET | ToolPkgSourceType::EXTERNAL) {
             let source = Self::readZipEntryText(&mut archive, &index, &mainEntry)
                 .ok_or("Cannot read marketplace provenance from main entry")?;
             crate::toolpkg::ToolPkgProtection::readMainScriptMarketOrigin(&source, &manifest.toolpkgId)?
@@ -928,6 +1055,7 @@ impl ToolPkgArchiveParser {
         }
         Ok(ToolPkgLoadResult {
             containerPackage: ToolPackage {
+                api_version: apiVersion.to_string(),
                 name: manifest.toolpkgId.clone(), display_name: displayName.clone(),
                 description: description.clone(), author: manifest.author.clone(),
                 enabled_by_default: manifest.enabledByDefault, is_built_in: isBuiltIn,
@@ -936,7 +1064,8 @@ impl ToolPkgArchiveParser {
             subpackagePackages,
             containerRuntime: ToolPkgContainerRuntime {
                 packageName: manifest.toolpkgId, displayName, description,
-                version: manifest.version, apiVersion: apiVersion.to_string(), requires,
+                version: manifest.version, apiVersion: apiVersion.to_string(), requires, optionalRequires,
+                suspends: manifest.suspends,
                 author: manifest.author, sourceType, sourcePath: sourcePath.into(),
                 mainEntry, subpackages, resources, logoResource, manifestExtensions,
                 themes: manifest.themes, license: manifest.license,
@@ -971,11 +1100,12 @@ impl ToolPkgArchiveParser {
 
     /// Parses and validates a ToolPkg container from an indexed archive source.
     #[allow(non_snake_case)]
-    pub fn parseToolPkgFromIndexedEntries<
+    pub async fn parseToolPkgFromIndexedEntries<
         FReadEntryText,
         FReadEntryProtectionHeader,
         FParseJsPackage,
         FParseMainRegistration,
+        FRegistration,
         FReportPackageLoadError,
     >(
         entryIndex: &ToolPkgEntryIndex,
@@ -991,18 +1121,23 @@ impl ToolPkgArchiveParser {
     where
         FReadEntryText: FnMut(&str) -> Option<String>,
         FReadEntryProtectionHeader: FnMut(&str) -> Option<Vec<u8>>,
-        FParseJsPackage: FnMut(&str, &mut dyn FnMut(String, String)) -> Option<ToolPackage>,
-        FParseMainRegistration: FnMut(&str, &str, &str, &str, &[String]) -> ToolPkgMainRegistrationParseResult,
+        FParseJsPackage: FnMut(&str, &str, &mut dyn FnMut(String, String)) -> Option<ToolPackage>,
+        FParseMainRegistration: FnMut(String, String, String, String, Vec<String>) -> FRegistration,
+        FRegistration: std::future::Future<Output = ToolPkgMainRegistrationParseResult>,
         FReportPackageLoadError: FnMut(String, String),
     {
         let manifestEntryName = findManifestEntry(&entryIndex.entryNames)
             .ok_or_else(|| "manifest.hjson or manifest.json not found".to_string())?;
         let manifestText = readEntryText(&manifestEntryName)
             .ok_or_else(|| "Failed to read manifest entry".to_string())?;
-        let manifest = parseToolPkgManifest(&manifestText, &manifestEntryName)?;
+        let manifest = parseIndexedToolPkgManifest(&manifestText, &manifestEntryName, entryIndex)?;
         let apiVersion = requireSupportedToolPkgApiVersion(&manifest.apiVersion)?;
         let apiVersionText = apiVersion.to_string();
         let mut requires = normalizeRequirements("manifest.requires", &manifest.requires)?;
+        let optionalRequires = normalizeRequirements("manifest.optional_requires", &manifest.optionalRequires)?;
+        if optionalRequires.iter().any(|optional| requires.iter().any(|required| required.id.eq_ignore_ascii_case(&optional.id))) {
+            return Err("A dependency cannot appear in both requires and optional_requires".to_string());
+        }
         applyCompatibilityRequirements(apiVersion, &manifest.toolpkgId, &mut requires)?;
         validateProtectedEntryPolicy(
             &manifest,
@@ -1038,14 +1173,6 @@ impl ToolPkgArchiveParser {
             }
             None => None,
         };
-        if let Some(license) = &manifest.license {
-            validateDeclaredPackagePath(license)?;
-            let entry = Self::resolveManifestRelativeZipEntryPath(&manifestBasePath, license)
-                .ok_or_else(|| "manifest.license must reference a safe package path".to_string())?;
-            if !entryIndex.containsEntry(&entry) {
-                return Err(format!("Cannot find manifest.license entry '{license}'"));
-            }
-        }
         let mut themeIds = BTreeSet::new();
         for theme in &manifest.themes {
             if theme.id.trim().is_empty() || theme.id.contains(':') || !themeIds.insert(theme.id.clone()) {
@@ -1118,7 +1245,7 @@ impl ToolPkgArchiveParser {
                         format!("{sourcePath}:{}: {error}", subpackage.entry),
                     );
                 };
-                let parsedPackage = parseJsPackage(&jsContent, &mut parserErrorReporter)
+                let parsedPackage = parseJsPackage(&jsContent, &apiVersionText, &mut parserErrorReporter)
                     .ok_or_else(|| {
                         format!("Failed to parse subpackage script '{}'", subpackage.entry)
                     })?;
@@ -1129,6 +1256,7 @@ impl ToolPkgArchiveParser {
                     localizedTextOf(&parsedPackage.name)
                 };
                 let normalizedPackage = ToolPackage {
+                    api_version: apiVersionText.clone(),
                     name: packageName.clone(),
                     is_built_in: isBuiltIn,
                     ..parsedPackage
@@ -1321,15 +1449,15 @@ impl ToolPkgArchiveParser {
                 ToolPkgMainRegistration { marketOrigin, ..Default::default() }
             },
             Some(source) => match parseMainRegistration(
-                &source,
-                &manifest.toolpkgId,
-                &normalizedMainEntry,
-                &apiVersionText,
-                &subpackagePackages
+                source,
+                manifest.toolpkgId.clone(),
+                normalizedMainEntry.clone(),
+                apiVersionText.clone(),
+                subpackagePackages
                     .iter()
                     .flat_map(|package| package.env.iter().map(|variable| variable.name.clone()))
                     .collect::<Vec<_>>(),
-            ) {
+            ).await {
                 ToolPkgMainRegistrationParseResult::Success { registration } => registration,
                 ToolPkgMainRegistrationParseResult::Failure { message } => {
                     return Err(format!("Failed to parse main registration from '{}': {message}", manifest.main));
@@ -1615,6 +1743,10 @@ impl ToolPkgArchiveParser {
             &mainRegistration.toolLifecycleHooks,
             TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_HOOK,
         )?;
+        let toolPermissionHooks = validateFunctionHooks(
+            &mainRegistration.toolPermissionHooks,
+            TOOLPKG_REGISTRATION_TOOL_PERMISSION_HOOK,
+        )?;
         let promptInputHooks = validateFunctionHooks(
             &mainRegistration.promptInputHooks,
             TOOLPKG_REGISTRATION_PROMPT_INPUT_HOOK,
@@ -1648,7 +1780,7 @@ impl ToolPkgArchiveParser {
             TOOLPKG_REGISTRATION_SUMMARY_GENERATE_HOOK,
         )?;
         let coreCommands = validateCoreCommands(&mainRegistration.coreCommands)?;
-        let aiProviders = validateAiProviders(&mainRegistration.aiProviders)?;
+        let aiProviders = validateAiProviders(&mainRegistration.aiProviders, &manifest.toolpkgId)?;
 
         let containerDescription = if hasLocalizedTextContent(&manifest.description) {
             manifest.description.clone()
@@ -1658,6 +1790,7 @@ impl ToolPkgArchiveParser {
             localizedTextOf(&manifest.toolpkgId)
         };
         let containerPackage = ToolPackage {
+            api_version: apiVersionText.clone(),
             name: manifest.toolpkgId.clone(),
             description: containerDescription.clone(),
             tools: Vec::new(),
@@ -1677,6 +1810,8 @@ impl ToolPkgArchiveParser {
             publicApi,
             publicApis: mainRegistration.publicApis.clone(),
             requires,
+            suspends: manifest.suspends.clone(),
+            optionalRequires,
             dependencyIssues: Vec::new(),
             manifestExtensions,
             author: manifest.author.clone(),
@@ -1710,6 +1845,8 @@ impl ToolPkgArchiveParser {
             chatResponseHooks,
             hostEventHooks,
             toolLifecycleHooks,
+            toolPermissionHooks,
+            networkTlsProfiles: manifest.network.as_ref().is_some_and(|network| network.tlsProfiles),
             promptInputHooks,
             promptHistoryHooks,
             promptEstimateHistoryHooks,
@@ -1896,7 +2033,7 @@ impl ToolPkgArchiveParser {
     ) -> Option<ToolPkgManifestPreview> {
         let entryName = findManifestEntry(&entryIndex.entryNames)?;
         let manifestText = Self::readZipEntryText(archive, entryIndex, &entryName)?;
-        let manifest = parseToolPkgManifest(&manifestText, &entryName).ok()?;
+        let manifest = parseIndexedToolPkgManifest(&manifestText, &entryName, entryIndex).ok()?;
         Some(ToolPkgManifestPreview {
             entryName,
             manifest,
@@ -1934,7 +2071,7 @@ impl ToolPkgArchiveParser {
     /// Extracts normalized ToolPkg entries from embedded archive bytes.
     #[allow(non_snake_case)]
     pub fn extractZipEntriesFromAssetBytes(
-        bytes: &'static [u8],
+        bytes: &[u8],
         filesystem: &VisualFileSystem,
         destinationDir: &str,
     ) -> bool {
@@ -2111,12 +2248,31 @@ fn validateCoreCommands(
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(format!("Duplicate core command name: {name}"));
         }
+        let args = command
+            .args
+            .iter()
+            .enumerate()
+            .map(|(argIndex, arg)| {
+                let argName = arg.name.trim().to_string();
+                if argName.is_empty() {
+                    return Err(format!(
+                        "{TOOLPKG_REGISTRATION_CORE_COMMAND}[{index}].args[{argIndex}].name is required"
+                    ));
+                }
+                Ok(ToolPkgCommandArgRuntime {
+                    name: argName,
+                    required: arg.required,
+                    options: arg.options.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         runtimes.push(ToolPkgCoreCommandRuntime {
             id,
             name,
             title: command.title.clone(),
             description: command.description.clone(),
             usage: command.usage.trim().to_string(),
+            args,
             function: command.function.trim().to_string(),
             functionSource: command.functionSource.clone(),
         });
@@ -2317,7 +2473,15 @@ fn validateChatMessageMenuItems(
 /// Validates ToolPkg AI provider declarations and required handlers.
 fn validateAiProviders(
     providers: &[ToolPkgRegisteredAiProvider],
+    containerPackageName: &str,
 ) -> Result<Vec<ToolPkgAiProviderRuntime>, String> {
+    if !providers.is_empty()
+        && (containerPackageName.trim().is_empty()
+            || containerPackageName.trim() != containerPackageName
+            || containerPackageName.contains(':'))
+    {
+        return Err("AI provider container package identity is invalid for the toolpkg: namespace".to_string());
+    }
     let mut runtimes = Vec::new();
     let mut ids = BTreeSet::new();
     for (index, provider) in providers.iter().enumerate() {
@@ -2327,20 +2491,135 @@ fn validateAiProviders(
                 "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].id is required"
             ));
         }
-        if !ids.insert(id.to_ascii_lowercase()) {
+        if id.contains(':') {
+            return Err(format!(
+                "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].id must not contain ':'"
+            ));
+        }
+        if !ids.insert(id.to_lowercase()) {
             return Err(format!("Duplicate ai provider id: {id}"));
         }
+
+        let displayName = {
+            let value = provider.displayName.trim();
+            if value.is_empty() { id.clone() } else { value.to_string() }
+        };
+        let displayNames = normalizedAiProviderLocaleMap(&provider.displayNames, &displayName);
+        let category = provider.category.as_deref().unwrap_or("custom").trim().to_ascii_lowercase();
+        let category = if category.is_empty() { "custom".to_string() } else { category };
+        if !matches!(category.as_str(), "vendor" | "relay" | "local" | "custom") {
+            return Err(format!(
+                "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].category must be vendor, relay, local, or custom"
+            ));
+        }
+
+        let mut endpointOptions = Vec::new();
+        let mut endpoints = BTreeSet::new();
+        for (option_index, option) in provider.endpointOptions.iter().enumerate() {
+            let endpoint = option.endpoint.trim().to_string();
+            let label = option.label.trim().to_string();
+            if endpoint.is_empty() || label.is_empty() {
+                return Err(format!(
+                    "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].endpointOptions[{option_index}] requires endpoint and label"
+                ));
+            }
+            if !endpoints.insert(endpoint.clone()) {
+                return Err(format!(
+                    "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].endpointOptions contains duplicate endpoint: {endpoint}"
+                ));
+            }
+            endpointOptions.push(ToolPkgAiProviderEndpointOption { endpoint, label });
+        }
+
+        let authMethods = match provider.authMethods.as_deref() {
+            None => vec![ToolPkgAiProviderAuthMethod {
+                id: "api_key".to_string(),
+                kind: "api_key".to_string(),
+                label: "API Key".to_string(),
+                labels: BTreeMap::from([
+                    ("en".to_string(), "API Key".to_string()),
+                    ("fr".to_string(), "Clé API".to_string()),
+                    ("zh".to_string(), "API 密钥".to_string()),
+                ]),
+                start: None,
+                complete: None,
+                refresh: None,
+            }],
+            Some(methods) => {
+                if methods.is_empty() {
+                    return Err(format!(
+                        "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].authMethods must not be empty"
+                    ));
+                }
+                let mut authIds = BTreeSet::new();
+                let mut runtimes = Vec::with_capacity(methods.len());
+                for (method_index, method) in methods.iter().enumerate() {
+                    let methodId = method.id.trim().to_string();
+                    if methodId.is_empty() || methodId.contains(':') {
+                        return Err(format!(
+                            "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].authMethods[{method_index}].id is required and must not contain ':'"
+                        ));
+                    }
+                    if !authIds.insert(methodId.to_lowercase()) {
+                        return Err(format!(
+                            "Duplicate AI provider auth method id: {methodId}"
+                        ));
+                    }
+                    let kind = method.kind.trim().to_ascii_lowercase();
+                    if !matches!(kind.as_str(), "api_key" | "none" | "oauth" | "device_code") {
+                        return Err(format!(
+                            "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].authMethods[{method_index}].kind is unsupported: {kind}"
+                        ));
+                    }
+                    let label = method.label.trim().to_string();
+                    if label.is_empty() {
+                        return Err(format!(
+                            "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].authMethods[{method_index}].label is required"
+                        ));
+                    }
+                    let hooksPresent = method.start.is_some() || method.complete.is_some() || method.refresh.is_some();
+                    match kind.as_str() {
+                        "oauth" | "device_code" if method.start.is_none() || method.complete.is_none() => {
+                            return Err(format!(
+                                "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].authMethods[{method_index}] requires start and complete hooks"
+                            ));
+                        }
+                        "api_key" | "none" if hooksPresent => {
+                            return Err(format!(
+                                "{TOOLPKG_REGISTRATION_AI_PROVIDER}[{index}].authMethods[{method_index}] kind '{kind}' does not allow hooks"
+                            ));
+                        }
+                        _ => {}
+                    }
+                    runtimes.push(ToolPkgAiProviderAuthMethod {
+                        id: methodId,
+                        kind,
+                        label: label.clone(),
+                        labels: normalizedAiProviderLocaleMap(&method.labels, &label),
+                        start: method.start.as_ref().map(|handler| {
+                            buildAiProviderHandler(index, "authMethods.start", handler)
+                        }).transpose()?,
+                        complete: method.complete.as_ref().map(|handler| {
+                            buildAiProviderHandler(index, "authMethods.complete", handler)
+                        }).transpose()?,
+                        refresh: method.refresh.as_ref().map(|handler| {
+                            buildAiProviderHandler(index, "authMethods.refresh", handler)
+                        }).transpose()?,
+                    });
+                }
+                runtimes
+            }
+        };
+
         runtimes.push(ToolPkgAiProviderRuntime {
             id: id.clone(),
-            displayName: {
-                let value = provider.displayName.trim();
-                if value.is_empty() {
-                    id.clone()
-                } else {
-                    value.to_string()
-                }
-            },
+            displayName,
             description: provider.description.trim().to_string(),
+            category,
+            displayNames,
+            defaultEndpoint: provider.defaultEndpoint.trim().to_string(),
+            endpointOptions,
+            authMethods,
             listModelsHandler: buildAiProviderHandler(
                 index,
                 "listModels",
@@ -2361,9 +2640,32 @@ fn validateAiProviders(
                 "calculateInputTokens",
                 &provider.calculateInputTokensHandler,
             )?,
+            usageHandler: match provider.usageHandler.as_ref() {
+                Some(handler) => Some(buildAiProviderHandler(index, "usage", handler)?),
+                None => None,
+            },
+            checkinHandler: match provider.checkinHandler.as_ref() {
+                Some(handler) => Some(buildAiProviderHandler(index, "checkin", handler)?),
+                None => None,
+            },
         });
     }
     Ok(runtimes)
+}
+
+#[allow(non_snake_case)]
+/// Completes the fixed provider locale set using the provider display name when a locale is empty.
+fn normalizedAiProviderLocaleMap(
+    localized: &BTreeMap<String, String>,
+    displayName: &str,
+) -> BTreeMap<String, String> {
+    ["en", "fr", "zh"]
+        .into_iter()
+        .map(|language| {
+            let value = localized.get(language).map(String::as_str).unwrap_or("").trim();
+            (language.to_string(), if value.is_empty() { displayName.to_string() } else { value.to_string() })
+        })
+        .collect()
 }
 
 #[allow(non_snake_case)]
@@ -2702,9 +3004,35 @@ fn validateDeclaredPackagePath(path: &str) -> Result<(), String> {
 }
 
 #[allow(non_snake_case)]
-/// Parses one ToolPkg manifest and records its source entry path.
+/// Parses the manifest as declared by the author.
 fn parseToolPkgManifest(content: &str, manifestEntryName: &str) -> Result<ToolPkgManifest, String> {
-    serde_json::from_value(parseToolPkgManifestValue(content, manifestEntryName)?).map_err(|error| error.to_string())
+    let manifest: ToolPkgManifest = serde_json::from_value(parseToolPkgManifestValue(content, manifestEntryName)?)
+        .map_err(|error| error.to_string())?;
+    let mut targets = BTreeSet::new();
+    for target in &manifest.suspends {
+        if target.trim().is_empty() || target.trim() != target || target == &manifest.toolpkgId
+            || !targets.insert(target) || manifest.requires.iter().any(|required| &required.id == target) {
+            return Err("manifest.suspends must contain unique exact package IDs outside self and required dependencies".into());
+        }
+    }
+    Ok(manifest)
+}
+
+#[allow(non_snake_case)]
+/// Exposes optional agreement metadata only when it names a safe file in the package.
+fn parseIndexedToolPkgManifest(
+    content: &str,
+    manifestEntryName: &str,
+    entryIndex: &ToolPkgEntryIndex,
+) -> Result<ToolPkgManifest, String> {
+    let mut manifest = parseToolPkgManifest(content, manifestEntryName)?;
+    let base = manifestEntryName.rsplit_once('/').map_or("", |(base, _)| base);
+    manifest.license = manifest.license.filter(|path| {
+        validateDeclaredPackagePath(path).is_ok()
+            && ToolPkgArchiveParser::resolveManifestRelativeZipEntryPath(base, path)
+                .is_some_and(|entry| entryIndex.containsEntry(&entry))
+    });
+    Ok(manifest)
 }
 
 /// Parses the ordinary manifest syntax while retaining all declared extension fields.
@@ -2772,6 +3100,35 @@ where
     Ok(Vec::new())
 }
 
+/// Completes archive fixtures whose registration callbacks are immediately ready.
+#[cfg(test)]
+fn finishArchiveFixture<T>(future: impl std::future::Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("archive fixture unexpectedly suspended"),
+    }
+}
+
+/// Rejects ambiguous environment exclusions before registration or execution.
+#[cfg(test)]
+#[test]
+fn suspension_manifest_requires_exact_distinct_non_dependency_ids() {
+    for (targets, required) in [
+        (serde_json::json!([""]), serde_json::json!([])),
+        (serde_json::json!([" target"]), serde_json::json!([])),
+        (serde_json::json!(["coding"]), serde_json::json!([])),
+        (serde_json::json!(["target", "target"]), serde_json::json!([])),
+        (serde_json::json!(["target"]), serde_json::json!([{"id":"target"}])),
+    ] {
+        let manifest = serde_json::json!({"toolpkg_id":"coding", "suspends":targets, "requires":required});
+        assert!(parseToolPkgManifest(&manifest.to_string(), "manifest.json").is_err());
+    }
+    let manifest = parseToolPkgManifest(r#"{"toolpkg_id":"coding","suspends":["characters"]}"#, "manifest.json").unwrap();
+    assert_eq!(manifest.suspends, ["characters"]);
+}
+
 #[cfg(test)]
 mod logo_tests {
     use super::{resolveLogoResource, ToolPkgResourceRuntime};
@@ -2826,18 +3183,18 @@ mod module_export_tests {
             entryNames: entries.keys().cloned().collect(),
             entryNamesByNormalizedLowercase: entries.keys().map(|name| (name.clone(), name.clone())).collect(),
         };
-        let loaded = ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+        let loaded = finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
             &index, |name| entries.get(name).cloned(), |_| None,
             ToolPkgSourceType::EXTERNAL, "exports_fixture.toolpkg", false,
-            |_, _| panic!("fixture does not contain subpackages"),
-            |_, _, _, _, _| ToolPkgMainRegistrationParseResult::Success {
+            |_, _, _| panic!("fixture does not contain subpackages"),
+            |_, _, _, _, _| std::future::ready(ToolPkgMainRegistrationParseResult::Success {
                 registration: serde_json::from_value(serde_json::json!({
                     "chatComposerSlots": [{"id": "composer", "slot": "above_input", "screen": "screen.ui.js", "screenExport": "Composer"}],
                     "chatMessageMenuItems": [{"id": "menu", "function": "menu", "dialog": {"screen": "screen.ui.js", "screenExport": "Dialog"}}]
                 })).unwrap(),
-            },
+            }),
             |name, message| panic!("unexpected package error {name}: {message}"),
-        ).unwrap();
+        )).unwrap();
         let runtime = loaded.containerRuntime;
         assert_eq!(runtime.chatComposerSlots[0].screenExport.as_deref(), Some("Composer"));
         assert_eq!(runtime.chatMessageMenuItems[0].dialog.as_ref().unwrap().screenExport.as_deref(), Some("Dialog"));
@@ -2859,11 +3216,13 @@ mod api_compatibility_tests {
             (Some("1.0.0"), "1.0.0"),
             (Some("1.0.1"), "1.0.1"),
             (Some("2.0.0"), "2.0.0"),
+            (Some("2.0.1"), "2.0.1"),
         ] {
             let mut manifest = serde_json::json!({
                 "schema_version": 1,
                 "toolpkg_id": "compat_fixture",
-                "main": "main.js"
+                "main": "main.js",
+                "subpackages": [{"id": "child", "entry": "sub.js"}]
             });
             if let Some(declared) = declared {
                 manifest["api_version"] = serde_json::json!(declared);
@@ -2872,33 +3231,51 @@ mod api_compatibility_tests {
             let entries = BTreeMap::from([
                 ("manifest.json".to_string(), manifest),
                 ("main.js".to_string(), "exports.registerToolPkg = function() {};".to_string()),
+                ("sub.js".to_string(), "/* METADATA {name: child, tools: [{name: run}]} */ exports.run = function() {};".to_string()),
             ]);
             let index = ToolPkgEntryIndex {
                 entryNames: entries.keys().cloned().collect(),
                 entryNamesByNormalizedLowercase: entries.keys().map(|name| (name.clone(), name.clone())).collect(),
             };
-            let loaded = ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+            let loaded = finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
                 &index,
                 |name| entries.get(name).cloned(),
                 |_| None,
                 ToolPkgSourceType::EXTERNAL,
                 "compat_fixture.toolpkg",
                 false,
-                |_, _| panic!("fixture does not contain subpackages"),
+                |script, inherited, _| {
+                    assert_eq!(inherited, version);
+                    let package = crate::JsPackageLoader::JsPackageLoader::parse_with_default_api_version(script, inherited).unwrap();
+                    assert_eq!(package.api_version, version);
+                    Some(package)
+                },
                 |_, id, path, declared, _environment| {
                     assert_eq!(id, "compat_fixture");
                     assert_eq!(path, "main.js");
                     assert_eq!(declared, version);
-                    ToolPkgMainRegistrationParseResult::Success {
+                    std::future::ready(ToolPkgMainRegistrationParseResult::Success {
                         registration: ToolPkgMainRegistration::default(),
-                    }
+                    })
                 },
                 |name, message| panic!("unexpected package error {name}: {message}"),
-            )
+            ))
             .expect("supported manifest must load");
             assert_eq!(loaded.containerRuntime.apiVersion, version);
+            assert_eq!(loaded.containerPackage.api_version, version);
+            assert_eq!(loaded.subpackagePackages[0].api_version, version);
+            // The catalog path parses metadata without executing registration.
+            use std::io::Write;
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, source) in &entries {
+                writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                writer.write_all(source.as_bytes()).unwrap();
+            }
+            let archive = writer.finish().unwrap().into_inner();
+            let catalog = ToolPkgArchiveParser::readToolPkgCatalog(&archive, ToolPkgSourceType::EXTERNAL, "compat_fixture.toolpkg", false).unwrap();
+            assert_eq!(catalog.subpackagePackages[0].api_version, version);
             let requirements = &loaded.containerRuntime.requires;
-            if version == "2.0.0" {
+            if version.starts_with("2.") {
                 assert!(requirements.is_empty());
             } else {
                 assert_eq!(requirements.len(), 2);
@@ -2968,12 +3345,21 @@ mod api_compatibility_tests {
     /// Loads declarative theme and agreement references without invoking a JavaScript registration callback.
     #[test]
     fn loads_declarative_theme_and_agreement_without_main() {
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "schema_version": 1, "toolpkg_id": "theme_fixture", "version": "1",
             "license": "licenses/agreement.txt",
             "themes": [{"id":"default", "path":"theme.json", "preview":"preview.png"}]
         });
-        for missing in [None, Some("theme.json"), Some("preview.png"), Some("licenses/agreement.txt")] {
+        for (api, missing, expected_license) in [
+            ("1.0.0", None, Ok(Some("licenses/agreement.txt"))),
+            ("1.0.0", Some("licenses/agreement.txt"), Ok(None)),
+            ("1.0.1", Some("licenses/agreement.txt"), Ok(None)),
+            ("2.0.0", None, Ok(Some("licenses/agreement.txt"))),
+            ("2.0.0", Some("licenses/agreement.txt"), Ok(None)),
+            ("1.0.0", Some("theme.json"), Err("theme.json")),
+            ("1.0.0", Some("preview.png"), Err("preview.png")),
+        ] {
+            manifest["api_version"] = serde_json::json!(api);
             let mut entries = BTreeMap::from([
                 ("manifest.json".to_string(), manifest.to_string()),
                 ("theme.json".to_string(), "{}".to_string()),
@@ -2985,23 +3371,23 @@ mod api_compatibility_tests {
                 entryNames: entries.keys().cloned().collect(),
                 entryNamesByNormalizedLowercase: entries.keys().map(|name| (name.clone(), name.clone())).collect(),
             };
-            let loaded = ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+            let loaded = finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
                 &index, |name| entries.get(name).cloned(), |_| None,
                 ToolPkgSourceType::EXTERNAL, "theme_fixture.toolpkg", false,
-                |_, _| panic!("declarative theme has no scripts"),
-                |_, _, _, _, _| panic!("declarative theme must not execute registration"),
+                |_, _, _| panic!("declarative theme has no scripts"),
+                |_, _, _, _, _| async { panic!("declarative theme must not execute registration") },
                 |_, _| panic!("declarative theme has no subpackages"),
-            );
-            match missing {
-                None => {
+            ));
+            match expected_license {
+                Ok(license) => {
                     let loaded = loaded.unwrap();
                     assert!(loaded.containerRuntime.mainEntry.is_empty());
                     assert!(loaded.containerPackage.tools.is_empty());
                     assert_eq!(loaded.containerRuntime.version, "1");
                     assert_eq!(loaded.containerRuntime.themes[0].id, "default");
-                    assert_eq!(loaded.containerRuntime.license.as_deref(), Some("licenses/agreement.txt"));
+                    assert_eq!(loaded.containerRuntime.license.as_deref(), license);
                 }
-                Some(_) => assert!(loaded.is_err()),
+                Err(message) => assert!(loaded.unwrap_err().contains(message)),
             }
         }
     }
@@ -3019,12 +3405,12 @@ mod api_compatibility_tests {
             entryNames: entries.keys().cloned().collect(),
             entryNamesByNormalizedLowercase: entries.keys().map(|name| (name.clone(), name.clone())).collect(),
         };
-        let loaded = ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+        let loaded = finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
             &index, |name| entries.get(name).cloned(), |_| None,
             ToolPkgSourceType::EXTERNAL, "resource_fixture.toolpkg", false,
-            |_, _| panic!("no executable declarations"), |_, _, _, _, _| panic!("no main entry"),
+            |_, _, _| panic!("no executable declarations"), |_, _, _, _, _| async { panic!("no main entry") },
             |_, _| panic!("resource declarations must load"),
-        ).unwrap();
+        )).unwrap();
         assert!(loaded.containerRuntime.mainEntry.is_empty());
         assert!(loaded.containerRuntime.themes.is_empty());
         assert_eq!(loaded.containerRuntime.resources[0].path, "data.txt");
@@ -3081,7 +3467,7 @@ mod api_compatibility_tests {
         )
         .expect("legacy manifest must parse");
         assert_eq!(manifest.apiVersion, "1.0.0");
-        for version in ["1.0.2", "2.0.1", "3.0.0"] {
+        for version in ["1.0.2", "2.0.2", "3.0.0"] {
             assert!(requireSupportedToolPkgApiVersion(version).is_err());
         }
     }
@@ -3110,20 +3496,20 @@ mod public_api_tests {
             entryNames: entries.keys().cloned().collect(),
             entryNamesByNormalizedLowercase: entries.keys().map(|name| (name.clone(), name.clone())).collect(),
         };
-        ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+        finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
             &index, |name| entries.get(name).cloned(), |_| None,
             ToolPkgSourceType::EXTERNAL, "public_fixture.toolpkg", false,
-            |_, _| panic!("fixture has no subpackages"),
-            |_, _, _, _, _| ToolPkgMainRegistrationParseResult::Success {
+            |_, _, _| panic!("fixture has no subpackages"),
+            |_, _, _, _, _| std::future::ready(ToolPkgMainRegistrationParseResult::Success {
                 registration: ToolPkgMainRegistration {
                     publicApis: (0..methods).map(|_| ToolPkgRegisteredFunctionHook {
                         id: "run".to_string(), function: "runExport".to_string(), ..Default::default()
                     }).collect(),
                     ..Default::default()
                 },
-            },
+            }),
             |name, message| panic!("unexpected package error {name}: {message}"),
-        )
+        ))
     }
 
     /// Verifies the distributed client and callable metadata survive archive loading.
@@ -3176,13 +3562,13 @@ mod navigation_registration_tests {
             }],
             ..Default::default()
         };
-        ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+        finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
             &index, |name| sources.get(name).cloned(), |_| None,
             ToolPkgSourceType::EXTERNAL, "arbitrary_package.toolpkg", false,
-            |_, _| panic!("navigation unit input has no subpackages"),
-            |_, _, _, _, _| ToolPkgMainRegistrationParseResult::Success { registration: registration.clone() },
+            |_, _, _| panic!("navigation unit input has no subpackages"),
+            |_, _, _, _, _| std::future::ready(ToolPkgMainRegistrationParseResult::Success { registration: registration.clone() }),
             |name, message| panic!("unexpected package error {name}: {message}"),
-        )
+        ))
     }
 
     /// Preserves the full registered attachment descriptor when validating the package's own route.
@@ -3240,13 +3626,13 @@ mod navigation_registration_tests {
             entryNamesByNormalizedLowercase: sources.keys().map(|name| (name.clone(), name.clone())).collect(),
         };
         let registration = ToolPkgMainRegistration { uiRoutes: routes, navigationEntries: vec![entry], ..Default::default() };
-        ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+        finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
             &index, |name| sources.get(name).cloned(), |_| None,
             ToolPkgSourceType::EXTERNAL, "arbitrary_package.toolpkg", false,
-            |_, _| panic!("sidebar archive input declares no subpackages"),
-            |_, _, _, _, _| ToolPkgMainRegistrationParseResult::Success { registration: registration.clone() },
+            |_, _, _| panic!("sidebar archive input declares no subpackages"),
+            |_, _, _, _, _| std::future::ready(ToolPkgMainRegistrationParseResult::Success { registration: registration.clone() }),
             |name, message| panic!("unexpected package error {name}: {message}"),
-        )
+        ))
     }
 
     /// Supplies one actual Compose route and sidebar descriptor while keeping all plugin params opaque.

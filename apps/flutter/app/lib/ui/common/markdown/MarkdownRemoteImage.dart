@@ -1,17 +1,24 @@
 // ignore_for_file: file_names
 
+import 'dart:convert';
 import 'dart:typed_data';
+import '../../../core/runtime/RuntimeFileBytes.dart';
+import '../../../core/runtime/RuntimeFileRetry.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:mime/mime.dart';
 import 'package:operit2/core/bridge/PlatformCoreProxy.dart';
 import 'package:operit2/core/bridge/ProxyCoreRuntimeBridge.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyClients.g.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart';
+import 'package:xml/xml_events.dart';
 
 import '../interactions/MessagePressShield.dart';
 import '../../features/packages/screens/ComposeDslImageSource.dart';
 import 'MarkdownImagePreview.dart';
 import 'MarkdownFileScope.dart';
+import 'MarkdownLink.dart';
 
 class MarkdownRemoteImage extends StatelessWidget {
   /// Creates a Markdown image backed by the runtime file or HTTP service.
@@ -56,43 +63,76 @@ class MarkdownRemoteImage extends StatelessWidget {
             : null;
         final scope = MarkdownFileScope.maybeOf(context);
         final owner = scope?.clients ?? clients;
-        final trimmed = scope?.resolve(url) ?? url.trim();
-        Future<Uint8List> readBytes(String path) async {
-          try {
-            return await readComposeDslVfsBytes(owner, path);
-          } catch (_) {
-            final source = scope?.sourcePath(path);
-            if (source == null) rethrow;
-            return readComposeDslVfsBytes(owner, source);
-          }
-        }
+        final trimmed = url.trim();
+        Future<Uint8List> readBytes(String path) => readRuntimeFileBytes(
+          owner,
+          path,
+          directory: scope?.basePath,
+          sourceNode: scope?.nodeId,
+          localOnly: true,
+          preferLocal: true,
+        );
+        final fileContext = (owner.bridge, scope?.basePath, scope?.nodeId);
 
         final isDataImage = trimmed.toLowerCase().startsWith('data:image/');
         final dataBytes = markdownDataImageBytes(trimmed);
-        final vfsPath = composeDslVfsImagePath(trimmed);
+        final vfsPath =
+            composeDslVfsImagePath(trimmed) ??
+            (scope?.basePath == null ? null : markdownFileLinkPath(trimmed));
         final Widget image;
         if (isDataImage && dataBytes == null) {
           image = error;
         } else if (vfsPath != null) {
-          image = Image(
-            key: ValueKey((trimmed, owner.bridge)),
-            gaplessPlayback: true,
-            image: ResizeImage.resizeIfNeeded(
-              cacheWidth,
-              cacheHeight,
-              ComposeDslVfsImage(
-                path: vfsPath,
-                owner: owner.bridge,
-                clients: owner,
-                readBytes: readBytes,
-              ),
-            ),
-            fit: fit,
-            semanticLabel: alt.trim().isEmpty ? null : alt.trim(),
-            errorBuilder: (context, failure, stackTrace) => error,
+          image = RuntimeFileRetry(
+            key: ValueKey((trimmed, fileContext)),
+            clients: owner,
+            load: () => readBytes(vfsPath),
+            builder: (read, revision, failed, loaded) {
+              if (_markdownSvgSource(trimmed)) {
+                return _RuntimeImage(
+                  key: ValueKey(revision),
+                  clients: owner,
+                  url: trimmed,
+                  alt: alt,
+                  fit: fit,
+                  cacheWidth: cacheWidth,
+                  cacheHeight: cacheHeight,
+                  error: error,
+                  vfsPath: vfsPath,
+                  readVfsBytes: (_) => read(),
+                  onReadFailure: failed,
+                  onReadLoaded: loaded,
+                );
+              }
+              return Image(
+                key: ValueKey(revision),
+                gaplessPlayback: true,
+                image: ResizeImage.resizeIfNeeded(
+                  cacheWidth,
+                  cacheHeight,
+                  ComposeDslVfsImage(
+                    path: vfsPath,
+                    owner: (fileContext, revision),
+                    clients: owner,
+                    readBytes: (_) => read(),
+                  ),
+                ),
+                fit: fit,
+                semanticLabel: alt.trim().isEmpty ? null : alt.trim(),
+                frameBuilder: (context, child, frame, synchronous) {
+                  if (frame != null) loaded();
+                  return child;
+                },
+                errorBuilder: (context, failure, stackTrace) {
+                  failed();
+                  return error;
+                },
+              );
+            },
           );
         } else {
           image = _RuntimeImage(
+            key: ValueKey((trimmed, fileContext)),
             clients: owner,
             url: trimmed,
             alt: alt,
@@ -100,6 +140,8 @@ class MarkdownRemoteImage extends StatelessWidget {
             cacheWidth: cacheWidth,
             cacheHeight: cacheHeight,
             error: error,
+            vfsPath: vfsPath,
+            readVfsBytes: readBytes,
           );
         }
         if (!enablePreview) {
@@ -150,10 +192,11 @@ const _imageClients = GeneratedCoreProxyClients(
   ProxyCoreRuntimeBridge(coreProxy: platformCoreProxy),
 );
 
-/// Renders the image source explicitly selected by the runtime host.
+/// Renders vector and raster images loaded through the runtime services.
 class _RuntimeImage extends StatefulWidget {
   /// Creates a renderer with the requested decode dimensions.
   const _RuntimeImage({
+    super.key,
     required this.clients,
     required this.url,
     required this.alt,
@@ -161,6 +204,10 @@ class _RuntimeImage extends StatefulWidget {
     required this.cacheWidth,
     required this.cacheHeight,
     required this.error,
+    required this.vfsPath,
+    required this.readVfsBytes,
+    this.onReadFailure,
+    this.onReadLoaded,
   });
 
   final GeneratedCoreProxyClients clients;
@@ -170,6 +217,10 @@ class _RuntimeImage extends StatefulWidget {
   final int? cacheWidth;
   final int? cacheHeight;
   final Widget error;
+  final String? vfsPath;
+  final Future<Uint8List> Function(String path) readVfsBytes;
+  final VoidCallback? onReadFailure;
+  final VoidCallback? onReadLoaded;
 
   /// Creates state that retains the request across layout changes.
   @override
@@ -191,13 +242,22 @@ class _RuntimeImageState extends State<_RuntimeImage> {
   void didUpdateWidget(covariant _RuntimeImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.url != widget.url ||
-        oldWidget.clients.bridge != widget.clients.bridge) {
+        oldWidget.clients.bridge != widget.clients.bridge ||
+        oldWidget.vfsPath != widget.vfsPath) {
       _load();
     }
   }
 
-  /// Creates the cold proxy stream owned by the image subscription.
+  /// Retains one source request across image layout and presentation changes.
   void _load() {
+    final vfsPath = widget.vfsPath;
+    if (vfsPath != null) {
+      _request = Stream.fromFuture(widget.readVfsBytes(vfsPath)).map(
+        (bytes) =>
+            RuntimeImageData(bytes: bytes, displayUrl: null, error: null),
+      );
+      return;
+    }
     final bytes = markdownDataImageBytes(widget.url);
     if (bytes != null) {
       _request =
@@ -218,10 +278,11 @@ class _RuntimeImageState extends State<_RuntimeImage> {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<RuntimeImageData>(
-      key: ValueKey(widget.url),
+      key: ValueKey((widget.url, widget.clients.bridge, widget.vfsPath)),
       stream: _request,
       builder: (context, snapshot) {
         if (snapshot.hasError || snapshot.data?.error != null) {
+          widget.onReadFailure?.call();
           return widget.error;
         }
         final data = snapshot.data;
@@ -232,6 +293,7 @@ class _RuntimeImageState extends State<_RuntimeImage> {
           return const _MarkdownImageStatus(icon: null, label: '');
         }
         final displayUrl = data.displayUrl;
+        widget.onReadLoaded?.call();
         if (displayUrl != null) {
           // The host selected direct display; no byte request is started here.
           return Image.network(
@@ -244,6 +306,19 @@ class _RuntimeImageState extends State<_RuntimeImage> {
             loadingBuilder: (context, child, progress) => progress == null
                 ? child
                 : const _MarkdownImageStatus(icon: null, label: ''),
+            errorBuilder: (context, failure, stackTrace) => widget.error,
+          );
+        }
+        if (_markdownSvgSource(widget.url) || _markdownSvgBytes(data.bytes)) {
+          return SvgPicture.memory(
+            data.bytes,
+            key: ValueKey((widget.url, widget.clients.bridge)),
+            fit: widget.fit,
+            semanticsLabel: widget.alt.trim().isEmpty
+                ? null
+                : widget.alt.trim(),
+            placeholderBuilder: (context) =>
+                const _MarkdownImageStatus(icon: null, label: ''),
             errorBuilder: (context, failure, stackTrace) => widget.error,
           );
         }
@@ -260,6 +335,27 @@ class _RuntimeImageState extends State<_RuntimeImage> {
       },
     );
   }
+}
+
+/// Selects vector decoding from an explicit SVG MIME type or URI path.
+bool _markdownSvgSource(String source) {
+  final uri = Uri.tryParse(source);
+  if (uri == null) return false;
+  if (uri.scheme == 'data') return uri.data?.mimeType == 'image/svg+xml';
+  return uri.path.toLowerCase().endsWith('.svg');
+}
+
+/// Recognizes extensionless SVG responses by their XML root element.
+bool _markdownSvgBytes(Uint8List bytes) {
+  if (lookupMimeType('', headerBytes: bytes) != null) return false;
+  try {
+    for (final event in parseEvents(utf8.decode(bytes))) {
+      if (event is XmlStartElementEvent) return event.localName == 'svg';
+    }
+  } on FormatException {
+    return false;
+  }
+  return false;
 }
 
 /// Limits decoded image dimensions to the available physical pixel extent.

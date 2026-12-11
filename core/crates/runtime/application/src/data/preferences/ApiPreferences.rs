@@ -7,7 +7,6 @@ use operit_model::ModelConfigData::ApiProviderType;
 use operit_store::PreferencesDataStore::{
     stringPreferencesKey, Flow, Preferences, PreferencesDataStore, PreferencesDataStoreError,
 };
-use operit_store::RuntimeStorageHost::defaultRuntimeStorageHost;
 use operit_util::OperitPaths;
 
 /// Stores API, token accounting, tool visibility, and runtime preference values.
@@ -35,10 +34,10 @@ impl ApiPreferences {
         PathBuf::from("/operitapp/data")
     }
 
-    /// Creates preferences using the default runtime data directory.
-    pub fn getInstance() -> Self {
+    /// Creates preferences backed by an explicit runtime storage host.
+    pub fn withStorage(storage: std::sync::Arc<dyn RuntimeStorageHost>) -> Self {
         Self {
-            apiDataStore: Self::store(defaultRuntimeStorageHost()),
+            apiDataStore: Self::store(storage),
         }
     }
 
@@ -199,6 +198,16 @@ impl ApiPreferences {
             ApiProviderType::PPINFRA.name(),
             ApiProviderType::NOVITA.name(),
             ApiProviderType::MINIMAX.name(),
+            ApiProviderType::STEPFUN.name(),
+            ApiProviderType::LONGCAT.name(),
+            ApiProviderType::TENCENT_CLOUD.name(),
+            ApiProviderType::HUAWEICLOUD.name(),
+            ApiProviderType::QWEN_TOKEN_PLAN.name(),
+            ApiProviderType::BAILIAN_TOKEN_PLAN.name(),
+            ApiProviderType::ALIBABA_TOKEN_PLAN.name(),
+            ApiProviderType::QWEN_CLOUD.name(),
+            ApiProviderType::GROQ.name(),
+            ApiProviderType::OLLAMA_CLOUD.name(),
             ApiProviderType::OTHER.name(),
         ];
         providerNames.sort_by_key(|name| std::cmp::Reverse(name.len()));
@@ -509,7 +518,7 @@ impl ApiPreferences {
             Ok(preferences
                 .getTyped::<i32>(&stringPreferencesKey("mcp_startup_timeout_seconds"))?
                 .unwrap_or(Self::DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS)
-                .clamp(1, 10))
+                .clamp(1, 60))
         })
     }
 
@@ -648,7 +657,7 @@ impl ApiPreferences {
         self.apiDataStore.edit(|preferences| {
             preferences.set(
                 &stringPreferencesKey("mcp_startup_timeout_seconds"),
-                seconds.clamp(1, 10),
+                seconds.clamp(1, 60),
             );
         })
     }
@@ -673,7 +682,7 @@ impl ApiPreferences {
         Ok(preferences
             .getTyped::<i32>(&stringPreferencesKey("mcp_startup_timeout_seconds"))?
             .unwrap_or(Self::DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS)
-            .clamp(1, 10))
+            .clamp(1, 60))
     }
 
     /// Reads the total timeout for one ToolPkg pre-hook dispatch chain in seconds.
@@ -684,5 +693,44 @@ impl ApiPreferences {
             .getTyped::<i32>(&stringPreferencesKey("toolpkg_pre_hook_timeout_seconds"))?
             .unwrap_or(Self::DEFAULT_TOOLPKG_PRE_HOOK_TIMEOUT_SECONDS)
             .clamp(1, 60))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use operit_host_native_storage::NativeRuntimeStorageHost;
+
+    fn isolatedPreferences() -> ApiPreferences {
+        let root = std::env::temp_dir()
+            .join(format!("operit-api-preferences-tests-{}", uuid::Uuid::new_v4()));
+        ApiPreferences {
+            apiDataStore: ApiPreferences::store(std::sync::Arc::new(
+                NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces")),
+            )),
+        }
+    }
+
+    /// A raised MCP startup timeout must survive the save/read round trip so cold
+    /// npx/uvx installs can outlast the default budget.
+    #[test]
+    fn mcpStartupTimeoutRoundTripsAboveDefault() {
+        let preferences = isolatedPreferences();
+        assert_eq!(
+            preferences.getMcpStartupTimeoutSeconds().unwrap(),
+            ApiPreferences::DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS
+        );
+        preferences.saveMcpStartupTimeoutSeconds(30).unwrap();
+        assert_eq!(preferences.getMcpStartupTimeoutSeconds().unwrap(), 30);
+    }
+
+    /// Out-of-range input is bounded identically by the saver and the reader.
+    #[test]
+    fn mcpStartupTimeoutClampsToBounds() {
+        let preferences = isolatedPreferences();
+        preferences.saveMcpStartupTimeoutSeconds(0).unwrap();
+        assert_eq!(preferences.getMcpStartupTimeoutSeconds().unwrap(), 1);
+        preferences.saveMcpStartupTimeoutSeconds(600).unwrap();
+        assert_eq!(preferences.getMcpStartupTimeoutSeconds().unwrap(), 60);
     }
 }

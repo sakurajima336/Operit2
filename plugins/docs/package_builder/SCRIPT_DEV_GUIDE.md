@@ -8,9 +8,9 @@
 
 ## ToolPkg API 版本与跨平台要求
 
-Operit2 的 ToolPkg API 支持版本为 `2.0.0`；对 `1.0.0` 和 `1.0.1` 的加载支持并不完整。Operit1 完整支持 ToolPkg API `1.0.0` 和 `1.0.1`，这两个版本主要面向 Android，是旧版 API 形式。
+Operit2 的 ToolPkg API 支持版本为 `2.0.0` 和 `2.0.1`；对 `1.0.0` 和 `1.0.1` 的加载支持并不完整。Operit1 完整支持 ToolPkg API `1.0.0` 和 `1.0.1`，这两个版本主要面向 Android，是旧版 API 形式。
 
-在 Operit2 创建 ToolPkg 时显式填写 `"api_version": "2.0.0"`，接口以随 Operit 插件开发套件 携带的当前版本类型为准。不能通过仅改 manifest 版本号把旧 Android 插件视为已完成迁移；需要检查实际接口与平台行为。`api_version` 是 ToolPkg 清单字段，不是单文件脚本的元数据字段。
+在 Operit2 创建插件时显式填写 `"api_version": "2.0.1"`：ToolPkg 写在 manifest 中，独立脚本包写在 `METADATA` 根对象中（JSON/HJSON 脚本包写在元数据根对象中）。接口以随 Operit 插件开发套件携带的当前版本类型为准。省略该字段的脚本包与 ToolPkg 一律按 `1.0.0` 兼容契约解析和执行；支持显式声明 `1.0.0`、`1.0.1`、`2.0.0`、`2.0.1`，其他版本或非字符串值会被拒绝。ToolPkg 内的子包使用所属 manifest 的版本。不能仅改版本号就把旧 Android 插件视为已完成迁移；需要检查实际接口与平台行为。
 
 ToolPkg API `2.0.0` 面向多平台开发，基本所有公共接口都通过统一 host 能力提供跨平台兼容。常规功能直接使用当前版本接口即可，不必为每个平台重复实现。作者仍需注重跨平台兼容性：遇到平台特异接口时，明确其适用范围，考虑并验证其他平台的安装、界面与核心功能；不能把某个平台的专用能力当作所有平台都具备的接口。
 
@@ -82,14 +82,14 @@ ToolPkg API `2.0.0` 面向多平台开发，基本所有公共接口都通过统
     "esModuleInterop": true,
     "typeRoots": ["../types"]
   },
-  "include": ["src/**/*.ts", "../types/**/*.d.ts"],
+  "include": ["src/**/*.ts", "../types/v201/**/*.d.ts"],
   "exclude": ["node_modules", "dist"]
 }
 ```
 
 - CommonJS 对应当前运行时模块加载方式；不能把构建时使用的 Node.js 当作脚本执行宿主。
 - `lib` 不引入浏览器 DOM；全局 `Tools`、`console` 等声明由随 Skill 携带的类型提供。
-- `include` 纳入完整平台声明。`src/` 内三斜线引用的相对路径为 `../../types/index.d.ts`。
+- `include` 纳入完整平台声明。`src/` 内三斜线引用的相对路径为 `../../types/v201/index.d.ts`。
 - 确认真实编译器可用后执行项目声明的构建命令，例如 `npm run build`。检查退出码与 `dist/` 文件，不根据命令已提交宣称构建成功。
 
 ### 2.3. 第一个包的安装与执行
@@ -107,7 +107,7 @@ ToolPkg API `2.0.0` 面向多平台开发，基本所有公共接口都通过统
 ["log", "package"]
 ```
 
-名称与导出函数来自第 4 章示例。实际项目使用导入结果与 `package show` 返回的名称。核对 `package list` 的真实启用状态与执行返回内容。同名包重新安装会被拒绝，更新需要按 [创作流程第 5 节](./PLUGIN_CREATION_WORKFLOW.md#5-同-id-的修改与重新安装) 完成明确授权的替换操作。
+名称与导出函数来自第 4 章示例。实际项目使用导入结果与 `package show` 返回的名称。核对 `package list` 的真实启用状态与执行返回内容。独立脚本仍拒绝同名重新导入；普通本地 `.toolpkg` 的同 ID 更新按 [创作流程第 5 节](./PLUGIN_CREATION_WORKFLOW.md#5-同-id-的修改与更新) 完成明确授权的导入与验证。
 
 ## 3. 核心概念
 
@@ -124,6 +124,7 @@ ToolPkg API `2.0.0` 面向多平台开发，基本所有公共接口都通过统
 METADATA
 {
     "name": "Automatic_bilibili_assistant",
+    "api_version": "2.0.1",
     "display_name": {
         "zh": "B站智能助手",
         "en": "Bilibili Assistant"
@@ -153,6 +154,7 @@ METADATA
 ```
 
 -   `name`: 脚本的唯一标识符。
+-   `api_version`: 脚本包 API 契约版本。新建脚本包填写 `"2.0.1"`；省略时默认 `"1.0.0"` 并启用 v1 兼容适配。不要与插件自身的发布版本混用。
 -   `display_name`: （可选，推荐）用于界面显示的名称。不会影响脚本 ID；脚本 ID 仍由 `name` 决定。支持字符串或多语言对象（见 3.1.2）。
 -   `description`: 对脚本功能的详细描述。
 -   `author`: （可选）作者信息，支持单个字符串或字符串数组。
@@ -266,6 +268,7 @@ METADATA
 METADATA
 {
   "name": "MyBilingualPackage",
+  "api_version": "2.0.1",
   "category": "Utility",
   "display_name": {
     "zh": "双语示例包",
@@ -458,7 +461,7 @@ console.log(context.toString());
 静态字段应显式使用 `getStatic` / `setStatic`，嵌套类应使用完整类名；
 不会通过捕获字段错误去猜测另一种成员调用方式。
 
-TypeScript 开发引用 `types/index.d.ts` 获取 `Java`、`Kotlin` 的类型提示。
+TypeScript 开发引用 `types/v201/index.d.ts` 获取 `Java`、`Kotlin` 的类型提示。
 
 #### 3.4.7. 示例：suspend 调用（callback / Promise）
 
@@ -492,6 +495,7 @@ const service = await EnhancedAIService.callSuspend(
 METADATA
 {
     "name": "MyNewScript",
+    "api_version": "2.0.1",
     "description": "一个用于演示脚本开发的新脚本。",
     "category": "Utility",
     "tools": [
@@ -517,7 +521,7 @@ METADATA
 导出名称与 `METADATA.tools[].name` 保持一致。直接返回真实工具结果，执行错误由当前运行时记录；不要把失败转换成成功返回。
 
 ```typescript
-/// <reference path="../../types/index.d.ts" />
+/// <reference path="../../types/v201/index.d.ts" />
 
 /** Greets the named user after a host-backed sleep operation. */
 async function hello_world(
@@ -535,7 +539,7 @@ exports.hello_world = hello_world;
 
 ### 步骤 4: 使用类型
 
--   在文件顶部添加 `/// <reference path="../../types/index.d.ts" />` 可以让 TypeScript 编译器和你的IDE（如 VS Code）找到全局的类型定义。
+-   在文件顶部添加 `/// <reference path="../../types/v201/index.d.ts" />` 可以让 TypeScript 编译器和你的IDE（如 VS Code）找到全局的类型定义。
 -   `types/` 目录下的 `.d.ts` 文件详细定义了所有可用工具的签名和返回类型。Java Bridge 的签名以随 Skill 携带的声明为准，调用前核对当前宿主能力。
 
 ## 5. 查阅已安装插件
@@ -609,7 +613,9 @@ if (loginButton) {
 
 使用 [当前版本插件创作流程](./PLUGIN_CREATION_WORKFLOW.md) 中的首次安装与同 ID 更新步骤。Core command 参数数组不含 `operit2`；脚本可调用 `Tools.SoftwareSettings.exec(args)`，AI 可直接调用系统工具 `execute_cli_command`。
 
-`package import` 接收成品文件，不接收源码目录，并拒绝重复的已注册包名。更新前完成构建、记录配置并获得删除授权，再明确执行删除、导入、恢复配置与重新测试。不能把源码同步、命令回显或一次工具调用完成解释为热更新成功。
+`package import` 接收成品文件，不接收源码目录。普通本地外部 `.toolpkg` 可按同 ID 直接再次导入更新，保留原配置、安装位置及既有成员启用状态，新增子包默认关闭；其他重名及固定安装范围冲突仍拒绝。内置、市场及随应用包沿用各自既有流程，独立脚本不因此支持同名覆盖。
+
+更新前完成构建、记录安装状态并获得更新授权，直接导入新成品，不先卸载。检查新版本与对应场景；失败时核对旧归档和安装状态的回滚结果，保留错误并停止。显式卸载仍按现有规则删除普通本地安装的配置。不能把源码同步、命令回显或一次工具调用完成解释为热更新成功。
 
 ## 10. 编辑器辅助
 

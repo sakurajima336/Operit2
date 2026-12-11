@@ -1,13 +1,14 @@
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../l10n/generated/app_localizations.dart';
 import '../../../common/components/M3LoadingIndicator.dart';
-import '../../../theme/OperitGlassSurface.dart';
-import '../components/SettingsControlStyles.dart';
+import 'TerminalProfilesSettings.dart';
+import 'WorkspaceSettingsSection.dart';
 
 class WorkspaceSettingsPanel extends StatefulWidget {
   const WorkspaceSettingsPanel({super.key, GeneratedCoreProxyClients? clients})
@@ -32,7 +33,8 @@ class _WorkspaceSettingsPanelState extends State<WorkspaceSettingsPanel> {
   }
 
   Future<_WorkspaceSettingsData> _load() async {
-    final summary = await widget.clients.servicesWorkspaceService
+    final summary = await widget.clients.application
+        .workspaceService()
         .workspaceManagementSummary();
 
     return _WorkspaceSettingsData(
@@ -93,9 +95,9 @@ class _WorkspaceSettingsPanelState extends State<WorkspaceSettingsPanel> {
     final targets = Set<String>.from(_selectedWorkspaceNames);
     setState(() => _deleteInProgress = true);
     try {
-      await widget.clients.servicesWorkspaceService.deleteUnboundWorkspaces(
-        workspaceNames: targets.toList(),
-      );
+      await widget.clients.application
+          .workspaceService()
+          .deleteUnboundWorkspaces(workspaceNames: targets.toList());
       if (!mounted) {
         return;
       }
@@ -158,10 +160,11 @@ class _WorkspaceSettingsPanelState extends State<WorkspaceSettingsPanel> {
         return ListView(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
           children: <Widget>[
-            _SectionCard(
+            TerminalProfilesSettings(clients: widget.clients),
+            WorkspaceSettingsSection(
               title: l10n.settingsWorkspaceBoundOverview,
+              description: l10n.settingsWorkspaceBoundOverviewDescription,
               children: <Widget>[
-                _BodyText(l10n.settingsWorkspaceBoundOverviewDescription),
                 _InfoLine(
                   label: l10n.settingsWorkspaceBoundChats,
                   value: '${data.boundChatCount} / ${data.chatHistoryCount}',
@@ -234,10 +237,10 @@ class _UnboundWorkspaceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
-    return _SectionCard(
+    return WorkspaceSettingsSection(
       title: l10n.settingsWorkspaceUnboundTitle,
+      description: l10n.settingsWorkspaceUnboundSubtitle,
       children: <Widget>[
-        _BodyText(l10n.settingsWorkspaceUnboundSubtitle),
         if (workspaces.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -255,7 +258,7 @@ class _UnboundWorkspaceCard extends StatelessWidget {
                     selectedWorkspaceNames.length,
                     workspaces.length,
                   ),
-                  style: const TextStyle(fontWeight: FontWeight.w700),
+                  style: const TextStyle(fontWeight: OperitFontWeight.bold),
                 ),
               ),
               TextButton(
@@ -371,7 +374,7 @@ class _UnboundWorkspaceRow extends StatelessWidget {
                     workspaceInfo.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                    style: const TextStyle(fontWeight: OperitFontWeight.bold),
                   ),
                   const SizedBox(height: 3),
                   Text(
@@ -391,61 +394,6 @@ class _UnboundWorkspaceRow extends StatelessWidget {
             Icon(Icons.folder_outlined, color: colorScheme.onSurfaceVariant),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _SectionCard extends StatelessWidget {
-  const _SectionCard({required this.title, required this.children});
-
-  final String title;
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(12);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: OperitGlassSurface(
-        color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.36),
-        borderRadius: radius,
-        border: Border.all(
-          color: colorScheme.outlineVariant.withValues(alpha: 0.18),
-        ),
-        material: true,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(
-                title,
-                style: SettingsControlStyles.sectionTitleTextStyle(context),
-              ),
-              const SizedBox(height: 6),
-              ...children,
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _BodyText extends StatelessWidget {
-  const _BodyText(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Text(
-        text,
-        style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
       ),
     );
   }
@@ -471,7 +419,10 @@ class _InfoLine extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text(label, style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text(
+              label,
+              style: const TextStyle(fontWeight: OperitFontWeight.bold),
+            ),
             const SizedBox(height: 6),
             SelectableText(
               value,

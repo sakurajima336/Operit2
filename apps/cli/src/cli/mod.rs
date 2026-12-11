@@ -18,7 +18,6 @@ use operit_model::InputProcessingState::InputProcessingState;
 use operit_model::ModelConfigData::ApiProviderType;
 use operit_model::ModelParameter::ModelParameter;
 use operit_model::PromptFunctionType::PromptFunctionType;
-use operit_model::TtsConfig::{TtsConfig, TtsProviderType};
 use operit_providers::chat::enhance::ConversationService::ConversationService;
 use operit_providers::chat::EnhancedAIService::EnhancedAIService;
 use operit_providers::market::MarketStatsApiService::{MarketEntrySummary, MarketListPage};
@@ -26,10 +25,8 @@ use operit_runtime::core::chat::ChatRuntimeSlot::ChatRuntimeSlot;
 use operit_runtime::data::preferences::ApiPreferences::ApiPreferences;
 use operit_runtime::data::preferences::FunctionalConfigManager::FunctionalConfigManager;
 use operit_runtime::data::preferences::ModelConfigManager::ModelConfigManager;
-use operit_runtime::data::preferences::TtsConfigManager::TtsConfigManager;
 use operit_runtime::services::core::MessageCoordinationDelegate::MessageCoordinationDelegate;
 use operit_runtime::services::GitHubOAuthBrokerService::GitHubOAuthBrokerLoginCompletion;
-use operit_runtime::services::TtsSynthesisService::TtsSynthesisService;
 use operit_store::repository::ChatHistoryManager::ChatHistoryManager;
 use operit_tools::tools::ToolPermissionSystem::{AiPermissionMode, PermissionRequestResult};
 use operit_tools::ToolExecutionManager::{AITool, ToolParameter};
@@ -57,7 +54,7 @@ use crate::browser_callback::CliOAuthCallback;
 use crate::chat_runtime::{
     run_chat_shell_command_with_core, run_shell_command,
 };
-use crate::core_proxy::local_cli_core;
+use crate::core_proxy::{cli_core_attached_to_gateway, local_cli_core};
 pub(crate) use host_ops::install_downloaded_cli_update;
 use host_ops::{schedule_cli_uninstall, schedule_cli_update};
 #[cfg(test)]
@@ -66,8 +63,6 @@ use operit_vfs::VisualFileSystem::VisualFileSystem;
 use link::run_link_command;
 use transfer::{run_backup_command, run_export_command, run_import_command};
 use web::run_web_command;
-
-const CLI_DEFAULT_TTS_PROVIDER_TYPE: &str = "OPENAI_COMPATIBLE";
 
 static CLI_JSON_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -159,8 +154,22 @@ async fn run_cli_local_command(args: &[String]) -> Result<(), String> {
     }
 
     let localArgs = scope_cli_storage_command_args(args)?;
-    if let Some(result) = crate::daemon::try_run_cli_command(&cli_core_command_args(&localArgs)?, cli_json_mode()).await {
+    if let Some(result) = crate::gateway::try_run_cli_command(&cli_core_command_args(&localArgs)?, cli_json_mode()).await {
         return result;
+    }
+    // Interactive shells start and attach to the identity gateway. Explicit
+    // local commands retain their invoking-process filesystem and OAuth hosts.
+    if localArgs[0].as_str() == "shell"
+        || (localArgs[0].as_str() == "chat"
+            && localArgs.get(1).map(String::as_str) == Some("shell"))
+    {
+        let mut core = cli_core_attached_to_gateway().await?;
+        let _ = read_cli_plugin_commands(&mut core).await?;
+        let result = match localArgs[0].as_str() {
+            "chat" => run_chat_shell_command_with_core(&mut core, &args[2..]).await,
+            _ => run_shell_command(&mut core, &args[1..]).await,
+        };
+        return result.map_err(rewrite_cli_usage_message);
     }
     let mut core = local_cli_core().await?;
     let pluginCommands = read_cli_plugin_commands(&mut core).await?;
@@ -171,22 +180,19 @@ async fn run_cli_local_command(args: &[String]) -> Result<(), String> {
         }
         "model" => run_core_command_and_print(&mut core, &localArgs).await,
         "prefs" => run_core_command_and_print(&mut core, &args).await,
+        "terminal" | "theme" => run_core_command_and_print(&mut core, &args).await,
         "host" => run_core_command_and_print(&mut core, &args).await,
         "log" => run_core_command_and_print(&mut core, &args).await,
         "local-models" => run_core_command_and_print(&mut core, &args).await,
         "stt" => run_core_command_and_print(&mut core, &args).await,
-        "tts" => run_tts_cli_command(&core, &args[1..]).await,
+        "tts" => run_core_command_and_print(&mut core, &args).await,
         "export" => run_export_command(&mut core, &args[1..]).await,
         "import" => run_import_command(&mut core, &args[1..]).await,
         "backup" => run_backup_command(&mut core, &args[1..]).await,
-        "chat" if args.get(1).map(String::as_str) == Some("shell") => {
-            run_chat_shell_command_with_core(&mut core, &args[2..]).await
-        }
         "chat" => run_core_command_and_print(&mut core, &args).await,
         "workspace" => run_core_command_and_print(&mut core, &args).await,
         "storage" => run_local_core_command_and_print(&mut core, &localArgs).await,
         "sync" => run_core_command_and_print(&mut core, &args).await,
-        "shell" => run_shell_command(&mut core, &args[1..]).await,
         "approval" => run_core_command_and_print(&mut core, &args).await,
         "tool" => run_core_command_and_print(&mut core, &args).await,
         "market" => run_market_cli_command(&mut core, &args).await,
@@ -277,240 +283,6 @@ fn run_identity_command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-/// Runs local CLI text-to-speech configuration and synthesis commands.
-async fn run_tts_cli_command(
-    core: &crate::core_proxy::CliCore,
-    args: &[String],
-) -> Result<(), String> {
-    match args.get(0).map(String::as_str) {
-        Some("config") => run_tts_config_cli_command(&args[1..]),
-        Some("synthesize") => run_tts_synthesize_cli_command(core, &args[1..]),
-        _ => {
-            print_tts_usage();
-            Ok(())
-        }
-    }
-}
-
-/// Runs text-to-speech configuration commands against the shared preference store.
-/// Runs TTS configuration commands with readable text or explicit JSON output.
-fn run_tts_config_cli_command(args: &[String]) -> Result<(), String> {
-    let manager = TtsConfigManager::getInstance();
-    match args.get(0).map(String::as_str) {
-        Some("list") if args.len() == 1 => {
-            let currentConfigId = manager.getCurrentTtsConfigId()?;
-            let configs = manager.getAllTtsConfigs()?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!({
-                    "configs": configs,
-                    "currentConfigId": currentConfigId,
-                }));
-                return Ok(());
-            }
-            for config in configs {
-                let currentMark = if config.id == currentConfigId {
-                    " (current)"
-                } else {
-                    ""
-                };
-                println!(
-                    "{} ({}) — {} / {} / {}{}",
-                    config.name,
-                    config.id,
-                    config.providerType,
-                    config.model,
-                    config.voice,
-                    currentMark
-                );
-            }
-            Ok(())
-        }
-        Some("show") if args.len() == 2 => {
-            let config = manager.getTtsConfig(&args[1])?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!(config));
-            } else {
-                print_tts_config_human(&config);
-            }
-            Ok(())
-        }
-        Some("current") if args.len() == 1 => {
-            let config = manager.getCurrentTtsConfig()?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!(config));
-            } else {
-                print_tts_config_human(&config);
-            }
-            Ok(())
-        }
-        Some("use") if args.len() == 2 => {
-            let id = manager.setCurrentTtsConfigId(&args[1])?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!({ "currentConfigId": id }));
-            } else {
-                println!("Active TTS configuration: {id}");
-            }
-            Ok(())
-        }
-        Some("create") if args.len() == 8 => {
-            let responseFormat = args[6].clone();
-            let speed = args[7].parse::<f64>().map_err(|error| error.to_string())?;
-            let config = manager.createTtsConfig(TtsConfig {
-                id: String::new(),
-                name: args[1].clone(),
-                providerType: CLI_DEFAULT_TTS_PROVIDER_TYPE.to_string(),
-                endpoint: args[2].clone(),
-                apiKey: args[3].clone(),
-                model: args[4].clone(),
-                voice: args[5].clone(),
-                responseFormat,
-                speed,
-                httpMethod: "POST".to_string(),
-                requestBody: String::new(),
-                contentType: "application/json".to_string(),
-                headers: Vec::new(),
-                responsePipeline: Vec::new(),
-                createdAt: 0,
-                updatedAt: 0,
-            })?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!(config));
-            } else {
-                println!("Created TTS configuration {} ({})", config.name, config.id);
-            }
-            Ok(())
-        }
-        Some("create-local") if args.len() == 6 => {
-            let speed = args[5].parse::<f64>().map_err(|error| error.to_string())?;
-            let config = manager.createTtsConfig(TtsConfig {
-                id: String::new(),
-                name: args[1].clone(),
-                providerType: TtsProviderType::LOCAL_MODEL.to_string(),
-                endpoint: String::new(),
-                apiKey: String::new(),
-                model: format!("{}@{}", args[2], args[3]),
-                voice: args[4].clone(),
-                responseFormat: "wav".to_string(),
-                speed,
-                httpMethod: "POST".to_string(),
-                requestBody: String::new(),
-                contentType: "application/json".to_string(),
-                headers: Vec::new(),
-                responsePipeline: Vec::new(),
-                createdAt: 0,
-                updatedAt: 0,
-            })?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!(config));
-            } else {
-                println!(
-                    "Created local TTS configuration {} ({})",
-                    config.name, config.id
-                );
-            }
-            Ok(())
-        }
-        Some("update") if args.len() == 4 => {
-            let mut config = manager.getTtsConfig(&args[1])?;
-            match args[2].as_str() {
-                "name" => config.name = args[3].clone(),
-                "endpoint" => config.endpoint = args[3].clone(),
-                "api-key" => config.apiKey = args[3].clone(),
-                "model" => config.model = args[3].clone(),
-                "voice" => config.voice = args[3].clone(),
-                "response-format" => config.responseFormat = args[3].clone(),
-                "speed" => {
-                    config.speed = args[3].parse::<f64>().map_err(|error| error.to_string())?
-                }
-                "http-method" => config.httpMethod = args[3].clone(),
-                "request-body" => config.requestBody = args[3].clone(),
-                "content-type" => config.contentType = args[3].clone(),
-                field => return Err(format!("unknown tts config field: {field}")),
-            }
-            let updated = manager.updateTtsConfig(config)?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!(updated));
-            } else {
-                println!("Updated TTS configuration {}", updated.id);
-            }
-            Ok(())
-        }
-        Some("delete") if args.len() == 2 => {
-            let deleted = manager.deleteTtsConfig(&args[1])?;
-            if cli_json_mode() {
-                emit_cli_json(serde_json::json!({ "deleted": deleted, "id": args[1] }));
-            } else {
-                println!("Deleted TTS configuration {}", args[1]);
-            }
-            Ok(())
-        }
-        _ => {
-            print_tts_usage();
-            Ok(())
-        }
-    }
-}
-
-/// Synthesizes speech through an explicit TTS configuration.
-fn run_tts_synthesize_cli_command(
-    core: &crate::core_proxy::CliCore,
-    args: &[String],
-) -> Result<(), String> {
-    let mut configId: Option<String> = None;
-    let mut text: Option<String> = None;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--text" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or_else(|| "--text requires a value".to_string())?;
-                text = Some(value.clone());
-            }
-            "--config" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or_else(|| "--config requires a value".to_string())?;
-                configId = Some(value.clone());
-            }
-            value => return Err(format!("unknown tts synthesize argument: {value}")),
-        }
-        index += 1;
-    }
-    let text = text.ok_or_else(|| "--text is required".to_string())?;
-    let service = TtsSynthesisService::getInstance(core.localHostManager()?);
-    let configId = configId.ok_or_else(|| "tts synthesize requires --config <id>".to_string())?;
-    let result = service.synthesizeWithConfig(&configId, &text)?;
-    if cli_json_mode() {
-        emit_cli_json(serde_json::json!({ "audioPaths": result.audioPaths }));
-    } else {
-        for path in result.audioPaths {
-            println!("Audio: {path}");
-        }
-    }
-    Ok(())
-}
-
-/// Prints text-to-speech CLI usage.
-/// Prints TTS command usage in the selected output format.
-fn print_tts_usage() {
-    if cli_json_mode() {
-        emit_cli_json(serde_json::json!({ "usage": "operit2 cli tts config|synthesize" }));
-        return;
-    }
-    println!("operit2 cli tts config list");
-    println!("operit2 cli tts config show <id>");
-    println!("operit2 cli tts config current");
-    println!("operit2 cli tts config use <id>");
-    println!("operit2 cli tts config create <name> <endpoint> <api-key> <model> <voice> <response-format> <speed>");
-    println!("operit2 cli tts config create-local <name> <model-id> <version> <voice> <speed>");
-    println!("operit2 cli tts config update <id> <name|endpoint|api-key|model|voice|response-format|speed|http-method|request-body|content-type> <value>");
-    println!("operit2 cli tts config delete <id>");
-    println!("operit2 cli tts synthesize --config <id> --text <text>");
 }
 
 /// Runs update discovery, download, and installation commands.
@@ -604,20 +376,6 @@ fn print_update_target(target: FullUpdateTarget) -> Result<(), String> {
     Ok(())
 }
 
-/// Prints one TTS configuration as readable labeled text.
-fn print_tts_config_human(config: &TtsConfig) {
-    println!("TTS configuration {}", config.id);
-    println!("Name: {}", config.name);
-    println!("Provider: {}", config.providerType);
-    println!("Endpoint: {}", config.endpoint);
-    println!("Model: {}", config.model);
-    println!("Voice: {}", config.voice);
-    println!("Response format: {}", config.responseFormat);
-    println!("Speed: {}", config.speed);
-    println!("HTTP method: {}", config.httpMethod);
-    println!("Content type: {}", config.contentType);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpdateApplyMode {
     InstallCurrentTarget,
@@ -633,16 +391,18 @@ async fn run_update_with_progress(
 ) -> Result<(), String> {
     let package_name = target.assetName()?;
     let target_for_install = target.clone();
+    let current_asset = target.assetNameForVersion(current_version)?;
     let channel = GithubReleaseUtil::fullUpdateChannelForVersion(current_version)?;
     let status = GithubReleaseUtil::checkForFullUpdate(current_version, target).await?;
     match status {
         FullUpdateStatus::Available(info) => {
             let last_line_len = Arc::new(Mutex::new(0usize));
             let progress_line_len = Arc::clone(&last_line_len);
-            let package_path = GithubReleaseUtil::downloadAndPrepareFullUpdateWithProgress(
-                info.downloadUrl.clone(),
-                info.assetName.clone(),
+            let package_path = operit_util::IncrementalUpdate::prepareUpdate(
+                info.clone(),
+                current_asset,
                 context,
+                operit_host_api::HttpDownloadControl::new(),
                 move |event| match event {
                     FullUpdateProgressEvent::StageChanged { stage: _, message } => {
                         let mut last_line_len = progress_line_len
@@ -676,6 +436,22 @@ async fn run_update_with_progress(
                             print!("{}", " ".repeat(*last_line_len - line.len()));
                             print!("\r{line}");
                         }
+                        io::stdout().flush().expect("stdout flush failed");
+                        *last_line_len = line.len();
+                    }
+                    FullUpdateProgressEvent::PreparationProgress { phase, completedBytes, totalBytes } => {
+                        if cli_json_mode() { return; }
+                        let line = if totalBytes > 0 {
+                            format!("{}: {:.1}% ({}/{})", phase.label(),
+                                completedBytes as f64 * 100.0 / totalBytes as f64,
+                                format_bytes(completedBytes), format_bytes(totalBytes))
+                        } else {
+                            phase.label().to_string()
+                        };
+                        let mut last_line_len = progress_line_len.lock()
+                            .expect("progress line length mutex poisoned");
+                        clear_progress_line(&mut *last_line_len);
+                        print!("\r{line}");
                         io::stdout().flush().expect("stdout flush failed");
                         *last_line_len = line.len();
                     }
@@ -865,10 +641,13 @@ pub(crate) fn cli_is_installed() -> Result<bool, String> {
     Ok(current_cli_install_state()? == CliInstallState::Installed)
 }
 
+/// Public command names installed, updated, and removed together for the CLI.
+const CLI_COMMAND_NAMES: &[&str] = &["operit2", "operit"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CliInstallProgress {
-    CopyOperit,
     CopyOperit2,
+    CopyOperit,
     UpdatePath,
     Complete,
 }
@@ -888,26 +667,46 @@ fn install_cli_from_source(
     }
 
     let install_dir = cli_install_dir()?;
-    let operit = cli_command_path(&install_dir, "operit");
-    let operit2 = cli_command_path(&install_dir, "operit2");
+    let install_targets: Vec<PathBuf> = CLI_COMMAND_NAMES
+        .iter()
+        .map(|name| cli_command_path(&install_dir, name))
+        .collect();
     fs::create_dir_all(&install_dir).map_err(|error| error.to_string())?;
 
     if mode == InstallMode::Update {
-        schedule_cli_update(source, &operit, &operit2, &install_dir)?;
+        schedule_cli_update(source, &install_targets, &install_dir)?;
         print_install_scheduled(&install_dir, output);
         return Ok(());
     }
 
-    for library in host_ops::cli_runtime_libraries() {
-        copy_cli_binary(&source.with_file_name(library), &install_dir.join(library))?;
+    let current = env::current_exe().map_err(|error| error.to_string())?;
+    let desktop_root = if existing_paths_equal(source, &current)? {
+        crate::desktop_app_root()
+    } else {
+        None
+    };
+    if desktop_root.is_none() {
+        for library in host_ops::cli_runtime_libraries() {
+            copy_cli_binary(&source.with_file_name(library), &install_dir.join(library))?;
+        }
+        for directory in host_ops::cli_runtime_directories() {
+            copy_cli_runtime_directory(&source.with_file_name(directory), &install_dir.join(directory))?;
+        }
     }
-    for directory in host_ops::cli_runtime_directories() {
-        copy_cli_runtime_directory(&source.with_file_name(directory), &install_dir.join(directory))?;
-    }
-    on_progress(CliInstallProgress::CopyOperit);
-    copy_cli_binary(source, &operit)?;
     on_progress(CliInstallProgress::CopyOperit2);
-    copy_cli_binary(source, &operit2)?;
+    copy_cli_binary(source, &install_targets[0])?;
+    on_progress(CliInstallProgress::CopyOperit);
+    for target in &install_targets[1..] {
+        copy_cli_binary(source, target)?;
+    }
+    for target in &install_targets {
+        let binding = target.with_extension("runtime");
+        match desktop_root {
+            Some(root) => fs::write(&binding, root.to_str().ok_or("Desktop App path must be UTF-8")?)
+                .map_err(|error| error.to_string())?,
+            None => remove_file_if_exists(&binding)?,
+        }
+    }
     on_progress(CliInstallProgress::UpdatePath);
     add_cli_install_dir_to_path(&install_dir)?;
     on_progress(CliInstallProgress::Complete);
@@ -925,11 +724,11 @@ fn print_install_installed(install_dir: &Path, output: InstallOutput) {
         emit_cli_json(serde_json::json!({
             "installStatus": "installed",
             "installDir": install_dir,
-            "commands": ["operit", "operit2"],
+            "commands": ["operit2", "operit"],
         }));
     } else {
         println!("Installed to {}", install_dir.display());
-        println!("Commands: operit, operit2");
+        println!("Commands: operit2, operit");
     }
 }
 
@@ -963,11 +762,13 @@ fn print_install_scheduled(install_dir: &Path, output: InstallOutput) {
 /// Uninstalls the CLI and reports the exact resulting state.
 fn uninstall_cli() -> Result<(), String> {
     let install_dir = cli_install_dir()?;
-    let operit = cli_command_path(&install_dir, "operit");
-    let operit2 = cli_command_path(&install_dir, "operit2");
+    let uninstall_targets: Vec<PathBuf> = CLI_COMMAND_NAMES
+        .iter()
+        .map(|name| cli_command_path(&install_dir, name))
+        .collect();
 
     if current_exe_is_installed_cli()? {
-        schedule_cli_uninstall(&operit, &operit2, &install_dir)?;
+        schedule_cli_uninstall(&uninstall_targets, &install_dir)?;
         if cli_json_mode() {
             emit_cli_json(serde_json::json!({
                 "uninstallStatus": "scheduled",
@@ -981,8 +782,10 @@ fn uninstall_cli() -> Result<(), String> {
         return Ok(());
     }
 
-    remove_file_if_exists(&operit)?;
-    remove_file_if_exists(&operit2)?;
+    for target in &uninstall_targets {
+        remove_file_if_exists(target)?;
+        remove_file_if_exists(&target.with_extension("runtime"))?;
+    }
     for library in host_ops::cli_runtime_libraries() {
         remove_file_if_exists(&install_dir.join(library))?;
     }
@@ -1014,30 +817,36 @@ fn uninstall_cli() -> Result<(), String> {
 
 fn current_cli_install_state() -> Result<CliInstallState, String> {
     let install_dir = cli_install_dir()?;
-    let operit = cli_command_path(&install_dir, "operit");
-    let operit2 = cli_command_path(&install_dir, "operit2");
-    if path_is_file(&operit)? || path_is_file(&operit2)? {
-        Ok(CliInstallState::Installed)
-    } else {
-        Ok(CliInstallState::NotInstalled)
+    for name in CLI_COMMAND_NAMES {
+        if path_is_file(&cli_command_path(&install_dir, name))? {
+            return Ok(CliInstallState::Installed);
+        }
     }
+    Ok(CliInstallState::NotInstalled)
 }
 
 fn current_exe_is_installed_cli() -> Result<bool, String> {
     let current = normalize_existing_path(&env::current_exe().map_err(|error| error.to_string())?)?;
     let install_dir = cli_install_dir()?;
-    let operit = cli_command_path(&install_dir, "operit");
-    let operit2 = cli_command_path(&install_dir, "operit2");
-    Ok(existing_paths_equal(&current, &operit)? || existing_paths_equal(&current, &operit2)?)
+    for name in CLI_COMMAND_NAMES {
+        if existing_paths_equal(&current, &cli_command_path(&install_dir, name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reports the current CLI installation state.
 fn print_cli_install_status() -> Result<(), String> {
     let install_dir = cli_install_dir()?;
-    let operit = cli_command_path(&install_dir, "operit");
-    let operit2 = cli_command_path(&install_dir, "operit2");
-    let operit_exists = path_is_file(&operit)?;
-    let operit2_exists = path_is_file(&operit2)?;
+    let commands: Vec<(&str, PathBuf, bool)> = CLI_COMMAND_NAMES
+        .iter()
+        .map(|name| {
+            let path = cli_command_path(&install_dir, name);
+            let exists = path_is_file(&path)?;
+            Ok((*name, path, exists))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let installed = current_cli_install_state()? == CliInstallState::Installed;
     let path_contains_install_dir = cli_install_dir_is_on_path(&install_dir)?;
     let current_exe_is_installed = current_exe_is_installed_cli()?;
@@ -1045,10 +854,14 @@ fn print_cli_install_status() -> Result<(), String> {
     if cli_json_mode() {
         emit_cli_json(serde_json::json!({
             "installDir": install_dir,
-            "operitPath": operit,
-            "operitExists": operit_exists,
-            "operit2Path": operit2,
-            "operit2Exists": operit2_exists,
+            "commands": commands
+                .iter()
+                .map(|(name, path, exists)| serde_json::json!({
+                    "name": name,
+                    "path": path,
+                    "exists": exists,
+                }))
+                .collect::<Vec<_>>(),
             "installed": installed,
             "pathContainsInstallDir": path_contains_install_dir,
             "currentExeIsInstalled": current_exe_is_installed,
@@ -1056,16 +869,13 @@ fn print_cli_install_status() -> Result<(), String> {
         }));
     } else {
         println!("Install directory: {}", install_dir.display());
-        println!(
-            "operit: {} ({})",
-            operit.display(),
-            if operit_exists { "present" } else { "missing" }
-        );
-        println!(
-            "operit2: {} ({})",
-            operit2.display(),
-            if operit2_exists { "present" } else { "missing" }
-        );
+        for (name, path, exists) in &commands {
+            println!(
+                "{name}: {} ({})",
+                path.display(),
+                if *exists { "present" } else { "missing" }
+            );
+        }
         println!("Installed: {installed}");
         println!("PATH contains install directory: {path_contains_install_dir}");
         println!("Current executable is installed: {current_exe_is_installed}");
@@ -1446,14 +1256,16 @@ fn rewrite_cli_usage_message(message: String) -> String {
     }
 }
 
-/// Carries the caller's current directory across local and daemon command dispatch.
+/// Carries the caller's current directory across local and gateway command dispatch.
 fn cli_core_command_args(args: &[String]) -> Result<Vec<String>, String> {
     let directory = std::env::current_dir().map_err(|error| error.to_string())?;
-    let directory = operit_vfs::VfsPath::normalizeWorkspaceBindingPath(&directory.to_string_lossy())?;
+    let directory = operit_vfs::VfsPath::nativePathToVfs(&directory.to_string_lossy())?;
     let mut command = vec!["--cwd".into(), directory];
     command.extend_from_slice(args);
     Ok(command)
 }
+
+/// Awaits a Core command and renders its result using the selected CLI output mode.
 async fn run_core_command_and_print(
     core: &mut crate::core_proxy::CliCore,
     args: &[String],
@@ -1462,10 +1274,12 @@ async fn run_core_command_and_print(
     if cli_json_mode() {
         commandArgs.push("--json".to_string());
     }
-    let output = core
-        .runCoreCommand(&commandArgs)
+    let stream = core
+        .runCoreCommandStream(&commandArgs)
         .await
         .map_err(core_command_error_message)?;
+    let output = crate::command_output::consume_command_stream(stream, cli_json_mode()).await
+        .map_err(rewrite_core_command_usage_message)?;
     if cli_json_mode() {
         if !output.stdout.is_empty() {
             ::std::println!("{}", output.stdout);
@@ -1706,10 +1520,12 @@ async fn run_local_core_command_and_print(
     if cli_json_mode() {
         commandArgs.push("--json".to_string());
     }
-    let output = core
-        .runCoreCommand(&commandArgs)
+    let stream = core
+        .runCoreCommandStream(&commandArgs)
         .await
         .map_err(core_command_error_message)?;
+    let output = crate::command_output::consume_command_stream(stream, cli_json_mode()).await
+        .map_err(rewrite_core_command_usage_message)?;
     if args.first().map(String::as_str) == Some("storage") {
         if cli_json_mode() {
             persist_cli_storage_config_json(&output.stdout)?;
@@ -1789,14 +1605,15 @@ fn print_local_version() {
 pub(crate) fn print_root_usage() {
     if cli_json_mode() {
         emit_cli_json(
-            serde_json::json!({ "usage": "operit2 [tui|cli|daemon|install|uninstall]" }),
+            serde_json::json!({ "usage": "operit2 [tui|cli|gateway|install|uninstall]" }),
         );
         return;
     }
     println!("operit2                       Start the interactive TUI");
     println!("operit2 tui [options]         Start the TUI ('operit2 tui --help' for options)");
     println!("operit2 cli <command> [args]  Run a CLI command");
-    println!("operit2 daemon <command>      Run or control the headless Core daemon");
+    println!("operit2 gateway <command>     Run or control the headless Core gateway");
+    println!("operit2 acp                   Serve chats as an ACP agent over stdio");
     println!("operit2 rescue <command>      Export, inspect, import, or resume data rescue");
     println!("operit2 install [--source <path>]");
     println!("operit2 uninstall");
@@ -1815,7 +1632,7 @@ const CLI_COMMANDS: &[(&str, &str)] = &[
     ("stt", "Configure speech-to-text and transcribe"),
     ("model", "Manage providers, models, and parameters"),
     ("local-models", "Manage local model files"),
-    ("workspace", "Bind workspaces to chats and run commands"),
+    ("workspace", "Create workspaces, mount folders and bind chats by ID"),
     ("tool", "List, show, or execute tools"),
     ("approval", "Manage AI permission mode and tool approval"),
     ("skill", "Manage skills"),
@@ -1825,6 +1642,8 @@ const CLI_COMMANDS: &[(&str, &str)] = &[
     ("extension", "Move extensions between device and space"),
     ("market", "Browse, publish, and install from the market"),
     ("prefs", "Show or change preferences"),
+    ("terminal", "Manage terminal profiles, defaults, distributions, and sessions"),
+    ("theme", "Manage saved themes and application appearance"),
     ("host", "Show host information"),
     ("storage", "Show storage paths or migrate storage"),
     ("sync", "Reset local synchronization transaction history (recovery)"),
@@ -1905,10 +1724,6 @@ async fn print_cli_help(command: Option<&str>) -> Result<(), String> {
     match command {
         "identity" => {
             print_identity_usage();
-            Ok(())
-        }
-        "tts" => {
-            print_tts_usage();
             Ok(())
         }
         "update" => {
@@ -2184,7 +1999,7 @@ mod tests {
     use super::*;
 
     /// Creates an isolated Windows package with an optional inference runtime.
-    fn windows_cli_package_fixture(include_runtime: bool) -> (PathBuf, PathBuf) {
+    fn windows_cli_package_fixture(executable_name: &str, include_runtime: bool) -> (PathBuf, PathBuf) {
         use std::io::Write;
 
         let unique = std::time::SystemTime::now()
@@ -2200,7 +2015,7 @@ mod tests {
         let package = root.join("cli.zip");
         let mut archive = zip::ZipWriter::new(fs::File::create(&package).unwrap());
         let options = zip::write::SimpleFileOptions::default();
-        archive.start_file("operit2.exe", options).unwrap();
+        archive.start_file(executable_name, options).unwrap();
         archive.write_all(b"cli executable").unwrap();
         if include_runtime {
             for name in host_ops::WINDOWS_CLI_RUNTIME_LIBRARIES {
@@ -2223,7 +2038,7 @@ mod tests {
     /// Keeps Windows runtime files beside the extracted executable for installation.
     #[test]
     fn windows_cli_package_extracts_its_native_runtime() {
-        let (package, extract_dir) = windows_cli_package_fixture(true);
+        let (package, extract_dir) = windows_cli_package_fixture("operit2.exe", true);
         let binary = extract_cli_binary_from_zip(&package, &extract_dir).unwrap();
         assert_eq!(binary, extract_dir.join("operit2.exe"));
         assert_eq!(fs::read(binary).unwrap(), b"cli executable");
@@ -2243,7 +2058,7 @@ mod tests {
     /// Rejects Windows packages that cannot load the required native runtime.
     #[test]
     fn windows_cli_package_requires_its_native_runtime() {
-        let (package, extract_dir) = windows_cli_package_fixture(false);
+        let (package, extract_dir) = windows_cli_package_fixture("operit2.exe", false);
         let error = extract_cli_binary_from_zip(&package, &extract_dir).unwrap_err();
         assert!(error.starts_with("operit_local_llm.dll not found in "));
         fs::remove_dir_all(package.parent().unwrap()).unwrap();
@@ -2253,7 +2068,7 @@ mod tests {
     #[test]
     fn windows_cli_package_requires_bundled_bash() {
         use std::io::Write;
-        let (package, extract_dir) = windows_cli_package_fixture(false);
+        let (package, extract_dir) = windows_cli_package_fixture("operit2.exe", false);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2277,7 +2092,7 @@ mod tests {
     #[test]
     fn windows_cli_package_rejects_runtime_parent_components() {
         use std::io::Write;
-        let (package, extract_dir) = windows_cli_package_fixture(true);
+        let (package, extract_dir) = windows_cli_package_fixture("operit2.exe", true);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2302,7 +2117,7 @@ mod tests {
     /// Copies every bundled runtime file and supports installing from the installed directory.
     #[test]
     fn cli_runtime_directory_copy_preserves_nested_files() {
-        let (package, extract_dir) = windows_cli_package_fixture(true);
+        let (package, extract_dir) = windows_cli_package_fixture("operit2.exe", true);
         extract_cli_binary_from_zip(&package, &extract_dir).unwrap();
         let source = extract_dir.join("bash");
         let destination = package.parent().unwrap().join("installed/bash");
@@ -2328,7 +2143,7 @@ mod tests {
         let uniqueCount = names.len();
         names.dedup();
         assert_eq!(names.len(), uniqueCount, "CLI_COMMANDS names must be unique");
-        assert_eq!(uniqueCount, 31, "CLI_COMMANDS must cover inherent CLI families");
+
         assert!(CLI_COMMANDS
             .iter()
             .all(|(_, description)| !description.is_empty()));

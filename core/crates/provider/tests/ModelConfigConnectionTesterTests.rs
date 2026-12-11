@@ -1,12 +1,12 @@
 use super::ModelConfigConnectionTester;
 use crate::chat::llmprovider::AIService::{response_stream_from_chunks, AiServiceError, AIService, SendMessageRequest};
-use operit_util::stream::RevisableTextStream::{
-    empty_revisable_event_channel, with_event_channel_and_failure, TerminalFailureState,
-};
+use operit_model::AiResponseStream::{AiResponseEvent, AiResponseStream, ColdAiResponseStream, TerminalFailureState};
 use operit_util::stream::Stream::FnStream;
 use operit_model::ModelConfigData::{ApiProviderType, ModelCapabilities};
 use operit_model::ModelParameter::{ModelParameter, ParameterValueType};
+use operit_model::PromptTurn::PromptTurnKind;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// Records actual probe requests and rejects a response mode the gateway does not support.
@@ -18,15 +18,17 @@ struct ModeCheckingService {
 #[async_trait::async_trait]
 impl AIService for ModeCheckingService {
     /// Models a gateway that accepts only the selected streaming or buffered response mode.
-    async fn send_message(
+    async fn send_provider_message(
         &mut self,
         request: SendMessageRequest,
-    ) -> Result<Box<dyn operit_util::stream::RevisableTextStream::RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         self.requests.lock().unwrap().push(request.stream);
         if request.stream != self.expected_stream {
             return Err(AiServiceError::RequestFailed("HTTP 503: unsupported response mode".into()));
         }
-        Ok(response_stream_from_chunks(vec!["OK".into()]))
+        if !request.available_tools.is_empty() && request.chat_history.last().unwrap().kind == PromptTurnKind::USER {
+            Ok(crate::chat::llmprovider::AIService::response_stream_from_events(vec![echo_call("echo", json!({"text":"ping"}))]))
+        } else { Ok(response_stream_from_chunks(vec!["OK".into()])) }
     }
 }
 
@@ -53,7 +55,84 @@ async fn connection_probe_honors_selected_mode_for_all_capabilities() {
         ).await;
         assert_eq!(items.len(), 5);
         assert!(items.iter().all(|item| item.success), "probe failures: {items:?}");
-        assert_eq!(*requests.lock().unwrap(), vec![stream; 5]);
+        assert_eq!(*requests.lock().unwrap(), vec![stream; 6]);
+    }
+}
+
+/// Captures probe history and returns scripted provider responses without a network dependency.
+struct ToolProbeService {
+    requests: Arc<Mutex<Vec<SendMessageRequest>>>,
+    responses: VecDeque<Result<Vec<AiResponseEvent>, AiServiceError>>,
+}
+
+#[async_trait::async_trait]
+impl AIService for ToolProbeService {
+    /// Records each request before delivering the next response or transport failure.
+    async fn send_provider_message(
+        &mut self,
+        request: SendMessageRequest,
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
+        self.requests.lock().unwrap().push(request);
+        self.responses.pop_front().expect("unexpected probe request").map(crate::chat::llmprovider::AIService::response_stream_from_events)
+    }
+}
+
+/// Creates a native tool fixture with explicit typed arguments.
+fn echo_call(name: &str, arguments: serde_json::Value) -> AiResponseEvent {
+    crate::chat::llmprovider::ProviderResponse::native_tool_call("echo-id", name, arguments).unwrap()
+}
+
+/// Retains signed provider metadata and exact result identities in both transport modes.
+#[tokio::test]
+async fn tool_probe_replays_real_signed_response_before_sending_result() {
+    let mut call = match echo_call("echo", json!({"text":"ping"})) { AiResponseEvent::Part(part) => part, _ => unreachable!() };
+    call.providerData.geminiThoughtSignature = Some("opaque-signature".into());
+    for stream in [true, false] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut service: Box<dyn AIService> = Box::new(ToolProbeService { requests: requests.clone(), responses: VecDeque::from([Ok(vec![AiResponseEvent::Part(call.clone())]), Ok(vec![AiResponseEvent::text("ping")])]) });
+        ModelConfigConnectionTester::testToolCall(&mut service, &[], stream).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let history = &requests[1].chat_history;
+        let call = history[2].parts.iter().find(|part| part.toolName.as_deref() == Some("echo")).unwrap();
+        assert_eq!(call.providerData.geminiThoughtSignature.as_deref(), Some("opaque-signature"));
+        assert_eq!(history[3].parts[0].toolCallId, call.toolCallId);
+        assert_eq!(history[3].parts[0].content, "ping");
+        assert!(requests.iter().all(|request| request.stream == stream && !request.enable_retry));
+    }
+}
+
+/// Rejects missing, unexpected, malformed and repeated semantic calls before continuation.
+#[tokio::test]
+async fn tool_probe_rejects_invalid_calls_before_continuation() {
+    for response in [vec![AiResponseEvent::text("I cannot call tools.")], vec![echo_call("other", json!({"text":"ping"}))], vec![echo_call("echo", json!({"text":"wrong"}))], vec![echo_call("echo", json!({}))], vec![echo_call("echo", json!({"text":"ping"})), crate::chat::llmprovider::ProviderResponse::native_tool_call("second", "echo", json!({"text":"ping"})).unwrap()]] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut service: Box<dyn AIService> = Box::new(ToolProbeService { requests: requests.clone(), responses: VecDeque::from([Ok(response)]) });
+        assert!(ModelConfigConnectionTester::testToolCall(&mut service, &[], false).await.is_err());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+}
+
+/// Reports failures from either request rather than accepting an incomplete tool round trip.
+#[tokio::test]
+async fn tool_probe_propagates_errors_from_both_requests() {
+    for fail_first in [true, false] {
+        let error = AiServiceError::RequestFailed("probe failed".into());
+        let mut responses = VecDeque::new();
+        if !fail_first {
+            responses.push_back(Ok(vec![echo_call("echo", json!({"text":"ping"}))]));
+        }
+        responses.push_back(Err(error.clone()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut service: Box<dyn AIService> = Box::new(ToolProbeService {
+            requests: requests.clone(),
+            responses,
+        });
+        assert_eq!(
+            ModelConfigConnectionTester::testToolCall(&mut service, &[], true).await,
+            Err(error.to_string()),
+        );
+        assert_eq!(requests.lock().unwrap().len(), if fail_first { 1 } else { 2 });
     }
 }
 
@@ -121,7 +200,7 @@ fn responses_connection_probe_serializes_its_output_budget() {
 
     let provider = OpenAIProvider::new(
         "https://example.test/v1".to_string(),
-        String::new(),
+        String::new().into(),
         "test-model".to_string(),
         "OPENAI".to_string(),
         Vec::new(),
@@ -155,32 +234,24 @@ async fn connection_probe_rejects_failure_reported_during_collection() {
     for chunks in [Vec::new(), vec!["unfinished answer".to_string()]] {
         let failure = TerminalFailureState::new();
         let producer_failure = failure.clone();
-        let event_channel = empty_revisable_event_channel();
-        let producer_events = event_channel.clone();
         let error = AiServiceError::ConnectionFailed("transport closed".to_string());
         let producer_error = error.to_string();
         let stream = FnStream::new(move |emit| {
             let chunks = chunks.clone();
             let failure = producer_failure.clone();
-            let events = producer_events.clone();
             let error = producer_error.clone();
             Box::pin(async move {
                 for chunk in chunks {
-                    emit(chunk);
+                    emit(AiResponseEvent::text(chunk));
                 }
                 failure.set(error);
-                events.close();
             })
         });
-        let response = Box::new(with_event_channel_and_failure(
-            stream,
-            event_channel,
-            failure,
-        ));
+        let response = Box::new(ColdAiResponseStream::new(stream, failure));
 
         assert_eq!(
             ModelConfigConnectionTester::verifyTestResponse(response).await,
-            Err(AiServiceError::RequestFailed(error.to_string()).to_string()),
+            Err(error.to_string()),
         );
     }
 }
@@ -189,10 +260,8 @@ async fn connection_probe_rejects_failure_reported_during_collection() {
 #[tokio::test]
 async fn connection_probe_accepts_successful_completion() {
     for chunks in [Vec::new(), vec!["answer".to_string()]] {
-        assert_eq!(
-            ModelConfigConnectionTester::verifyTestResponse(response_stream_from_chunks(chunks))
-                .await,
-            Ok(()),
-        );
+        let expected = chunks.concat();
+        let parts = ModelConfigConnectionTester::verifyTestResponse(response_stream_from_chunks(chunks)).await.unwrap();
+        assert_eq!(operit_model::MessagePartCodec::MessagePartCodec::visibleText(&parts), expected);
     }
 }

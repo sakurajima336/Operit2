@@ -3,6 +3,12 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart'
+    show
+        OperitFontWeight,
+        resolveThemeBubbleMaxWidth,
+        themeBubbleAvatarGap,
+        themeBubbleAvatarSize;
 
 import '../../../../../../core/runtime/RuntimeBootstrapManager.dart';
 import '../../../../../../data/preferences/UserPreferencesManager.dart';
@@ -14,6 +20,7 @@ import '../../attachments/ChatMessageImageAttachments.dart';
 import '../../../viewmodel/ChatViewModel.dart';
 import 'BubbleSurface.dart';
 import '../common/HiddenUserMessagePlaceholder.dart';
+import '../common/UserMessageText.dart';
 
 export '../../attachments/ChatMessageImageAttachments.dart'
     show AttachmentData, ChatMessageAttachments, ChatMessageImageAttachments;
@@ -24,11 +31,11 @@ class BubbleUserMessageComposable extends StatefulWidget {
     required this.message,
     required this.backgroundColor,
     required this.textColor,
-    this.transparentSurface = false,
+    this.surfaceStyle = ThemeSurfaceStyle.normal,
     this.bubbleImageStyle,
     this.bubbleRoundedCornersEnabled = true,
-    this.bubbleContentPaddingLeft = 12,
-    this.bubbleContentPaddingRight = 12,
+    this.bubbleContentPaddingLeft = 8,
+    this.bubbleContentPaddingRight = 8,
     this.proxyAvatarImagePath,
     this.enableDialogs = true,
   });
@@ -36,7 +43,7 @@ class BubbleUserMessageComposable extends StatefulWidget {
   final ChatUiMessage message;
   final Color backgroundColor;
   final Color textColor;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final BubbleImageStyle? bubbleImageStyle;
   final bool bubbleRoundedCornersEnabled;
   final double bubbleContentPaddingLeft;
@@ -139,7 +146,8 @@ class _BubbleUserMessageComposableState
                 backgroundColor: backgroundColor,
                 textColor: textColor,
                 imageStyle: effectiveBubbleImageStyle,
-                transparentSurface: widget.transparentSurface,
+
+                surfaceStyle: widget.surfaceStyle,
                 contentPadding: contentPadding,
                 textContent: parseResult.processedText,
               )
@@ -160,7 +168,8 @@ class _BubbleUserMessageComposableState
                 backgroundColor: backgroundColor,
                 textColor: textColor,
                 imageStyle: effectiveBubbleImageStyle,
-                transparentSurface: widget.transparentSurface,
+
+                surfaceStyle: widget.surfaceStyle,
                 contentPadding: contentPadding,
                 textContent: parseResult.processedText,
               ),
@@ -180,7 +189,7 @@ class _UserBubbleWithAttachments extends StatefulWidget {
     required this.textColor,
     required this.bubbleShape,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.textContent,
   });
@@ -192,7 +201,7 @@ class _UserBubbleWithAttachments extends StatefulWidget {
   final Color textColor;
   final BorderRadius bubbleShape;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final String textContent;
 
@@ -298,11 +307,13 @@ class _UserBubbleWithAttachmentsState
             child: Container(
               key: _bubbleKey,
               child: _UserBubbleBody(
+                selectable: widget.enableDialogs,
                 backgroundColor: widget.backgroundColor,
                 textColor: widget.textColor,
                 bubbleShape: widget.bubbleShape,
                 imageStyle: widget.imageStyle,
-                transparentSurface: widget.transparentSurface,
+
+                surfaceStyle: widget.surfaceStyle,
                 contentPadding: widget.contentPadding,
                 textContent: widget.textContent,
               ),
@@ -311,11 +322,20 @@ class _UserBubbleWithAttachmentsState
         if (widget.parseResult.attachments.any(
           (attachment) => attachment.isInlineContext,
         ))
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: ChatMessageContextMetadata(
-              attachments: widget.parseResult.attachments,
-              enableDialogs: widget.enableDialogs,
+          SizedBox(
+            width: math.min(
+              effectiveBubbleWidth ?? widget.maxBubbleWidth,
+              widget.maxBubbleWidth,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: ChatMessageContextMetadata(
+                  attachments: widget.parseResult.attachments,
+                  enableDialogs: widget.enableDialogs,
+                ),
+              ),
             ),
           ),
       ],
@@ -338,7 +358,7 @@ class _WideUserBubbleLayout extends StatelessWidget {
     required this.backgroundColor,
     required this.textColor,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.textContent,
   });
@@ -356,7 +376,7 @@ class _WideUserBubbleLayout extends StatelessWidget {
   final Color backgroundColor;
   final Color textColor;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final String textContent;
 
@@ -380,7 +400,7 @@ class _WideUserBubbleLayout extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
+                        fontWeight: OperitFontWeight.bold,
                         color: isProxySender
                             ? Theme.of(context).colorScheme.primary
                             : Theme.of(context).colorScheme.onSurface,
@@ -388,7 +408,7 @@ class _WideUserBubbleLayout extends StatelessWidget {
                     ),
                   ),
                 if (shouldShowAvatar && shouldShowResolvedName)
-                  const SizedBox(width: 8),
+                  const SizedBox(width: themeBubbleAvatarGap),
                 if (shouldShowAvatar)
                   _MessageAvatar(
                     imagePath: avatarImagePath,
@@ -402,7 +422,10 @@ class _WideUserBubbleLayout extends StatelessWidget {
           ],
           LayoutBuilder(
             builder: (context, constraints) {
-              final maxBubbleWidth = constraints.maxWidth;
+              final maxBubbleWidth = resolveThemeBubbleMaxWidth(
+                constraints.maxWidth,
+                wideLayout: true,
+              );
               return Align(
                 alignment: Alignment.centerRight,
                 child: _UserBubbleWithAttachments(
@@ -413,7 +436,8 @@ class _WideUserBubbleLayout extends StatelessWidget {
                   textColor: textColor,
                   bubbleShape: bubbleShape,
                   imageStyle: imageStyle,
-                  transparentSurface: transparentSurface,
+
+                  surfaceStyle: surfaceStyle,
                   contentPadding: contentPadding,
                   textContent: textContent,
                 ),
@@ -441,7 +465,7 @@ class _NormalUserBubbleLayout extends StatelessWidget {
     required this.backgroundColor,
     required this.textColor,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.textContent,
   });
@@ -459,7 +483,7 @@ class _NormalUserBubbleLayout extends StatelessWidget {
   final Color backgroundColor;
   final Color textColor;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final String textContent;
 
@@ -473,10 +497,7 @@ class _NormalUserBubbleLayout extends StatelessWidget {
         children: <Widget>[
           Expanded(
             child: Padding(
-              padding: EdgeInsets.only(
-                left: 32,
-                right: shouldShowAvatar ? 0 : 8,
-              ),
+              padding: EdgeInsets.zero,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: <Widget>[
@@ -496,7 +517,10 @@ class _NormalUserBubbleLayout extends StatelessWidget {
                     ),
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      final maxBubbleWidth = constraints.maxWidth * 0.85;
+                      final maxBubbleWidth = resolveThemeBubbleMaxWidth(
+                        constraints.maxWidth,
+                        wideLayout: false,
+                      );
                       return Align(
                         alignment: Alignment.centerRight,
                         child: _UserBubbleWithAttachments(
@@ -507,7 +531,8 @@ class _NormalUserBubbleLayout extends StatelessWidget {
                           textColor: textColor,
                           bubbleShape: bubbleShape,
                           imageStyle: imageStyle,
-                          transparentSurface: transparentSurface,
+
+                          surfaceStyle: surfaceStyle,
                           contentPadding: contentPadding,
                           textContent: textContent,
                         ),
@@ -519,7 +544,7 @@ class _NormalUserBubbleLayout extends StatelessWidget {
             ),
           ),
           if (shouldShowAvatar) ...<Widget>[
-            const SizedBox(width: 8),
+            const SizedBox(width: themeBubbleAvatarGap),
             _MessageAvatar(
               imagePath: avatarImagePath,
               isProxySender: isProxySender,
@@ -534,35 +559,41 @@ class _NormalUserBubbleLayout extends StatelessWidget {
 }
 
 class _UserBubbleBody extends StatelessWidget {
+  /// Creates the text surface used by both bubble layouts.
   const _UserBubbleBody({
+    required this.selectable,
     required this.backgroundColor,
     required this.textColor,
     required this.bubbleShape,
     required this.imageStyle,
-    required this.transparentSurface,
+    required this.surfaceStyle,
     required this.contentPadding,
     required this.textContent,
   });
 
+  final bool selectable;
   final Color backgroundColor;
   final Color textColor;
   final BorderRadius bubbleShape;
   final BubbleImageStyle? imageStyle;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle surfaceStyle;
   final EdgeInsets contentPadding;
   final String textContent;
 
+  /// Paints the message body inside the configured bubble surface.
   @override
   Widget build(BuildContext context) {
     return BubbleSurface(
       color: backgroundColor,
       borderRadius: bubbleShape,
       imageStyle: imageStyle,
-      transparentSurface: transparentSurface,
+
+      surfaceStyle: surfaceStyle,
       child: Padding(
         padding: contentPadding,
-        child: SelectableText(
+        child: UserMessageText(
           textContent,
+          selectable: selectable,
           style: Theme.of(
             context,
           ).textTheme.bodyMedium?.copyWith(color: textColor),
@@ -599,8 +630,8 @@ class _MessageAvatar extends StatelessWidget {
         ? colorScheme.onSecondaryContainer
         : colorScheme.onPrimaryContainer;
     return Container(
-      width: 32,
-      height: 32,
+      width: themeBubbleAvatarSize,
+      height: themeBubbleAvatarSize,
       decoration: BoxDecoration(
         color: backgroundColor,
         shape: square ? BoxShape.rectangle : BoxShape.circle,
@@ -692,19 +723,9 @@ MessageParseResult _buildMessageParseResult({
     final link = i < linkCount ? imageLinks[i] : null;
     final raw = i < rawCount ? rawImageAttachments[i] : null;
 
-    if (link != null && raw != null) {
-      imageAttachments.add(
-        AttachmentData(
-          id: link.id,
-          filename: raw.filename,
-          type: raw.type,
-          size: raw.size,
-          content: raw.content,
-          mediaPoolType: 'image',
-          path: raw.path,
-          nodeId: raw.nodeId,
-        ),
-      );
+    if (raw != null) {
+      // Sent attachments retain their file identity across media pool eviction.
+      imageAttachments.add(raw);
     } else if (link != null) {
       imageAttachments.add(
         AttachmentData(
@@ -714,8 +735,6 @@ MessageParseResult _buildMessageParseResult({
           mediaPoolType: 'image',
         ),
       );
-    } else if (raw != null) {
-      imageAttachments.add(raw);
     }
   }
 

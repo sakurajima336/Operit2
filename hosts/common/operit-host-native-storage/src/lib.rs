@@ -1,4 +1,5 @@
 mod secrets;
+pub mod snapshot_policy;
 pub use secrets::NativeFileSecretStore;
 
 use std::collections::{BTreeSet, HashMap};
@@ -32,7 +33,7 @@ struct NativeRuntimeStorageWriteSession {
 
 impl NativeRuntimeStorageWriteSession {
     /// Closes and atomically renames one staged runtime storage file.
-    fn commitInternal(&mut self, sync: bool) -> HostResult<()> {
+    fn commitInternal(&mut self, sync: bool, syncDirectory: bool) -> HostResult<()> {
         let file = self
             .file
             .take()
@@ -41,7 +42,7 @@ impl NativeRuntimeStorageWriteSession {
             file.sync_all()?;
         }
         drop(file);
-        publishStagedFile(&self.temporaryPath, &self.targetPath, sync)?;
+        publishStagedFile(&self.temporaryPath, &self.targetPath, syncDirectory)?;
         Ok(())
     }
 }
@@ -69,12 +70,17 @@ impl RuntimeStorageWriteSession for NativeRuntimeStorageWriteSession {
 
     /// Flushes the staged file and atomically publishes it at the requested path.
     fn commit(mut self: Box<Self>) -> HostResult<()> {
-        self.commitInternal(true)
+        self.commitInternal(true, true)
+    }
+
+    /// Keeps staged contents durable while allowing one directory flush per batch.
+    fn commitFile(mut self: Box<Self>) -> HostResult<()> {
+        self.commitInternal(true, false)
     }
 
     /// Atomically publishes the staged file without forcing a device flush.
     fn commitFast(mut self: Box<Self>) -> HostResult<()> {
-        self.commitInternal(false)
+        self.commitInternal(false, false)
     }
 
     /// Removes the private staging file without modifying the published target.
@@ -555,10 +561,10 @@ impl NativeRuntimeStorageHost {
             let mut current = root.to_path_buf();
             for segment in segments.iter().skip(1) {
                 current.push(segment);
-                match fs::symlink_metadata(&current) {
-                    Ok(metadata) if isStorageLink(&metadata) =>
+                match storagePathKind(&current) {
+                    Ok(StoragePathKind::Link) =>
                         return Err(HostError::new("Workspace storage does not follow links")),
-                    Ok(metadata) if !metadata.is_dir() && !metadata.is_file() =>
+                    Ok(StoragePathKind::Other) =>
                         return Err(HostError::new("Workspace storage requires a regular file or directory")),
                     Ok(_) => {},
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -567,23 +573,6 @@ impl NativeRuntimeStorageHost {
             }
         }
         Ok(resolved)
-    }
-
-    fn storagePathForPhysical(&self, path: &Path) -> HostResult<String> {
-        if let Ok(relative) = path.strip_prefix(&self.runtimeRoot) {
-            return Ok(prefixedPath("runtime", relative));
-        }
-        if let Ok(relative) = path.strip_prefix(&self.workspaceRoot) {
-            return Ok(prefixedPath("workspaces", relative));
-        }
-        let secureRoot = legacySecurePath(&self.runtimeRoot, &[])?;
-        if let Ok(relative) = path.strip_prefix(&secureRoot) {
-            return Ok(prefixedPath("secure", relative));
-        }
-        Err(HostError::new(format!(
-            "Physical path is outside configured runtime and workspace roots: {}",
-            path.display()
-        )))
     }
 
     /// Opens a staging writer, optionally retaining identity-private catalog permissions.
@@ -636,6 +625,12 @@ impl RuntimeStorageWriteHost for NativeRuntimeStorageHost {
 }
 
 impl RuntimeStorageHost for NativeRuntimeStorageHost {
+    /// Keeps native execution payloads and launch paths out of portable application data.
+    fn isSnapshotExcludedPath(&self, path: &str) -> bool {
+        Path::new(path).strip_prefix("runtime")
+            .is_ok_and(snapshot_policy::is_host_private_runtime_path)
+    }
+
     fn openWriteSession(&self, path: &str) -> HostResult<Option<Box<dyn operit_host_contract::RuntimeStorageWriteSession>>> {
         Ok(Some(self.createWriteSessionInternal(path, false)?))
     }
@@ -713,9 +708,25 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
     }
 
     fn flushFile(&self, path: &str) -> HostResult<()> {
-        let path = self.resolveFile(path)?;
-        fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
-        syncParentDirectory(&path)
+        self.flushFiles(&[path])
+    }
+
+    fn flushFiles(&self, paths: &[&str]) -> HostResult<()> {
+        for path in paths {
+            fs::OpenOptions::new().write(true).open(self.resolveFile(path)?)?.sync_all()?;
+        }
+        self.flushDirectories(paths)
+    }
+
+    fn flushDirectories(&self, paths: &[&str]) -> HostResult<()> {
+        let mut parents = BTreeSet::new();
+        for path in paths {
+            let path = self.resolveFile(path)?;
+            if let Some(parent) = path.parent() { parents.insert(parent.to_path_buf()); }
+        }
+        #[cfg(unix)]
+        for parent in parents { fs::File::open(parent)?.sync_all()?; }
+        Ok(())
     }
 
     fn delete(&self, path: &str, recursive: bool) -> HostResult<()> {
@@ -737,22 +748,13 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
 
     fn exists(&self, path: &str) -> HostResult<bool> {
         let resolved = self.resolve(path)?;
-        if self.managedRoot(path)?.is_some() {
-            // A dangling link is still an occupied destination, never a new writable file.
-            return match fs::symlink_metadata(&resolved) {
-                Ok(_) => Ok(true),
-                // A former descendant also ceases to exist when its parent
-                // directory has been replaced by a regular file.
-                Err(error) if matches!(error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => Ok(false),
-                Err(error) => Err(storageIoError("Inspect storage path", &resolved, error)),
-            };
-        }
-        resolved.try_exists().map_err(|error| storageIoError("Inspect storage path", &resolved, error))
+        storageExists(&resolved, self.managedRoot(path)?.is_some())
+            .map_err(|error| storageIoError("Inspect storage path", &resolved, error))
     }
 
+    /// Lists children in the requested namespace, including overlapping physical roots.
     fn list(&self, prefix: &str) -> HostResult<Vec<RuntimeStorageEntry>> {
+        let storagePrefix = normalizeStoragePath(prefix)?.join("/");
         let directory = self.resolve(prefix)?;
         let mut entries = Vec::new();
         let managedRoot = self.managedRoot(prefix)?;
@@ -765,8 +767,8 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
             let mut current = root.to_path_buf();
             for component in relative.components() {
                 current.push(component);
-                match fs::symlink_metadata(&current) {
-                    Ok(metadata) if isStorageLink(&metadata) => return Ok(entries),
+                match storagePathKind(&current) {
+                    Ok(StoragePathKind::Link) => return Ok(entries),
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
                     Err(error) => return Err(storageIoError("Inspect storage directory", &current, error)),
@@ -777,40 +779,99 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
             return Ok(entries);
         }
         for entry in fs::read_dir(&directory).map_err(|error| storageIoError("List storage directory", &directory, error))? {
-            let entry = entry.map_err(|error| storageIoError("Read storage directory entry", &directory, error))?;
+            let Some(entry) = operit_host_contract::FileScan::readPath(prefix,
+                entry.map_err(|error| storageIoError("Read storage directory entry", &directory, error)))? else { continue; };
             // The atomic writer stages a private sibling until commit; a killed
             // process leaves it behind and no listing may ever publish it.
             let name = entry.file_name();
             if isPartialStagingFile(&name.to_string_lossy()) {
                 continue;
             }
-            // A POSIX backslash is a literal filename character. Shared paths reject
-            // it for Windows portability; never turn it into an invented directory.
-            if managedWorkspace && name.to_string_lossy().contains('\\') {
+            // Reserved names can fail metadata access on Windows before the scanner
+            // receives an entry. Apply the shared policy before touching that path.
+            if managedWorkspace
+                && !name.to_str().is_some_and(operit_host_contract::PortableFilePath::isPortableFileName)
+            {
                 continue;
             }
-            let metadata = if managedWorkspace {
-                let metadata = match fs::symlink_metadata(entry.path()) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(storageIoError("Inspect storage entry", &entry.path(), error)),
-                };
-                // Do not copy link targets or try reading sockets, devices and FIFOs as files.
-                if isStorageLink(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
-                    continue;
-                }
-                metadata
-            } else {
-                entry.metadata().map_err(|error| storageIoError("Inspect storage entry", &entry.path(), error))?
-            };
+            // DirEntry metadata does not follow links and reuses enumeration metadata on Windows.
+            let Some(metadata) = operit_host_contract::FileScan::readPath(&prefixedPath(&storagePrefix, Path::new(&name)),
+                entry.metadata().map_err(|error| storageIoError("Inspect storage entry", &entry.path(), error)))? else { continue; };
+            // Do not copy link targets or try reading sockets, devices and FIFOs as files.
+            if managedWorkspace && (isStorageLink(&metadata) || (!metadata.is_dir() && !metadata.is_file())) {
+                continue;
+            }
             entries.push(RuntimeStorageEntry {
-                path: self.storagePathForPhysical(&entry.path())?,
+                path: prefixedPath(&storagePrefix, Path::new(&name)),
                 isDirectory: metadata.is_dir(),
                 size: metadata.len() as i64,
             });
         }
         Ok(entries)
     }
+}
+
+enum StoragePathKind { Link, Ordinary, Other }
+
+/// Checks component type without following links or loading unused metadata.
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+fn storagePathKind(path: &Path) -> std::io::Result<StoragePathKind> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(if isStorageLink(&metadata) { StoragePathKind::Link }
+        else if metadata.is_dir() || metadata.is_file() { StoragePathKind::Ordinary }
+        else { StoragePathKind::Other })
+}
+
+/// Checks reparse and device attributes without opening each ancestor directory.
+#[cfg(windows)]
+#[allow(non_snake_case)]
+fn storagePathKind(path: &Path) -> std::io::Result<StoragePathKind> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT};
+    let attributes = storageAttributes(path)?;
+    Ok(if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 { StoragePathKind::Link }
+        else if attributes & FILE_ATTRIBUTE_DEVICE != 0 { StoragePathKind::Other }
+        else { StoragePathKind::Ordinary })
+}
+
+/// Reads Windows attributes while retaining the original operating-system error.
+#[cfg(windows)]
+#[allow(non_snake_case)]
+fn storageAttributes(path: &Path) -> std::io::Result<u32> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let wide = widePath(path.as_os_str());
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES { return Err(std::io::Error::last_os_error()); }
+    Ok(attributes)
+}
+
+/// Preserves dangling managed links as occupied destinations and reports inaccessible paths.
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+fn storageExists(path: &Path, managed: bool) -> std::io::Result<bool> {
+    if !managed { return path.try_exists(); }
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Queries attributes without opening every file; ordinary reparse points retain target semantics.
+#[cfg(windows)]
+#[allow(non_snake_case)]
+fn storageExists(path: &Path, managed: bool) -> std::io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let attributes = match storageAttributes(path) {
+        Ok(attributes) => attributes,
+        Err(error) => return match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(false),
+            std::io::ErrorKind::NotADirectory if managed => Ok(false),
+            _ => Err(error),
+        },
+    };
+    if !managed && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return path.try_exists(); }
+    Ok(true)
 }
 
 /// Detects the atomic writer's private `.{name}.{uuid}.partial` staging siblings.
@@ -1013,6 +1074,8 @@ impl RuntimeSqliteHost for NativeRuntimeStorageHost {
         }
         let connection =
             rusqlite::Connection::open(path).map_err(|error| HostError::new(error.to_string()))?;
+        // A synchronized record touches more statements than SQLite's default sixteen-entry cache.
+        connection.set_prepared_statement_cache_capacity(128);
         Ok(Box::new(RusqliteRuntimeConnection { connection }))
     }
 }
@@ -1026,7 +1089,8 @@ macro_rules! sqlite_access {
     fn execute(&mut self, sql: &str, params: Vec<SqliteValue>) -> HostResult<usize> {
         let params = params.into_iter().map(toRusqliteValue).collect::<Vec<_>>();
         self.$field
-            .execute(sql, rusqlite::params_from_iter(params))
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.execute(rusqlite::params_from_iter(params)))
             .map_err(|error| HostError::new(error.to_string()))
     }
 
@@ -1126,11 +1190,7 @@ fn visitRows(
     params: Vec<Value>,
     visitor: &mut dyn FnMut(SqliteRow) -> HostResult<()>,
 ) -> HostResult<()> {
-    let columns = statement
-        .column_names()
-        .into_iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+    let mut columns = None;
     let mut rows = statement
         .query(rusqlite::params_from_iter(params))
         .map_err(|error| HostError::new(error.to_string()))?;
@@ -1138,6 +1198,9 @@ fn visitRows(
         .next()
         .map_err(|error| HostError::new(error.to_string()))?
     {
+        // SQLite may reprepare a cached statement on its first step after a schema change.
+        let columns = columns.get_or_insert_with(|| row.as_ref().column_names()
+            .into_iter().map(ToString::to_string).collect::<Vec<_>>());
         let mut values = Vec::new();
         for index in 0..columns.len() {
             let value = row
@@ -1183,6 +1246,101 @@ mod tests {
 
     use super::{NativeArchiveStagingHost, NativeRuntimeStorageHost};
 
+    /// Cached query metadata follows SQLite's automatic reprepare after an ALTER TABLE.
+    #[test]
+    fn sqlite_cached_rows_refresh_columns_after_schema_changes() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE records(id INTEGER); INSERT INTO records VALUES(1)").unwrap();
+        let before = super::queryRowsConnection(&connection,"SELECT * FROM records",vec![]).unwrap();
+        connection.execute_batch("ALTER TABLE records ADD COLUMN value TEXT DEFAULT 'updated'").unwrap();
+        let after = super::queryRowsConnection(&connection,"SELECT * FROM records",vec![]).unwrap();
+        assert_eq!(before[0].columns.len(),1);
+        assert_eq!(after[0].columns.len(),2);
+        assert_eq!(after[0].valueNamed("value").unwrap().asString().unwrap(),"updated");
+    }
+
+    /// Listings retain the requested namespace when physical storage roots overlap.
+    #[test]
+    fn listings_preserve_namespaces_for_overlapping_roots() {
+        let root = std::env::temp_dir().join(format!("operit-storage-roots-{}", uuid::Uuid::new_v4()));
+        for (name, runtime, workspace) in [
+            ("equal", "shared", "shared"),
+            ("workspace-in-runtime", "shared", "shared/workspaces"),
+            ("runtime-in-workspace", "shared/runtime", "shared"),
+            ("secure-is-workspace", "runtime", "secure"),
+        ] {
+            let base = root.join(name);
+            let host = NativeRuntimeStorageHost::new(base.join(runtime), base.join(workspace));
+            for namespace in ["runtime", "workspaces", "secure"] {
+                host.writeBytes(&format!("{namespace}/project/{namespace}.txt"), namespace.as_bytes()).unwrap();
+            }
+            for namespace in ["runtime", "workspaces", "secure"] {
+                let directories = host.list(namespace).unwrap();
+                assert!(directories.iter().any(|entry| entry.path == format!("{namespace}/project")), "{name}: {directories:?}");
+                assert!(directories.iter().all(|entry| entry.path.starts_with(&format!("{namespace}/"))), "{name}: {directories:?}");
+                let prefix = format!("{namespace}/project");
+                let files = host.list(&format!("./{prefix}//")).unwrap();
+                assert!(!files.is_empty());
+                for entry in files {
+                    assert!(entry.path.starts_with(&format!("{prefix}/")), "{name}: {}", entry.path);
+                    let file = Path::new(&entry.path).file_stem().unwrap().to_str().unwrap();
+                    assert_eq!(host.readBytes(&entry.path).unwrap(), file.as_bytes(), "{name}: {}", entry.path);
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Attribute-only existence queries preserve ordinary metadata results and managed replacement semantics.
+    #[test]
+    fn existence_preserves_missing_and_replaced_parent_paths() {
+        let root = std::env::temp_dir().join(format!("operit-exists-{}", uuid::Uuid::new_v4()));
+        let host = NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces"));
+        for prefix in ["runtime/config", "workspaces/project"] {
+            let path = format!("{prefix}/file.txt");
+            host.writeBytes(&path, b"current").unwrap();
+            assert!(host.exists(prefix).unwrap());
+            assert!(host.exists(&path).unwrap());
+            assert!(!host.exists(&format!("{prefix}/missing")).unwrap());
+            let child = format!("{path}/child");
+            if prefix.starts_with("workspaces/") {
+                assert!(!host.exists(&child).unwrap());
+            } else {
+                assert_eq!(host.exists(&child).is_err(), host.resolve(&child).unwrap().try_exists().is_err());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Windows enumeration and attribute queries retain link boundaries, including dangling destinations.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires Windows symbolic-link creation privilege"]
+    fn windows_link_metadata_preserves_managed_boundaries() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let root = std::env::temp_dir().join(format!("operit-windows-links-{}", uuid::Uuid::new_v4()));
+        let host = NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces"));
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/secret.txt"), b"local").unwrap();
+        for prefix in ["runtime/config", "workspaces/project"] {
+            let directory = host.resolve(prefix).unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            symlink_file(root.join("outside/secret.txt"), directory.join("file-link")).unwrap();
+            symlink_dir(root.join("outside"), directory.join("directory-link")).unwrap();
+            symlink_file(root.join("outside/missing"), directory.join("broken-link")).unwrap();
+            assert!(host.exists(&format!("{prefix}/file-link")).unwrap());
+            assert!(host.exists(&format!("{prefix}/directory-link")).unwrap());
+            let managed = prefix.starts_with("workspaces/");
+            assert_eq!(host.exists(&format!("{prefix}/broken-link")).unwrap(), managed);
+            if managed {
+                assert!(host.list(prefix).unwrap().is_empty());
+                assert!(host.readBytes(&format!("{prefix}/file-link")).is_err());
+                assert!(host.list(&format!("{prefix}/directory-link")).unwrap().is_empty());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Literal POSIX backslashes stay filename characters outside the portable sync tree.
     #[cfg(unix)]
     #[test]
@@ -1196,6 +1354,34 @@ mod tests {
         assert_eq!(entries[0].path, path);
         assert_eq!(host.readBytes(&entries[0].path).unwrap(), b"original");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Managed listings reject nonportable names before metadata and retain the physical files.
+    #[test]
+    fn managed_listings_filter_reserved_names_before_metadata() {
+        let root = std::env::temp_dir().join(format!("operit-reserved-entry-{}", uuid::Uuid::new_v4()));
+        let host = NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces"));
+        for (prefix, body) in [
+            ("workspaces/project", root.join("workspaces/project")),
+            ("runtime/data/chat_outputs/family", root.join("runtime/data/chat_outputs/family")),
+            ("runtime/data/chat_attachments/chat", root.join("runtime/data/chat_attachments/chat")),
+        ] {
+            fs::create_dir_all(&body).unwrap();
+            // Canonical Windows directories use the verbatim namespace, allowing a real
+            // file named nul to exist just as files created by external terminal tools do.
+            let physical = fs::canonicalize(&body).unwrap();
+            fs::write(physical.join("normal.txt"), b"portable").unwrap();
+            for name in ["nul", "NUL.txt", "AUX", "COM1.log", "trailing."] {
+                fs::write(physical.join(name), b"local only").unwrap();
+            }
+            let entries = host.list(prefix).unwrap();
+            assert_eq!(entries.len(), 1, "{prefix}");
+            assert_eq!(entries[0].path, format!("{prefix}/normal.txt"));
+            for name in ["nul", "NUL.txt", "AUX", "COM1.log", "trailing."] {
+                assert_eq!(fs::read(physical.join(name)).unwrap(), b"local only");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Transactions reserve their writer before reads so independent plugin
@@ -1350,6 +1536,11 @@ mod tests {
             replacement.discard().unwrap();
             assert_eq!(host.list(prefix).unwrap().len(), 1);
             assert_eq!(host.readBytes(&path).unwrap(), b"original");
+            let mut batched = host.createWriteSession(&path).unwrap();
+            batched.writeChunk(b"batched replacement").unwrap();
+            batched.commitFile().unwrap();
+            host.flushDirectories(&[&path]).unwrap();
+            assert_eq!(host.readBytes(&path).unwrap(), b"batched replacement");
         }
         fs::remove_dir_all(root).unwrap();
     }

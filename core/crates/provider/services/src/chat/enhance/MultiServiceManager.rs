@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::chat::llmprovider::AIService::{AIService, AiServiceError};
+use crate::chat::llmprovider::ApiKeyProvider::KeyGetter;
 use crate::chat::llmprovider::AIServiceFactory::{
     AIServiceFactory, ApiKeyProviderSpec, ProviderCreateParams, ProviderCreateRequest,
     ProviderServiceKind, ProviderServiceSpec,
@@ -32,7 +33,7 @@ use crate::chat::llmprovider::RequestConcurrencyRegistry::RequestConcurrencyRegi
 use crate::chat::llmprovider::ToolPkgJsAiProviderService::ToolPkgJsAiProviderService;
 use crate::runtime_support::ProviderRuntimeContext;
 use operit_model::FunctionType::FunctionType;
-use operit_model::ModelConfigData::{ApiProviderType, ResolvedModelConfig};
+use operit_model::ModelConfigData::{ApiProviderType, ModelCapabilities, ResolvedModelConfig};
 use operit_model::ModelParameter::ModelParameter;
 
 /// Shared, asynchronously locked handle around a concrete model provider service.
@@ -49,12 +50,14 @@ struct FunctionServiceInstance {
     providerId: String,
     modelId: String,
     config: ResolvedModelConfig,
+    runtimeFingerprint: String,
     service: SharedAIServiceHandle,
 }
 
 /// Tracks the resolved configuration backing one explicitly addressed model service.
 struct ModelServiceInstance {
     config: ResolvedModelConfig,
+    runtimeFingerprint: String,
     service: SharedAIServiceHandle,
 }
 
@@ -105,11 +108,13 @@ impl MultiServiceManager {
             .support()
             .resolvedModelConfig(&binding.providerId, &binding.modelId)
             .map_err(AiServiceError::RequestFailed)?;
+        let runtimeFingerprint = Self::toolPkgRuntimeFingerprint(&inner, &config);
         if !Self::functionServiceMatchesBinding(
             inner.serviceInstances.get(&functionType),
             &binding.providerId,
             &binding.modelId,
             &config,
+            &runtimeFingerprint,
         ) {
             let service = Self::createServiceFromResolvedConfigLocked(&inner, config.clone())?;
             inner.serviceInstances.insert(
@@ -118,6 +123,7 @@ impl MultiServiceManager {
                     providerId: binding.providerId.clone(),
                     modelId: binding.modelId.clone(),
                     config,
+                    runtimeFingerprint,
                     service: Arc::new(AsyncMutex::new(service)),
                 },
             );
@@ -150,12 +156,18 @@ impl MultiServiceManager {
             .support()
             .resolvedModelConfig(&providerId, &modelId)
             .map_err(AiServiceError::RequestFailed)?;
-        if !Self::modelServiceMatchesConfig(inner.modelServiceInstances.get(&serviceKey), &config) {
+        let runtimeFingerprint = Self::toolPkgRuntimeFingerprint(&inner, &config);
+        if !Self::modelServiceMatchesConfig(
+            inner.modelServiceInstances.get(&serviceKey),
+            &config,
+            &runtimeFingerprint,
+        ) {
             let service = Self::createServiceFromResolvedConfigLocked(&inner, config.clone())?;
             inner.modelServiceInstances.insert(
                 serviceKey.clone(),
                 ModelServiceInstance {
                     config,
+                    runtimeFingerprint,
                     service: Arc::new(AsyncMutex::new(service)),
                 },
             );
@@ -201,11 +213,13 @@ impl MultiServiceManager {
             .resolvedModelConfig(&binding.providerId, &binding.modelId)
             .map_err(AiServiceError::RequestFailed)?;
         let modelParameters = config.parameters.clone();
+        let runtimeFingerprint = Self::toolPkgRuntimeFingerprint(&inner, &config);
         if !Self::functionServiceMatchesBinding(
             inner.serviceInstances.get(&functionType),
             &binding.providerId,
             &binding.modelId,
             &config,
+            &runtimeFingerprint,
         ) {
             let service = Self::createServiceFromResolvedConfigLocked(&inner, config.clone())?;
             inner.serviceInstances.insert(
@@ -214,6 +228,7 @@ impl MultiServiceManager {
                     providerId: binding.providerId.clone(),
                     modelId: binding.modelId.clone(),
                     config: config.clone(),
+                    runtimeFingerprint,
                     service: Arc::new(AsyncMutex::new(service)),
                 },
             );
@@ -254,12 +269,18 @@ impl MultiServiceManager {
             .resolvedModelConfig(&providerId, &modelId)
             .map_err(AiServiceError::RequestFailed)?;
         let modelParameters = config.parameters.clone();
-        if !Self::modelServiceMatchesConfig(inner.modelServiceInstances.get(&serviceKey), &config) {
+        let runtimeFingerprint = Self::toolPkgRuntimeFingerprint(&inner, &config);
+        if !Self::modelServiceMatchesConfig(
+            inner.modelServiceInstances.get(&serviceKey),
+            &config,
+            &runtimeFingerprint,
+        ) {
             let service = Self::createServiceFromResolvedConfigLocked(&inner, config.clone())?;
             inner.modelServiceInstances.insert(
                 serviceKey.clone(),
                 ModelServiceInstance {
                     config: config.clone(),
+                    runtimeFingerprint,
                     service: Arc::new(AsyncMutex::new(service)),
                 },
             );
@@ -298,6 +319,12 @@ impl MultiServiceManager {
         let modelParameters = config.parameters.clone();
         let service = Self::createServiceFromResolvedConfigLocked(&inner, config.clone())?;
         Ok((config, modelParameters, service))
+    }
+
+    /// Creates an uncached service for an explicit draft configuration.
+    pub fn createServiceForConfig(&self, config: ResolvedModelConfig) -> Result<Box<dyn AIService>, AiServiceError> {
+        let inner = self.inner.lock().expect("MultiServiceManager mutex poisoned");
+        Self::createServiceFromResolvedConfigLocked(&inner, config)
     }
 
     /// Cancels all active streams across cached services.
@@ -431,18 +458,61 @@ impl MultiServiceManager {
         Ok(())
     }
 
+    /// Captures the active ToolPkg package and handler identity for service-cache invalidation.
+    /// The runtime support registration contains the source-backed handler identity, so a
+    /// package update cannot reuse a service built from the old handler. Built-ins have no
+    /// dynamic identity and retain the existing config-only cache behavior.
+    fn toolPkgRuntimeFingerprint(
+        inner: &MultiServiceManagerState,
+        config: &ResolvedModelConfig,
+    ) -> String {
+        if !ApiProviderType::isToolPkgProviderTypeId(&config.apiProviderTypeId) {
+            return String::new();
+        }
+        let Some(provider) = inner
+            .runtime_context
+            .support()
+            .toolPkgAiProvider(&config.apiProviderTypeId)
+        else {
+            return "inactive".to_string();
+        };
+        let authMethod = inner
+            .runtime_context
+            .support()
+            .providerProfile(&config.providerId)
+            .ok()
+            .and_then(|profile| profile.authMethodId);
+        format!(
+            "{}|{}|{}|{}|{:?}|{}|{:?}|{}|{:?}|{}|{:?}|{:?}",
+            provider.containerPackageName,
+            provider.containerVersion,
+            provider.providerId,
+            provider.listModelsFunctionName,
+            provider.listModelsFunctionSource,
+            provider.sendMessageFunctionName,
+            provider.sendMessageFunctionSource,
+            provider.testConnectionFunctionName,
+            provider.testConnectionFunctionSource,
+            provider.calculateInputTokensFunctionName,
+            provider.calculateInputTokensFunctionSource,
+            authMethod,
+        )
+    }
+
     /// Checks whether a cached function service still matches the configured binding.
     fn functionServiceMatchesBinding(
         instance: Option<&FunctionServiceInstance>,
         providerId: &str,
         modelId: &str,
         config: &ResolvedModelConfig,
+        runtimeFingerprint: &str,
     ) -> bool {
         match instance {
             Some(instance) => {
                 instance.providerId == providerId
                     && instance.modelId == modelId
-                    && instance.config == *config
+                    && instance.runtimeFingerprint == runtimeFingerprint
+                    && Self::sameRequestConfig(&instance.config, config)
             }
             None => false,
         }
@@ -452,11 +522,30 @@ impl MultiServiceManager {
     fn modelServiceMatchesConfig(
         instance: Option<&ModelServiceInstance>,
         config: &ResolvedModelConfig,
+        runtimeFingerprint: &str,
     ) -> bool {
         match instance {
-            Some(instance) => instance.config == *config,
+            Some(instance) => {
+                instance.runtimeFingerprint == runtimeFingerprint
+                    && Self::sameRequestConfig(&instance.config, config)
+            }
             None => false,
         }
+    }
+
+    /// Excludes key health bookkeeping from cache identity while retaining credential and status edits.
+    fn sameRequestConfig(left: &ResolvedModelConfig, right: &ResolvedModelConfig) -> bool {
+        let normalize = |config: &ResolvedModelConfig| {
+            let mut config = config.clone();
+            config.currentKeyIndex = 0;
+            for entry in &mut config.apiKeyPool {
+                entry.usageCount = 0;
+                entry.lastUsed = 0;
+                entry.errorCount = 0;
+            }
+            config
+        };
+        normalize(left) == normalize(right)
     }
 
     /// Collects unique cached service handles while the state lock is held.
@@ -487,25 +576,35 @@ impl MultiServiceManager {
         config: ResolvedModelConfig,
     ) -> Result<Box<dyn AIService>, AiServiceError> {
         let providerTypeId = config.apiProviderTypeId.trim().to_string();
-        let toolPkgProviderRegistered = inner
-            .runtime_context
-            .support()
-            .hasToolPkgAiProvider(&providerTypeId);
-        let providerType = match toolPkgProviderRegistered {
-            true => config.apiProviderType.clone(),
-            false => ApiProviderType::fromProviderTypeId(&providerTypeId)
-                .expect("apiProviderTypeId must map to ApiProviderType"),
+        let dynamicProviderType = ApiProviderType::isToolPkgProviderTypeId(&providerTypeId);
+        let toolPkgProviderRegistered = dynamicProviderType
+            && inner
+                .runtime_context
+                .support()
+                .hasToolPkgAiProvider(&providerTypeId);
+        if dynamicProviderType && !toolPkgProviderRegistered {
+            return Err(AiServiceError::ProviderNotImplemented(providerTypeId));
+        }
+        // OTHER remains the built-in OpenAI-compatible adapter. Only the stable toolpkg:
+        // namespace may select the plugin service, and only while its active registration is
+        // present in this runtime context.
+        let providerType = if dynamicProviderType {
+            ApiProviderType::OTHER
+        } else {
+            ApiProviderType::fromProviderTypeId(&providerTypeId).ok_or_else(|| {
+                AiServiceError::ProviderNotImplemented(providerTypeId.clone())
+            })?
         };
         let requestLimitPerMinute = config.requestLimitPerMinute.max(0);
         let maxConcurrentRequests = config.maxConcurrentRequests.max(0);
         let modelId = config.modelId.clone();
         let spec = AIServiceFactory::create_service(ProviderCreateRequest {
-            config,
+            config: config.clone(),
             provider_type: providerType.clone(),
             provider_type_id: providerTypeId,
             tool_pkg_provider_registered: toolPkgProviderRegistered,
         })?;
-        let rawService = Self::instantiateServiceLocked(inner, spec)?;
+        let rawService = Self::instantiateServiceLocked(&inner.runtime_context, spec)?;
 
         if requestLimitPerMinute == 0 && maxConcurrentRequests == 0 {
             return Ok(rawService);
@@ -538,13 +637,38 @@ impl MultiServiceManager {
 
     /// Instantiates the concrete provider implementation described by a factory spec.
     fn instantiateServiceLocked(
-        inner: &MultiServiceManagerState,
+        runtime_context: &ProviderRuntimeContext,
         spec: ProviderServiceSpec,
     ) -> Result<Box<dyn AIService>, AiServiceError> {
         match spec.params {
+            ProviderCreateParams::LocalGatewayProvider { config } => {
+                let protocol = crate::chat::llmprovider::LocalGatewayTransport::protocol(&config.apiEndpoint)
+                    .map_err(AiServiceError::RequestFailed)?;
+                let endpoint = crate::chat::llmprovider::EndpointCompleter::EndpointCompleter::completeEndpointForProviderType(
+                    &config.apiEndpoint, protocol.clone());
+                let getter = Self::createKeyGetter(runtime_context, AIServiceFactory::api_key_provider(&config));
+                let headers = AIServiceFactory::parse_custom_headers(&config.customHeaders)?.into_iter().collect();
+                match protocol {
+                    ApiProviderType::ANTHROPIC_GENERIC => Ok(Box::new(ClaudeProvider::new(
+                        endpoint, getter, config.modelId, protocol.name().into(), headers, config.capabilities.toolCall,
+                    ).with_claude_1h_prompt_cache(config.request.enableClaude1hPromptCache)
+                        .with_gateway_binding(config.providerId))),
+                    ApiProviderType::OPENAI_RESPONSES_GENERIC => Ok(Box::new(OpenAIResponsesProvider::new(
+                        endpoint, getter, config.modelId, protocol.name().into(), headers,
+                        config.capabilities.directImage, config.capabilities.directAudio, config.capabilities.directVideo,
+                        config.builtinTools, config.capabilities.toolCall, runtime_context.clone(),
+                    ).with_gateway_binding(config.providerId))),
+                    ApiProviderType::OPENAI_GENERIC => Ok(Box::new(OpenAIProvider::new_with_capabilities(
+                        endpoint, getter, config.modelId, protocol.name().into(), headers,
+                        config.capabilities.directImage, config.capabilities.directAudio, config.capabilities.directVideo,
+                        config.capabilities.toolCall,
+                    ).with_gateway_binding(config.providerId))),
+                    _ => Err(AiServiceError::RequestFailed("Unsupported local gateway protocol".into())),
+                }
+            },
             ProviderCreateParams::LocalModelProvider { model_binding, settings } => Ok(Box::new(
                 crate::chat::llmprovider::LocalModelProvider::LocalChatAIProvider::new(
-                    model_binding, settings, inner.runtime_context.clone(),
+                    model_binding, settings, runtime_context.clone(),
                 ),
             )),
             ProviderCreateParams::OpenAIProvider {
@@ -559,7 +683,7 @@ impl MultiServiceManager {
                 enable_tool_call,
             } => Ok(Box::new(OpenAIProvider::new_with_capabilities(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -581,7 +705,7 @@ impl MultiServiceManager {
                 enable_tool_call,
             } => Ok(Box::new(DeepseekProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -590,7 +714,7 @@ impl MultiServiceManager {
                 supports_video,
                 builtin_tools,
                 enable_tool_call,
-                inner.runtime_context.clone(),
+                runtime_context.clone(),
             ))),
             ProviderCreateParams::OpenAIResponsesProvider {
                 responses_api_endpoint,
@@ -605,7 +729,7 @@ impl MultiServiceManager {
                 enable_tool_call,
             } => Ok(Box::new(OpenAIResponsesProvider::new(
                 responses_api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 responses_provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -614,7 +738,7 @@ impl MultiServiceManager {
                 supports_video,
                 builtin_tools,
                 enable_tool_call,
-                inner.runtime_context.clone(),
+                runtime_context.clone(),
             ))),
             ProviderCreateParams::OpenCodeProvider {
                 api_endpoint,
@@ -631,7 +755,7 @@ impl MultiServiceManager {
             } => Ok(Box::new(OpenCodeProvider::new(
                 api_endpoint,
                 provider_id,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 custom_headers.into_iter().collect(),
                 protocol,
@@ -640,7 +764,7 @@ impl MultiServiceManager {
                 supports_video,
                 builtin_tools,
                 enable_tool_call,
-                inner.runtime_context.clone(),
+                runtime_context.clone(),
             )?)),
             ProviderCreateParams::ClaudeProvider {
                 api_endpoint,
@@ -653,7 +777,7 @@ impl MultiServiceManager {
             } => Ok(Box::new(
                 ClaudeProvider::new(
                     api_endpoint,
-                    Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                    Self::createKeyGetter(runtime_context, api_key_provider),
                     model_name,
                     provider_type.name().to_string(),
                     custom_headers.into_iter().collect(),
@@ -671,7 +795,7 @@ impl MultiServiceManager {
                 builtin_tools,
             } => Ok(Box::new(GeminiProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -691,7 +815,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(OllamaProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -713,7 +837,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(KimiProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -735,7 +859,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(MimoProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -757,7 +881,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(MistralProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -779,7 +903,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(OpenRouterProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -787,7 +911,7 @@ impl MultiServiceManager {
                 supports_audio,
                 supports_video,
                 enable_tool_call,
-                inner.runtime_context.clone(),
+                runtime_context.clone(),
             ))),
             ProviderCreateParams::FourRouterProvider {
                 api_endpoint,
@@ -802,7 +926,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(FourRouterProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -824,7 +948,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(NousPortalProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -832,7 +956,7 @@ impl MultiServiceManager {
                 supports_audio,
                 supports_video,
                 enable_tool_call,
-                inner.runtime_context.clone(),
+                runtime_context.clone(),
             ))),
             ProviderCreateParams::DoubaoAIProvider {
                 api_endpoint,
@@ -847,7 +971,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(DoubaoAIProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -869,7 +993,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(NvidiaAIProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -891,7 +1015,7 @@ impl MultiServiceManager {
                 ..
             } => Ok(Box::new(QwenAIProvider::new(
                 api_endpoint,
-                Self::resolveApiKeyProviderLocked(inner, api_key_provider)?,
+                Self::createKeyGetter(runtime_context, api_key_provider),
                 model_name,
                 qwen_provider_type.name().to_string(),
                 custom_headers.into_iter().collect(),
@@ -899,60 +1023,38 @@ impl MultiServiceManager {
                 supports_audio,
                 supports_video,
                 enable_tool_call,
-                inner.runtime_context.clone(),
+                runtime_context.clone(),
             ))),
             ProviderCreateParams::ToolPkgJsAiProviderService {
                 provider_type_id,
-                provider_id,
-                model_id,
+                config,
             } => {
-                let provider = inner
-                    .runtime_context
+                let provider = runtime_context
                     .support()
                     .toolPkgAiProvider(&provider_type_id)
                     .ok_or_else(|| {
                         AiServiceError::ProviderNotImplemented(provider_type_id.clone())
                     })?;
-                let config = inner
-                    .runtime_context
-                    .support()
-                    .resolvedModelConfig(&provider_id, &model_id)
-                    .map_err(AiServiceError::RequestFailed)?;
+                let keyGetter = Self::createKeyGetter(runtime_context, AIServiceFactory::api_key_provider(&config));
                 Ok(Box::new(ToolPkgJsAiProviderService::new(
                     config,
                     provider,
-                    inner.runtime_context.clone(),
+                    runtime_context.clone(),
+                    keyGetter,
                 )))
             }
         }
     }
 
-    /// Resolves the API-key provider spec into the concrete key source used by providers.
-    fn resolveApiKeyProviderLocked(
-        inner: &MultiServiceManagerState,
+    /// Creates the credential getter without selecting or reading a key during service construction.
+    fn createKeyGetter(
+        runtime_context: &ProviderRuntimeContext,
         apiKeyProvider: ApiKeyProviderSpec,
-    ) -> Result<String, AiServiceError> {
+    ) -> KeyGetter {
         match apiKeyProvider {
-            ApiKeyProviderSpec::SingleApiKeyProvider { api_key } => Ok(api_key),
+            ApiKeyProviderSpec::SingleApiKeyProvider { api_key } => api_key.into(),
             ApiKeyProviderSpec::MultiApiKeyProvider { provider_id } => {
-                let provider = inner
-                    .runtime_context
-                    .support()
-                    .providerProfile(&provider_id)
-                    .map_err(AiServiceError::RequestFailed)?;
-                let index = usize::try_from(provider.currentKeyIndex)
-                    .map_err(|error| AiServiceError::RequestFailed(error.to_string()))?;
-                let keyInfo = provider.apiKeyPool.get(index).ok_or_else(|| {
-                    AiServiceError::RequestFailed(format!(
-                        "apiKeyPool index out of range: providerId={provider_id}, index={index}"
-                    ))
-                })?;
-                if !keyInfo.isEnabled {
-                    return Err(AiServiceError::RequestFailed(format!(
-                        "apiKeyPool entry disabled: providerId={provider_id}, index={index}"
-                    )));
-                }
-                Ok(keyInfo.key.clone())
+                KeyGetter::new(provider_id, runtime_context.clone())
             }
         }
     }
@@ -1019,21 +1121,38 @@ impl MultiServiceManager {
         format!("{providerId}:{modelId}")
     }
 
-    /// Reports whether the chat model binding supports direct image input.
+    /// Queries capability availability without constructing an auxiliary model service.
+    fn modelCapabilitiesForFunction(
+        &self,
+        functionType: FunctionType,
+    ) -> Result<Option<ModelCapabilities>, AiServiceError> {
+        let context = self
+            .inner
+            .lock()
+            .expect("MultiServiceManager mutex poisoned")
+            .runtime_context
+            .clone();
+        context
+            .support()
+            .modelCapabilitiesForFunction(functionType)
+            .map_err(AiServiceError::RequestFailed)
+    }
+
+    /// Reports whether the image-recognition function binding supports image input.
     pub fn hasImageRecognitionConfigured(&mut self) -> Result<bool, AiServiceError> {
-        let config = self.getModelConfigForFunction(FunctionType::IMAGE_RECOGNITION)?;
-        Ok(config.capabilities.directImage)
+        let capabilities = self.modelCapabilitiesForFunction(FunctionType::IMAGE_RECOGNITION)?;
+        Ok(capabilities.is_some_and(|value| value.directImage))
     }
 
-    /// Reports whether the chat model binding supports direct audio input.
+    /// Reports whether the audio-recognition function binding supports audio input.
     pub fn hasAudioRecognitionConfigured(&mut self) -> Result<bool, AiServiceError> {
-        let config = self.getModelConfigForFunction(FunctionType::AUDIO_RECOGNITION)?;
-        Ok(config.capabilities.directAudio)
+        let capabilities = self.modelCapabilitiesForFunction(FunctionType::AUDIO_RECOGNITION)?;
+        Ok(capabilities.is_some_and(|value| value.directAudio))
     }
 
-    /// Reports whether the chat model binding supports direct video input.
+    /// Reports whether the video-recognition function binding supports video input.
     pub fn hasVideoRecognitionConfigured(&mut self) -> Result<bool, AiServiceError> {
-        let config = self.getModelConfigForFunction(FunctionType::VIDEO_RECOGNITION)?;
-        Ok(config.capabilities.directVideo)
+        let capabilities = self.modelCapabilitiesForFunction(FunctionType::VIDEO_RECOGNITION)?;
+        Ok(capabilities.is_some_and(|value| value.directVideo))
     }
 }

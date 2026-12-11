@@ -18,6 +18,12 @@ class WorkspaceSession extends ChangeNotifier {
   /// Opens the side workspace when a turn review is requested.
   VoidCallback? onOpenRequested;
 
+  /// Remembers visibility for this workspace without writing preferences.
+  bool isOpen = false;
+
+  /// Requests opening a new terminal session once the workspace panel is active.
+  bool pendingTerminalOpen = false;
+
   final List<WorkspaceTab> tabs = <WorkspaceTab>[
     const WorkspaceTab(
       kind: WorkspaceTabKind.home,
@@ -27,6 +33,7 @@ class WorkspaceSession extends ChangeNotifier {
     ),
   ];
   final List<WorkspaceTab> secondaryTabs = <WorkspaceTab>[];
+  final Set<WorkspaceTab> dirtyPluginFiles = <WorkspaceTab>{};
   int selectedIndex = 0;
   int secondarySelectedIndex = 0;
   WorkspaceSplitAxis? splitAxis;
@@ -39,6 +46,7 @@ class WorkspaceSession extends ChangeNotifier {
     required String path,
     required String relativePath,
     required Future<String> Function(String path) readText,
+    Future<PluginWorkspacePresentation?> Function()? resolveOpener,
   }) async {
     bool activate() {
       for (final pane in [tabs, secondaryTabs]) {
@@ -60,10 +68,17 @@ class WorkspaceSession extends ChangeNotifier {
     }
 
     if (activate()) return;
+    PluginWorkspacePresentation? opener;
+    try {
+      opener = await resolveOpener?.call();
+    } catch (error) {
+      debugPrint('Unable to discover workspace file openers: $error');
+    }
     final kind = workspacePreviewKindForPath(path);
     final document =
-        kind == WorkspaceFilePreviewKind.text ||
-            kind == WorkspaceFilePreviewKind.markdown
+        opener == null &&
+            (kind == WorkspaceFilePreviewKind.text ||
+                kind == WorkspaceFilePreviewKind.markdown)
         ? WorkspaceTextDocument(await readText(relativePath))
         : null;
     // A second request may have opened this file while its contents loaded.
@@ -77,6 +92,7 @@ class WorkspaceSession extends ChangeNotifier {
         absolutePath: path,
         textDocument: document,
         previewKind: kind,
+        pluginPresentation: opener,
       ),
     );
     selectedIndex = tabs.length - 1;
@@ -124,6 +140,15 @@ class WorkspaceSession extends ChangeNotifier {
         selectedIndex = tabs.length - 1;
       }
     }
+    isOpen = true;
+    notifyListeners();
+    onOpenRequested?.call();
+  }
+
+  /// Opens the workspace panel and starts a terminal session tab.
+  void requestOpenTerminal() {
+    pendingTerminalOpen = true;
+    isOpen = true;
     notifyListeners();
     onOpenRequested?.call();
   }

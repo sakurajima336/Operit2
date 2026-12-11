@@ -59,7 +59,8 @@ export async function sessionFeed(event: ToolPkg.PublicApiEvent<FeedRequest>): P
   }
   const raw = state.processor.feed(request.snapshot, request.final), result: Segment[] = [];
   state.snapshot = request.snapshot; state.finalized = request.final;
-  for (const segment of raw) result.push(segment.kind === "emotion" ? await resolveEmotion(segment.category, session.settings) : segment);
+  for (const segment of raw) result.push(segment.kind === "emotion" ? await resolveEmotion(segment.category, session.settings)
+    : segment.kind === "markup" ? { kind: "text", text: segment.content } : segment);
   return result;
 }
 
@@ -74,6 +75,12 @@ export async function sessionClose(event: ToolPkg.PublicApiEvent<{ sessionId: st
 export function externalSettings(chatId: string): Settings | null {
   const active = [...sessions.values()].find(session => session.chatId === chatId);
   return active === undefined ? null : active.settings;
+}
+
+/** Reports only whether this conversation currently uses Waifu. */
+export async function modeStatus(event: ToolPkg.PublicApiEvent<{ chatId: string }>): Promise<{ enabled: boolean }> {
+  const chatId = identifier(event.payload.chatId, "chatId");
+  return { enabled: externalSettings(chatId) !== null || await modeForChat(chatId) !== null };
 }
 
 /** Adds mode rules for ordinary role-bound chat or an explicitly opened dependency session. */

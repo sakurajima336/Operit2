@@ -391,10 +391,7 @@ pub(crate) const SNAPSHOT_FIELDS: &[SnapshotField] = &[
     SnapshotField {
         json_key: "fontScale",
         preference_key: "font_scale",
-        kind: FieldKind::Number {
-            min: 0.85,
-            max: 1.3,
-        },
+        kind: FieldKind::Number { min: 0.8, max: 1.5 },
     },
     SnapshotField {
         json_key: "bubbleUserUseCustomFont",
@@ -486,6 +483,40 @@ pub(crate) const SNAPSHOT_FIELDS: &[SnapshotField] = &[
 /// Input appearance fields added after the released saved-theme snapshot contract.
 /// Older saved configurations do not own fields they never declared.
 pub(crate) const EXTENDED_SNAPSHOT_FIELDS: &[SnapshotField] = &[
+    SnapshotField { json_key: "sidebarBackgroundColor", preference_key: "sidebar_background_color", kind: FieldKind::OptionalColor },
+    SnapshotField { json_key: "useSidebarBackgroundImage", preference_key: "use_sidebar_background_image", kind: FieldKind::Boolean },
+    SnapshotField { json_key: "sidebarBackgroundImageUri", preference_key: "sidebar_background_image_uri", kind: FieldKind::OptionalString },
+    SnapshotField { json_key: "sidebarBackgroundImageOpacity", preference_key: "sidebar_background_image_opacity", kind: FieldKind::Number { min: 0.0, max: 1.0 } },
+    SnapshotField { json_key: "sidebarSurfaceStyle", preference_key: "sidebar_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "sidebarButtonSurfaceStyle", preference_key: "sidebar_button_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "topBarSurfaceStyle", preference_key: "top_bar_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "inputSurfaceStyle", preference_key: "input_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "cursorUserBubbleSurfaceStyle", preference_key: "cursor_user_bubble_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "userBubbleSurfaceStyle", preference_key: "user_bubble_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "aiBubbleSurfaceStyle", preference_key: "ai_bubble_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "panelSurfaceStyle", preference_key: "panel_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "cardSurfaceStyle", preference_key: "card_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField { json_key: "controlSurfaceStyle", preference_key: "control_surface_style", kind: FieldKind::Enum(&["normal", "liquidGlass", "frosted"]) },
+    SnapshotField {
+        json_key: "chatContentHorizontalPadding",
+        preference_key: "chat_content_horizontal_padding",
+        kind: FieldKind::Number { min: 0.0, max: 32.0 },
+    },
+    SnapshotField {
+        json_key: "codeFontType",
+        preference_key: "code_font_type",
+        kind: FieldKind::Enum(&["system", "file", "device"]),
+    },
+    SnapshotField {
+        json_key: "codeFontSystemName",
+        preference_key: "code_font_system_name",
+        kind: FieldKind::OptionalString,
+    },
+    SnapshotField {
+        json_key: "codeFontPath",
+        preference_key: "code_font_path",
+        kind: FieldKind::OptionalString,
+    },
     SnapshotField { json_key: "themePaletteJson", preference_key: "theme_palette_json", kind: FieldKind::OptionalPalette },
     SnapshotField { json_key: "inputBackgroundColor", preference_key: "input_background_color", kind: FieldKind::OptionalColor },
     SnapshotField { json_key: "inputRoundedCornersEnabled", preference_key: "input_rounded_corners_enabled", kind: FieldKind::Boolean },
@@ -545,6 +576,7 @@ pub fn validateThemePreferenceSnapshot(
     }
     for (font_type, name, path) in [
         ("fontType", "systemFontName", "customFontPath"),
+        ("codeFontType", "codeFontSystemName", "codeFontPath"),
         ("bubbleUserFontType", "bubbleUserSystemFontName", "bubbleUserCustomFontPath"),
         ("bubbleAiFontType", "bubbleAiSystemFontName", "bubbleAiCustomFontPath"),
     ] {
@@ -639,14 +671,26 @@ pub(crate) fn decodeLegacyThemePreference(
     Ok(decoded)
 }
 
-/// Converts ordinary appearance preferences before publishing the new user schema version.
+/// Converts legacy appearance, optionally skipping unsupported fields during import.
 pub(crate) fn migrateLegacyThemePreferences(
     preferences: &mut Preferences,
+    skipUnsupported: bool,
 ) -> Result<(), PreferencesDataStoreError> {
-    for field in snapshotFields() {
+    for field in snapshotFields().chain([&SnapshotField {
+        json_key: "useSystemTheme",
+        preference_key: "use_system_theme",
+        kind: FieldKind::Boolean,
+    }]) {
         let key = stringPreferencesKey(field.preference_key);
         if let Some(value) = preferences.get(&key).cloned() {
-            preferences.set(&key, decodeLegacyThemePreference(field, value)?);
+            match decodeLegacyThemePreference(field, value) {
+                Ok(value) => preferences.set(&key, value),
+                Err(error) if skipUnsupported => {
+                    operit_util::AppLogger::AppLogger::w("Operit1SnapshotImport", &format!("Skipping appearance preference {}: {error}", field.preference_key));
+                    preferences.remove(&key);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
@@ -679,21 +723,7 @@ pub(crate) fn readLegacyCharacterThemeSnapshot(
             if matches!(field, "custom_user_avatar_uri" | "custom_ai_avatar_uri") {
                 continue;
             }
-            let descriptor = match field {
-                "use_system_theme" => SnapshotField {
-                    json_key: "useSystemTheme",
-                    preference_key: "use_system_theme",
-                    kind: FieldKind::Boolean,
-                },
-                _ => {
-                    let Some(descriptor) = snapshotFields().find(|entry| entry.preference_key == field) else {
-                        continue;
-                    };
-                    *descriptor
-                }
-            };
-            let decoded = decodeLegacyThemePreference(&descriptor, value.clone())?;
-            scoped.set(&stringPreferencesKey(field), decoded);
+            scoped.set(&stringPreferencesKey(field), value.clone());
         }
     }
     if let Some(avatar) = preferences.get(&stringPreferencesKey("custom_user_avatar_uri")) {
@@ -702,6 +732,7 @@ pub(crate) fn readLegacyCharacterThemeSnapshot(
             avatar.clone(),
         );
     }
+    migrateLegacyThemePreferences(&mut scoped, true)?;
     Ok((
         readThemePreferenceSnapshot(&scoped, &migrationThemeDefaults()?)?,
         source_entries,
@@ -765,6 +796,7 @@ pub(crate) fn migrationThemeDefaults() -> Result<BTreeMap<String, Value>, Prefer
   "bubbleUserContentPaddingRight": 12,
   "bubbleAiContentPaddingLeft": 12,
   "bubbleAiContentPaddingRight": 12,
+  "chatContentHorizontalPadding": 16,
   "customUserAvatarUri": null,
   "avatarShape": "circle",
   "avatarCornerRadius": 8,

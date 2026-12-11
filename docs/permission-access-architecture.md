@@ -46,6 +46,24 @@ Flutter / CLI / 已认证远端请求
 
 ## ToolPkg 与批准
 
+官方可选插件「权限悬浮窗」（`packages/external/permission_overlay`）可在聊天内卡片之外同步呈现一代风格的审批弹窗。
+它通过 `ToolPkg.registerToolPermissionHook` 接收审批变化，通过
+`ToolPkg.toolPermissions` 查询和响应同一个 Core broker 的请求，独立于 UI。
+审批事件在专用队列中串行派发，启用插件和返回前台时重放最新列表；插件通过
+`ToolPkg.ui.floatingWindows.set(id, content | null)` 声明窗口内容，由宿主管理生命周期。
+任意界面首次处理后，请求从其他界面移除；取消、超时同样通知插件。
+接口、授权范围和信任边界见 [工具审批呈现接口](../plugins/docs/TOOL_PERMISSIONS.md)。
+
+聊天内批准卡片通过聊天状态直接呈现，不依赖权限悬浮窗插件、系统悬浮窗权限或通知权限。
+批准请求等待期限为 60 秒。用户明确拒绝时返回 `User denied the tool execution.`；
+请求超时、缺少对话上下文、未安装批准处理器及处理器响应异常返回
+`Tool approval failed: ...`，保留实际失败原因，不将这些情况归因为用户取消。
+CLI Link 的批准错误也通过工具结果返回，不因等待超时而 panic。
+
+所有包工具的外层调用都声明为 `WRITE`、`None` 边界，所以即使脚本只读时间，
+在 `ReadOnly` 和 `WorkspaceWrite` 模式下仍需要批准。多个包工具同时被拒绝不能
+单独证明终端或 PRoot 卡死；诊断时应核对实际工具错误、批准卡片和批准请求日志。
+
 ToolPkg 是安装和配置资源；`packageName:toolName` 是 AI 可调用的具体包工具。插件、Skill、MCP 的安装、删除、启停与配置由本机 owner 管理。
 
 PackageTool 的外层声明不代表脚本内部全部读写效果。脚本中的 `Tools.*` 进入具体 Host bridge 工具后，执行同一套模式、效果和路径检查。不能把批准整个包当作后续操作的权限证明，也不建立独立的包内审批系统。

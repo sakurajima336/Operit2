@@ -767,19 +767,18 @@ fn injectScriptMarketOriginIntoMetadata(
     source: &str,
     marketOrigin: &ToolPkgMarketOrigin,
 ) -> Result<String, String> {
-    let Some((_, body)) = splitLeadingMetadataBlock(source) else {
+    let Some((block, prefix, suffix)) = splitLeadingMetadataBlock(source) else {
         return Err(
             "JavaScript package METADATA block is required for marketplace origin".to_string(),
         );
     };
-    let metadata = JsPackageLoader::extract_metadata(source);
-    let mut metadata = JsPackageLoader::parse_metadata_object(&metadata)?;
+    let mut metadata = JsPackageLoader::parse_metadata_object(&JsPackageLoader::extract_metadata(block))?;
     metadata.insert(
         SCRIPT_MARKET_ORIGIN_METADATA_KEY.to_string(),
         serde_json::Value::String(encodeMarketOriginForMetadata(marketOrigin)?),
     );
     let serialized = serde_json::to_string(&metadata).map_err(|error| error.to_string())?;
-    Ok(format!("/* METADATA\n{serialized}\n*/{body}"))
+    Ok(format!("{prefix}/* METADATA\n{serialized}\n*/{suffix}"))
 }
 
 /// Serializes a market-origin record as the shared ASCII XOR byte payload.
@@ -1396,7 +1395,8 @@ fn astMinifySourcePreservingMetadata(
     entryName: &str,
     minifier: &mut ToolPkgJsAstMinifier,
 ) -> Result<String, String> {
-    if let Some((metadataBlock, body)) = splitLeadingMetadataBlock(source) {
+    if let Some((metadataBlock, prefix, suffix)) = splitLeadingMetadataBlock(source) {
+        let body = format!("{prefix}\n{suffix}");
         let body = body.trim();
         if body.is_empty() {
             return Err(format!(
@@ -1410,33 +1410,14 @@ fn astMinifySourcePreservingMetadata(
 }
 
 #[allow(non_snake_case)]
-/// Splits one leading standalone package metadata block from its executable body.
-fn splitLeadingMetadataBlock(source: &str) -> Option<(&str, &str)> {
-    let trimmed = source.trim_start();
-    let leadingWhitespaceSize = source.len() - trimmed.len();
-    if !trimmed.starts_with("/*") {
-        return None;
-    }
-    let commentBody = &trimmed[2..];
-    let label = commentBody.trim_start();
-    if !startsWithMetadataLabel(label) {
-        return None;
-    }
-    let commentEnd = trimmed.find("*/")? + 2;
-    let metadataEnd = leadingWhitespaceSize + commentEnd;
-    Some((&source[..metadataEnd], &source[metadataEnd..]))
-}
-
-#[allow(non_snake_case)]
-/// Returns whether the comment body starts with the exact METADATA marker.
-fn startsWithMetadataLabel(commentBody: &str) -> bool {
-    let Some(afterLabel) = commentBody.strip_prefix("METADATA") else {
-        return false;
-    };
-    match afterLabel.chars().next() {
-        Some(ch) => ch.is_whitespace() || ch == '*',
-        None => true,
-    }
+/// Splits a package metadata header, including when a strict directive precedes it.
+fn splitLeadingMetadataBlock(source: &str) -> Option<(&str, &str, &str)> {
+    static HEADER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"\A\s*(?:(?:"use strict"|'use strict')[^\S\r\n]*(?:;|\r\n|\n|\r)\s*)?(/\*\s*METADATA(?:\s[\s\S]*?)?\*/)"#)
+            .expect("valid package metadata header pattern")
+    });
+    let block = HEADER.captures(source)?.get(1)?;
+    Some((block.as_str(), &source[..block.start()], &source[block.end()..]))
 }
 
 struct ToolPkgJsAstMinifier {
@@ -1699,6 +1680,7 @@ fn decryptDetached(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::toolpkg::ToolPkgParser::ToolPkgSourceType;
 
     /// Reads the published provenance encoding while ignoring quoted and commented lookalikes.
     #[test]
@@ -1714,6 +1696,31 @@ mod tests {
         assert!(readMainScriptMarketOrigin("exports.registerToolPkg = function() {};", "catalog.market").unwrap().is_none());
     }
     use std::io::{Read, Write};
+
+    /// Preserves legacy marketplace provenance in disabled external catalogs without executing code.
+    #[test]
+    fn external_catalog_preserves_market_provenance_without_registration() {
+        let invocation = buildMarketOriginInvocation("catalog.market", "1.2.3", &["Publisher".into()]).unwrap();
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file("manifest.json", SimpleFileOptions::default()).unwrap();
+        archive.write_all(br#"{
+            "schema_version": 1, "toolpkg_id": "catalog.market", "api_version": "2.0.0",
+            "version": "1.2.3", "author": ["Author"], "main": "main.js"
+        }"#).unwrap();
+        archive.start_file("main.js", SimpleFileOptions::default()).unwrap();
+        archive.write_all(format!("throw new Error('must not execute');\n{invocation}").as_bytes()).unwrap();
+        let bytes = archive.finish().unwrap().into_inner();
+        for source_type in [ToolPkgSourceType::EXTERNAL, ToolPkgSourceType::MARKET] {
+            let catalog = ToolPkgArchiveParser::readToolPkgCatalog(
+                &bytes, source_type.clone(), "catalog.toolpkg", false,
+            ).unwrap();
+            let origin = catalog.marketOrigin.unwrap();
+            assert_eq!(origin.toolpkgId, "catalog.market");
+            assert_eq!(origin.author, ["Publisher"]);
+            assert_eq!(catalog.containerRuntime.marketOrigin, Some(origin));
+            assert_eq!(catalog.containerRuntime.sourceType, source_type);
+        }
+    }
 
     #[test]
     #[cfg(not(operit_private_toolpkg_protection))]

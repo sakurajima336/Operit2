@@ -38,6 +38,7 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
             chatResponseHooks: [],
             hostEventHooks: [],
             toolLifecycleHooks: [],
+            toolPermissionHooks: [],
             promptInputHooks: [],
             promptHistoryHooks: [],
             promptEstimateHistoryHooks: [],
@@ -85,6 +86,7 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
                 case 'chat_input_menu_sections':
                 case 'chat_message_after':
                 case 'workspace':
+                case 'workspace_file':
                 case 'workspace_home':
                     return;
                 default:
@@ -96,7 +98,7 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
         function isEmbeddedUiSurface(surface) {
             return surface === 'chat_sidebar_tabs' || surface === 'chat_input_menu' ||
                 surface === 'chat_input_menu_sections' || surface === 'chat_message_after' ||
-                surface === 'workspace' || surface === 'workspace_home';
+                surface === 'workspace' || surface === 'workspace_file' || surface === 'workspace_home';
         }
 
         /** Requires one already registered package-owned Compose DSL route for an embedded surface. */
@@ -123,33 +125,33 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
             if (matches !== 1) throw new Error('registerNavigationEntry.route is duplicated for ' + definition.surface + ': ' + definition.route);
         }
 
-        /** Rejects non-JSON route input before serialization can silently drop or replace values. */
-        function validateNavigationParams(value, ancestors) {
+        /** Rejects non-JSON input before serialization can silently drop or replace values. */
+        function validateJson(value, ancestors, label) {
             if (value === null) return;
             var kind = typeof value;
             if (kind === 'string' || kind === 'boolean') return;
             if (kind === 'number') {
-                if (!Number.isFinite(value)) throw new Error('registerNavigationEntry.params requires finite JSON numbers');
+                if (!Number.isFinite(value)) throw new Error(label + ' requires finite JSON numbers');
                 return;
             }
-            if (kind !== 'object') throw new Error('registerNavigationEntry.params must be JSON');
-            if (ancestors.indexOf(value) !== -1) throw new Error('registerNavigationEntry.params must not be cyclic');
+            if (kind !== 'object') throw new Error(label + ' must be JSON');
+            if (ancestors.indexOf(value) !== -1) throw new Error(label + ' must not be cyclic');
             var prototype = Object.getPrototypeOf(value);
             if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) {
-                throw new Error('registerNavigationEntry.params requires plain JSON objects');
+                throw new Error(label + ' requires plain JSON objects');
             }
             if (Object.getOwnPropertySymbols(value).length !== 0) {
-                throw new Error('registerNavigationEntry.params must not have symbol properties');
+                throw new Error(label + ' must not have symbol properties');
             }
             ancestors.push(value);
             if (Array.isArray(value)) {
                 for (var index = 0; index < value.length; index += 1) {
-                    validateNavigationParams(value[index], ancestors);
+                    validateJson(value[index], ancestors, label);
                 }
             } else {
                 var keys = Object.keys(value);
                 for (var index = 0; index < keys.length; index += 1) {
-                    validateNavigationParams(value[keys[index]], ancestors);
+                    validateJson(value[keys[index]], ancestors, label);
                 }
             }
             ancestors.pop();
@@ -276,6 +278,32 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
             ].forEach(function(fieldName) {
                 normalized[fieldName] = normalizeNestedFunctionField(definition, fieldName, label);
             });
+            ['usage', 'checkin'].forEach(function(fieldName) {
+                if (definition[fieldName] !== undefined) {
+                    normalized[fieldName] = normalizeNestedFunctionField(definition, fieldName, label);
+                }
+            });
+            if (definition.authMethods !== undefined) {
+                if (!Array.isArray(definition.authMethods)) {
+                    throw new Error(label + '.authMethods must be an array');
+                }
+                normalized.authMethods = definition.authMethods.map(function(method, methodIndex) {
+                    if (!method || typeof method !== 'object' || Array.isArray(method)) {
+                        throw new Error(label + '.authMethods[' + methodIndex + '] expects an object');
+                    }
+                    var normalizedMethod = copyObject(method, '');
+                    ['start', 'complete', 'refresh'].forEach(function(fieldName) {
+                        if (method[fieldName] !== undefined) {
+                            normalizedMethod[fieldName] = normalizeNestedFunctionField(
+                                method,
+                                fieldName,
+                                label + '.authMethods[' + methodIndex + ']'
+                            );
+                        }
+                    });
+                    return normalizedMethod;
+                });
+            }
             return normalized;
         }
 
@@ -484,10 +512,23 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
             return path;
         }
 
+        /** Validates JSON UI state and sends one lifecycle command to the owner host. */
         function windowCommand(operation, options) {
             if (registrationOnly) throw new Error('Floating windows cannot be used during registration');
             var request = Object.assign({}, options || {}, {operation:operation});
+            if (request.state !== undefined) {
+                if (request.state === null || typeof request.state !== 'object' || Array.isArray(request.state)) {
+                    throw new Error('Floating window state must be a JSON object');
+                }
+                validateJson(request.state, [], 'Floating window state');
+            }
             return root.__operitInvokeHostAsync(root.__operitNativeFloatingWindowCommand, [request]);
+        }
+        /** Sends approval presentation commands through the authenticated execution host. */
+        function permissionCommand(operation, options) {
+            if (registrationOnly) throw new Error('Tool permissions cannot be used during registration');
+            var request = Object.assign({}, options, {operation: operation});
+            return root.__operitInvokeHostAsync(root.__operitNativeToolPermissionCommand, [request]);
         }
         function requireToolPkgApiRuntime() {
             var runtime = root.__operitToolPkgApi;
@@ -515,16 +556,38 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
                 capture.publicApis.push(normalizeSpec(normalized));
             },
             callDependency: toolPkgApi.callDependency,
+            toolPermissions: {
+                list: function() { return permissionCommand('list', {}); },
+                respond: function(chatId, requestId, result) {
+                    return permissionCommand('respond', {chatId: chatId, requestId: requestId, result: result});
+                }
+            },
             ui: {
               floatingWindows: {
-                capabilities: function() { return windowCommand('capabilities', {}); },
+                /** Declares visible content or removes the window without manual handle bookkeeping. */
+                set: function(id, content) {
+                    if (content !== null && (!content || typeof content !== 'object' || Array.isArray(content))) {
+                        throw new Error('Floating window content must be an object or null');
+                    }
+                    return windowCommand('set', Object.assign({}, content, {id:id, visible:content !== null}));
+                },
+                capabilities: function(options) { return windowCommand('capabilities', options); },
                 requestPermission: function() { return windowCommand('requestPermission', {}); },
                 open: function(options) { return windowCommand('open', options); },
                 update: function(id, options, state) { var request = {id:id, options:options}; if (state !== undefined) request.state = state; return windowCommand('update', request); },
                 show: function(id) { return windowCommand('show', {id:id}); },
                 hide: function(id) { return windowCommand('hide', {id:id}); },
                 close: function(id) { return windowCommand('close', {id:id}); },
-                list: function() { return windowCommand('list', {}); }
+                list: function() { return windowCommand('list', {}); },
+                record: function(id, options) {
+                    return windowCommand('record', Object.assign({}, options, {id:id}));
+                },
+                recordingLevel: function(id) { return windowCommand('recordingLevel', {id:id}); },
+                recordingHasSpeech: function(id) { return windowCommand('recordingHasSpeech', {id:id}); },
+                finishRecording: function(id) { return windowCommand('finishRecording', {id:id}); },
+                cancelRecording: function(id) { return windowCommand('cancelRecording', {id:id}); },
+                setFullscreen: function(id, fullscreen) { return windowCommand('setFullscreen', {id:id, fullscreen:fullscreen}); },
+                captureCameraFrame: function(id) { return windowCommand('captureCameraFrame', {id:id}); }
               }
             },
             registerToolboxUiModule: registerScreen('toolboxUiModules', 'ToolPkg.registerToolboxUiModule'),
@@ -536,6 +599,14 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
                     throw new Error('registerNavigationEntry requires an object');
                 }
                 validateNavigationSurface(definition.surface);
+                if (definition.surface === 'workspace_file') {
+                    var extensions = definition.params && definition.params.extensions;
+                    if (!Array.isArray(extensions) || !extensions.length ||
+                        extensions.some(function(ext) { return typeof ext !== 'string' || !/^[a-z0-9]+(?:[._+-][a-z0-9]+)*$/.test(ext); }) ||
+                        new Set(extensions).size !== extensions.length) {
+                        throw new Error('workspace_file requires unique lowercase params.extensions without leading dots');
+                    }
+                }
                 if (definition.surface === 'chat_attachments' || isEmbeddedUiSurface(definition.surface)) {
                     if (definition.action !== undefined && definition.action !== null) {
                         throw new Error('registerNavigationEntry.action is unsupported for ' + definition.surface);
@@ -546,7 +617,7 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
                 }
                 if (isEmbeddedUiSurface(definition.surface)) validateEmbeddedRoute(definition);
                 if (Object.prototype.hasOwnProperty.call(definition, 'params')) {
-                    validateNavigationParams(definition.params, []);
+                    validateJson(definition.params, [], 'registerNavigationEntry.params');
                 }
                 var normalized = copyObject(definition, '');
                 if (definition && typeof definition.action === 'function') {
@@ -604,6 +675,7 @@ pub fn buildToolPkgRegistrationBridgeScript(restrictHostCapabilities: bool) -> S
             registerChatResponseHook: registerFunction('chatResponseHooks', 'registerChatResponseHook'),
             registerHostEventHook: registerFunction('hostEventHooks', 'registerHostEventHook'),
             registerToolLifecycleHook: registerFunction('toolLifecycleHooks', 'registerToolLifecycleHook'),
+            registerToolPermissionHook: registerFunction('toolPermissionHooks', 'registerToolPermissionHook'),
             registerPromptInputHook: registerFunction('promptInputHooks', 'registerPromptInputHook'),
             registerPromptHistoryHook: registerFunction('promptHistoryHooks', 'registerPromptHistoryHook'),
             registerPromptEstimateHistoryHook: registerFunction('promptEstimateHistoryHooks', 'registerPromptEstimateHistoryHook'),
@@ -743,6 +815,9 @@ mod tests {
                         title: { en: 'Hello' },
                         description: { en: 'Greets the user' },
                         usage: '/hello <name>',
+                        args: [
+                            { name: 'target', required: true, options: ['world'] }
+                        ],
                         function: runHello
                     });
                     "#,
@@ -758,9 +833,64 @@ mod tests {
                     "JSON.parse(globalThis.__operitToolPkgRegistrationCapture.coreCommands[0]).function",
                 )
                 .expect("captured function should be readable");
+            let args_json = context
+                .evaluateHostJavaScriptString("test",
+                    "JSON.stringify(JSON.parse(globalThis.__operitToolPkgRegistrationCapture.coreCommands[0]).args)",
+                )
+                .expect("captured command args should be readable");
 
             assert_eq!(command_name, "hello");
             assert_eq!(function_name, "runHello");
+            let args: serde_json::Value = serde_json::from_str(&args_json)
+                .expect("captured args should be a JSON array");
+            assert_eq!(args[0]["name"], "target");
+            assert_eq!(args[0]["required"], true);
+            assert_eq!(args[0]["options"][0], "world");
         }
+    }
+
+    /// Verifies the unexported-handler error names the constraint and explains the fix.
+    #[test]
+    fn unexported_core_command_handler_error_guides_export() {
+        let mut context = crate::javascript_test::runtime();
+        context
+            .evaluateHostJavaScriptVoid(
+                "test",
+                r#"
+                globalThis.__operitExpose = function(name, value) {
+                    globalThis[name] = value;
+                };
+                "#,
+            )
+            .expect("runtime expose should evaluate");
+        context
+            .evaluateHostJavaScriptVoid("test", &buildToolPkgApiRuntimeScript())
+            .expect("toolpkg api runtime should evaluate");
+        context
+            .evaluateHostJavaScriptVoid("test", &buildToolPkgRegistrationBridgeScript(false))
+            .expect("runtime bridge should evaluate");
+        let error = context
+            .evaluateHostJavaScriptVoid(
+                "test",
+                r#"
+                function localHandler(event) { return { stdout: 'hi' }; }
+                globalThis.__operitGetActiveModuleExports = function() { return {}; };
+                ToolPkg.registerCoreCommand({
+                    id: 'bad',
+                    name: 'bad',
+                    function: localHandler
+                });
+                "#,
+            )
+            .expect_err("unexported handler should fail registration");
+        let message = format!("{error}");
+        assert!(
+            message.contains("exported ToolPkg function reference"),
+            "error should name the constraint: {message}"
+        );
+        assert!(
+            message.contains("export the handler"),
+            "error should explain the fix: {message}"
+        );
     }
 }

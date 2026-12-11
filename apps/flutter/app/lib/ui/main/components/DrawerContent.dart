@@ -35,6 +35,7 @@ import 'SidebarChatCreation.dart';
 
 part 'DrawerContentGroups.dart';
 part 'DrawerContentDesktop.dart';
+part 'DrawerContentList.dart';
 
 enum _WorkspaceBindingChoice { existing, folder, create }
 
@@ -54,6 +55,7 @@ class DrawerContent extends StatefulWidget {
     required this.onNavigationEntrySelected,
     required this.onConversationActivated,
     this.onCollapseSidebar,
+    this.onPluginDockDragChanged,
     this.conversationsOnly = false,
     this.bridge = const ProxyCoreRuntimeBridge(),
   });
@@ -70,6 +72,7 @@ class DrawerContent extends StatefulWidget {
   final ValueChanged<NavigationEntrySpec> onNavigationEntrySelected;
   final VoidCallback onConversationActivated;
   final VoidCallback? onCollapseSidebar;
+  final ValueChanged<bool>? onPluginDockDragChanged;
   final OperitRuntimeBridge bridge;
 
   /// Hides global navigation when hosted beside the fixed desktop rail.
@@ -179,7 +182,8 @@ class _DrawerContentState extends State<DrawerContent> {
   Future<void> _loadWorkspaces() async {
     final generation = ++_workspaceLoadGeneration;
     try {
-      final workspaces = await _clients.servicesWorkspaceService
+      final workspaces = await _clients.application
+          .workspaceService()
           .listWorkspaces();
       if (!mounted || generation != _workspaceLoadGeneration) return;
       setState(() {
@@ -517,7 +521,10 @@ class _DrawerContentState extends State<DrawerContent> {
     if (workspaceId == null || _groupMutationPending) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => DeleteWorkspaceDialog(name: section.label),
+      builder: (context) => DeleteWorkspaceDialog(
+        name: section.label,
+        recordMissing: !section.canCreate,
+      ),
     );
     if (!mounted || confirmed != true) return;
     await _runGroupMutation(() async {
@@ -807,6 +814,11 @@ class _DrawerContentState extends State<DrawerContent> {
     if (!_expandedWorkspaces.remove(key)) _expandedWorkspaces.add(key);
   });
 
+  /// Stores group expansion outside the recycled row widgets.
+  void _toggleGroup(String key) => setState(() {
+    if (!_collapsedGroups.remove(key)) _collapsedGroups.add(key);
+  });
+
   void _toggleRecentHistory() => setState(() {
     _recentHistoryCollapsed = !_recentHistoryCollapsed;
   });
@@ -966,17 +978,22 @@ class _DrawerContentState extends State<DrawerContent> {
           ),
           if (onCollapse != null) ...<Widget>[
             const SizedBox(width: 4),
-            IconButton(
-              tooltip: widget.conversationsOnly ? '收起会话列表' : '收起侧边栏',
-              onPressed: onCollapse,
-              icon: Icon(
-                Icons.chevron_left,
-                size: 20,
-                color: widget.appearance.itemColor.withValues(alpha: 0.82),
+            ThemeSidebarButtonSurface(
+              appearance: widget.appearance,
+              color: Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+              child: IconButton(
+                tooltip: widget.conversationsOnly ? '收起会话列表' : '收起侧边栏',
+                onPressed: onCollapse,
+                icon: Icon(
+                  Icons.chevron_left,
+                  size: 20,
+                  color: widget.appearance.itemColor.withValues(alpha: 0.82),
+                ),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
               ),
-              visualDensity: VisualDensity.compact,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
             ),
           ],
         ],
@@ -1003,138 +1020,20 @@ class _DrawerContentState extends State<DrawerContent> {
       const SizedBox(height: 10),
       for (final entry in widget.pluginEntries)
         PluginNavigationDrawerItem(
+          key: ValueKey(entry.entryId),
           entry: entry,
           selected: widget.selectedRouteId == entry.routeId,
           appearance: widget.appearance,
           onClick: () => widget.onNavigationEntrySelected(entry),
+          onDockDragChanged: widget.onPluginDockDragChanged,
         ),
       SidebarDockEndDropTarget(
-        controller:
-            MediaQuery.sizeOf(context).width >= navigationTabletBreakpoint
-            ? SidebarDockScope.maybeOf(context)
-            : null,
+        controller: SidebarDockScope.maybeOf(context),
         location: SidebarDockLocation.primary,
         height: 18,
       ),
     ],
   );
-
-  /// Renders collapsible groups and their conversation lists within a project.
-  Widget _workspaceHistory(_WorkspaceSection section, bool searching) {
-    final groups = _nativeGroups(section);
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final group in groups) ...<Widget>[
-          if (widget.conversationsOnly && group != groups.first)
-            const SizedBox(height: 4),
-          _GroupSectionHeader(
-            key: ValueKey('workspace-group:${group.key}'),
-            group: group,
-            pinned: _pinnedDirectories.contains(group.directory),
-            expanded:
-                searching && widget.conversationsOnly ||
-                !_collapsedGroups.contains(group.key),
-            compact: widget.conversationsOnly,
-            appearance: widget.appearance,
-            canCreate: section.canCreate,
-            onToggleExpanded: () => setState(() {
-              if (!_collapsedGroups.remove(group.key)) {
-                _collapsedGroups.add(group.key);
-              }
-            }),
-            onCreateChat: () => unawaited(
-              _runGroupMutation(
-                () => _createGroupedConversation(section, group.name),
-              ),
-            ),
-            onCreateGroup: () => unawaited(_createWorkspaceGroup(section)),
-            onRename: () => unawaited(_renameWorkspaceGroup(section, group)),
-            onTogglePinned: () =>
-                unawaited(_toggleDirectoryPinned(group.directory)),
-            onDissolve: () =>
-                unawaited(_dissolveWorkspaceGroup(section, group)),
-            canAcceptDrop: (chat) => _workspaceKey(chat) == section.key,
-            onMoveToGroup: (chat) => unawaited(
-              _runGroupMutation(() => _moveWorkspaceGroup(chat, group.name)),
-            ),
-          ),
-          if (searching && widget.conversationsOnly ||
-              !_collapsedGroups.contains(group.key))
-            _workspaceGroupHistory(group, searching),
-        ],
-      ],
-    );
-  }
-
-  Widget _workspaceGroupHistory(_NativeWorkspaceGroup group, bool searching) {
-    final tree = ChatHistoryTree(group.histories);
-    final retained = tree.matching(
-      (chat) =>
-          chat.pinned ||
-          chat.id == widget.currentChatId ||
-          widget.activeStreamingChatIds.contains(chat.id),
-    );
-    final preview = [
-      for (var i = 0; i < tree.roots.length; i++)
-        if (i < _previewLimit || retained.contains(tree.roots[i].id))
-          tree.roots[i],
-    ];
-    final expanded = _expandedWorkspaces.contains(group.key);
-
-    Iterable<Widget> branch(
-      core_proxy.ChatHistoryListItem chat,
-      int depth,
-    ) sync* {
-      final children = tree.children[chat.id]!;
-      final open = searching || _expandedChatBranches.contains(chat.id);
-      yield Padding(
-        padding: EdgeInsetsDirectional.only(
-          start: (widget.conversationsOnly ? 20.0 : 16.0) + depth * 16,
-        ),
-        child: _historyRow(
-          chat,
-          childCount: children.length,
-          childrenExpanded: open,
-        ),
-      );
-      if (open) {
-        for (final child in children) {
-          yield* branch(child, depth + 1);
-        }
-      }
-    }
-
-    final content = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        for (final chat in searching || expanded ? tree.roots : preview)
-          ...branch(chat, 0),
-        if (!searching && preview.length < tree.roots.length)
-          Padding(
-            padding: EdgeInsetsDirectional.only(
-              start: widget.conversationsOnly ? 20 : 0,
-            ),
-            child: _HistoryLimitButton(
-              key: ValueKey('history-limit:${group.key}'),
-              icon: expanded ? Icons.expand_less : Icons.expand_more,
-              label: expanded
-                  ? '收起'
-                  : '展开更多 ${tree.roots.length - preview.length}',
-              workspaceStyle: true,
-              flat: widget.conversationsOnly,
-              appearance: widget.appearance,
-              onClick: () => _togglePreview(group.key),
-            ),
-          ),
-      ],
-    );
-    return widget.conversationsOnly
-        ? _DesktopGroupBody(appearance: widget.appearance, child: content)
-        : content;
-  }
 
   /// Uses the original native sliver layout, with no plugin UI route or loading substitution.
   Widget _workspaceContent(BuildContext context, {Widget? tabs}) {
@@ -1168,6 +1067,7 @@ class _DrawerContentState extends State<DrawerContent> {
                     children: <Widget>[
                       Expanded(
                         child: _WorkspaceCreateBar(
+                          appearance: widget.appearance,
                           onCreateConversation: () => unawaited(
                             _createConversation(inheritWorkspace: true),
                           ),
@@ -1214,41 +1114,7 @@ class _DrawerContentState extends State<DrawerContent> {
                   appearance: widget.appearance,
                 ),
               ),
-            for (final section in sections) ...<Widget>[
-              SliverToBoxAdapter(
-                child: _WorkspaceHeader(
-                  key: ValueKey('workspace-header:${section.key}'),
-                  label: section.label,
-                  unbound: section.workspaceId == null,
-                  subtitle: section.subtitle,
-                  pinned: _pinnedDirectories.contains(
-                    SidebarDirectory.workspace(section.workspaceId),
-                  ),
-                  expanded: !_collapsedWorkspaces.contains(section.key),
-                  appearance: widget.appearance,
-                  canCreate: section.canCreate,
-                  onDelete: section.workspaceId != null && section.canCreate
-                      ? () => unawaited(_deleteWorkspace(section))
-                      : null,
-                  onToggleExpanded: () => _toggleWorkspace(section.key),
-                  onCreateConversation: () => unawaited(
-                    _createConversation(workspaceId: section.workspaceId),
-                  ),
-                  onCreateGroup: () =>
-                      unawaited(_createWorkspaceGroup(section)),
-                  onTogglePinned: () => unawaited(
-                    _toggleDirectoryPinned(
-                      SidebarDirectory.workspace(section.workspaceId),
-                    ),
-                  ),
-                ),
-              ),
-              if (!_collapsedWorkspaces.contains(section.key)) ...<Widget>[
-                SliverToBoxAdapter(
-                  child: _workspaceHistory(section, searching),
-                ),
-              ],
-            ],
+            _workspaceHistorySliver(sections, searching),
             if (sections.isEmpty && !widget.loading)
               SliverToBoxAdapter(
                 child: SidebarStatusText(
@@ -1354,8 +1220,13 @@ class _DrawerContentState extends State<DrawerContent> {
 }
 
 class _WorkspaceCreateBar extends StatelessWidget {
-  const _WorkspaceCreateBar({required this.onCreateConversation});
+  /// Creates the production new-chat action with the sidebar button material.
+  const _WorkspaceCreateBar({
+    required this.onCreateConversation,
+    required this.appearance,
+  });
   final VoidCallback? onCreateConversation;
+  final NavigationDrawerAppearance appearance;
 
   @override
   Widget build(BuildContext context) {
@@ -1366,12 +1237,12 @@ class _WorkspaceCreateBar extends StatelessWidget {
         : scheme.onSurface.withValues(alpha: 0.38);
     return SizedBox(
       height: 34,
-      child: Material(
+      child: ThemeSidebarButtonSurface(
+        appearance: appearance,
         color: enabled
             ? scheme.primaryContainer
             : scheme.onSurface.withValues(alpha: 0.08),
-        shape: const StadiumBorder(),
-        clipBehavior: Clip.antiAlias,
+        borderRadius: BorderRadius.circular(17),
         child: Row(
           children: [
             Expanded(
@@ -1396,7 +1267,7 @@ class _WorkspaceCreateBar extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 13,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: OperitFontWeight.medium,
                             color: contentColor,
                             letterSpacing: -0.1,
                           ),
@@ -1519,7 +1390,7 @@ class _WorkspaceHeader extends StatelessWidget {
                   style: Theme.of(context).textTheme.labelLarge?.copyWith(
                     color: flat ? appearance.titleColor : appearance.itemColor,
                     fontSize: flat ? 12.5 : null,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: OperitFontWeight.medium,
                   ),
                 ),
               ),
@@ -1634,7 +1505,7 @@ class _HistoryLimitButton extends StatelessWidget {
             foregroundColor: appearance.itemColor.withValues(alpha: 0.6),
             textStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
               fontSize: 11,
-              fontWeight: FontWeight.w400,
+              fontWeight: OperitFontWeight.regular,
             ),
           ),
           child: Row(
@@ -1672,9 +1543,9 @@ class _HistoryLimitButton extends StatelessWidget {
           padding: EdgeInsets.zero,
           alignment: Alignment.centerLeft,
           foregroundColor: appearance.itemColor.withValues(alpha: 0.72),
-          textStyle: Theme.of(
-            context,
-          ).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+          textStyle: Theme.of(context).textTheme.labelMedium?.copyWith(
+            fontWeight: OperitFontWeight.medium,
+          ),
         ),
       ),
     );

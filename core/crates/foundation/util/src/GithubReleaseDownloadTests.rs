@@ -5,8 +5,24 @@ use operit_host_api::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "GithubReleaseSourceTests.rs"]
+mod sourceTests;
+
 #[derive(Default)]
-struct Clock(AtomicUsize);
+struct Clock(
+    AtomicUsize,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<Mutex<Option<std::task::Waker>>>,
+);
+impl Clock {
+    /// Expires the fixture deadline and wakes the source future that owns it.
+    fn expire(&self) {
+        self.1.store(true, Ordering::SeqCst);
+        if let Some(waker) = self.2.lock().unwrap().as_ref() {
+            waker.wake_by_ref();
+        }
+    }
+}
 impl HostRuntimeTaskSchedulerHost for Clock {
     /// Advances a deterministic Host clock without scheduling update work.
     fn monotonicTimeMillis(&self) -> HostResult<u64> {
@@ -45,13 +61,19 @@ impl HostRuntimeTaskSchedulerHost for Clock {
     ) -> HostResult<()> {
         panic!("no update timer")
     }
-    /// Rejects callback polling through runtime turns.
-    fn waitForHostRuntimeTaskTurn(&self) -> HostRuntimeTurnFuture {
-        panic!("no update polling")
-    }
-    /// Rejects callback polling through delays.
-    fn waitForHostRuntimeDelay(&self, _: u64) -> HostRuntimeTurnFuture {
-        panic!("no update polling")
+    /// Exposes a controllable Host deadline without waiting for wall-clock time.
+    fn waitForHostRuntimeDelay(&self, delayMs: u64) -> HostRuntimeTurnFuture {
+        assert_eq!(delayMs, 10_000);
+        let elapsed = self.1.clone();
+        let waker = self.2.clone();
+        Box::pin(std::future::poll_fn(move |context| {
+            *waker.lock().unwrap() = Some(context.waker().clone());
+            if elapsed.load(Ordering::SeqCst) {
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }))
     }
 }
 
@@ -195,6 +217,7 @@ impl Fixture {
     fn new() -> Self {
         let storage = Arc::new(MemoryStorage::default());
         let http = Arc::new(ControlledHttpHost::default());
+        *http.probeBody.lock().unwrap() = Some(MSI.to_vec());
         let context = HostManager::new()
             .withRuntimeStorageHost(storage.clone())
             .withRuntimeStorageWriteHost(storage.clone())
@@ -291,6 +314,8 @@ async fn publishes_verified_package_after_clean_completion() {
 #[tokio::test]
 async fn rejects_truncated_html_oversized_and_failed_downloads() {
     for scenario in 0..6 {
+        // Each parallel probe batch receives a fresh executor cooperation budget.
+        tokio::task::yield_now().await;
         let fixture = Fixture::new();
         let mut future = Box::pin(GithubReleaseUtil::downloadAndPrepareFullUpdateWithProgress(
             packageUrl(),
@@ -334,6 +359,7 @@ async fn rejects_truncated_html_oversized_and_failed_downloads() {
 #[tokio::test]
 async fn cancellation_and_dropped_future_discard_only_their_attempt() {
     for scenario in 0..4 {
+        tokio::task::yield_now().await;
         let fixture = Fixture::new();
         let control = HttpDownloadControl::new();
         if scenario == 0 {

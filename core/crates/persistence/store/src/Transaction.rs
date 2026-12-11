@@ -11,6 +11,32 @@ pub use crate::SyncOperationStore::SyncOperationOrder as Revision;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Serializes JSON objects in historical key order independently of dependency features.
+pub(crate) struct CanonicalValue<'a>(pub &'a Value);
+impl Serialize for CanonicalValue<'_> {
+    fn serialize<S:serde::Serializer>(&self, serializer:S) -> std::result::Result<S::Ok,S::Error> {
+        use serde::ser::SerializeMap;
+        match self.0 {
+            Value::Object(values) => {
+                let ordered = values.iter().collect::<BTreeMap<_,_>>();
+                let mut map = serializer.serialize_map(Some(ordered.len()))?;
+                for (key,value) in ordered { map.serialize_entry(key,&CanonicalValue(value))?; }
+                map.end()
+            },
+            Value::Array(values) => serializer.collect_seq(values.iter().map(CanonicalValue)),
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
+/// Streams business values without cloning their JSON trees.
+pub(crate) struct CanonicalValues<'a>(pub &'a BTreeMap<String,Value>);
+impl Serialize for CanonicalValues<'_> {
+    fn serialize<S:serde::Serializer>(&self, serializer:S) -> std::result::Result<S::Ok,S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key,value)|(key,CanonicalValue(value))))
+    }
+}
+
 #[path = "transaction/Compaction.rs"]
 pub mod compaction;
 
@@ -38,7 +64,7 @@ pub(crate) fn operation_digest(operation:&crate::SyncOperationStore::SyncOperati
     if let Some(reference)=crate::SyncBlobIo::transaction_reference(operation)? {
         return Ok(reference.contentHash);
     }
-    digest(operation)
+    digest(&operation.with_payload(CanonicalValue(&operation.payload)))
 }
 
 /// Immutable identity union followed by business ordering, preserving each author's sequence.
@@ -68,15 +94,20 @@ pub fn ordered<T: PartialEq>(
             return Err("Conflicting transactions at the same origin sequence".into());
         }
     }
+    let mut ready = BTreeSet::new();
+    for (origin, queue) in &origins {
+        if let Some((_, (revision, _))) = queue.first_key_value() {
+            ready.insert((revision.clone(), origin.clone()));
+        }
+    }
     let mut output = Vec::new();
-    while let Some(origin) = origins
-        .iter()
-        .min_by_key(|(_, queue)| &queue.first_key_value().expect("nonempty queue").1 .0)
-        .map(|(origin, _)| origin.clone())
-    {
+    while let Some((_, origin)) = ready.pop_first() {
         let queue = origins.get_mut(&origin).expect("selected origin");
-        output.push(queue.pop_first().expect("nonempty queue").1 .1);
-        if queue.is_empty() {
+        let (_, (_, item)) = queue.pop_first().expect("nonempty queue");
+        output.push(item);
+        if let Some((_, (next, _))) = queue.first_key_value() {
+            ready.insert((next.clone(), origin));
+        } else {
             origins.remove(&origin);
         }
     }
@@ -354,6 +385,9 @@ pub struct Data {
     #[serde(skip)]
     pub sql: Option<std::sync::Arc<sql_snapshot::SqlSnapshot>>,
     pub revision: Option<Revision>,
+    /// Identifies an explicit restore that supersedes every earlier synchronization lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoration: Option<Revision>,
     pub deleted: BTreeSet<String>,
     pub aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -371,7 +405,7 @@ impl Serialize for Data {
 #[cfg(feature="full")]
 impl PartialEq for Data {
     fn eq(&self, other:&Self) -> bool {
-        self.owner == other.owner && self.revision == other.revision && self.deleted == other.deleted
+        self.owner == other.owner && self.revision == other.revision && self.restoration == other.restoration && self.deleted == other.deleted
             && self.aliases == other.aliases && self.versions == other.versions && self.additions == other.additions
             && if self.sql.is_none() && other.sql.is_none() { self.values == other.values } else {
                 matches!((self.values_digest(),other.values_digest()),(Ok(a),Ok(b)) if a==b)
@@ -379,10 +413,16 @@ impl PartialEq for Data {
     }
 }
 impl Data {
-    pub fn values_digest(&self) -> Result<String> {
+    /// Hashes business values and counts their canonical bytes in the same pass.
+    pub fn values_summary(&self) -> Result<(String, u64)> {
         #[cfg(feature="full")]
-        if let Some(sql)=&self.sql { return digest(&sql.values()); }
-        digest(&self.values)
+        if let Some(sql)=&self.sql { return serialized_digest(&sql.values()); }
+        serialized_digest(&CanonicalValues(&self.values))
+    }
+
+    /// Reads the business digest independently of replay metadata.
+    pub fn values_digest(&self) -> Result<String> {
+        self.values_summary().map(|(digest, _)| digest)
     }
 
     pub fn empty(owner: Owner) -> Self {
@@ -392,6 +432,7 @@ impl Data {
             #[cfg(feature="full")]
             sql: None,
             revision: None,
+            restoration: None,
             deleted: BTreeSet::new(),
             aliases: BTreeMap::new(),
             versions: BTreeMap::new(),
@@ -419,48 +460,97 @@ impl Data {
         Ok(())
     }
 
-    /// Publish the entire transaction only after all edits succeed.
+    /// Publish a transaction only after all edits succeed.
     pub fn apply(&mut self, transaction: &Transaction) -> Result<()> {
+        self.apply_batch(std::slice::from_ref(transaction))
+    }
+
+    /// Retains the caller's state if any edit in the batch fails.
+    pub fn apply_batch(&mut self, transactions: &[Transaction]) -> Result<()> {
+        if transactions.is_empty() { return Ok(()); }
+        *self = self.clone().into_applied_batch(transactions)?;
+        Ok(())
+    }
+
+    /// Consumes a private replay view; failure drops it before any state is published.
+    pub(crate) fn into_applied_batch(mut self, transactions: &[Transaction]) -> Result<Self> {
+        if transactions.is_empty() { return Ok(self); }
+        // Validate encoded scopes once; individual edits only decode their key or namespace.
+        let mut canonical_scopes = true;
+        let mut namespaces = BTreeMap::new();
+        for encoded in self.versions.keys().chain(self.additions.keys()) {
+            let scope = serde_json::from_str::<(String, Vec<Path>)>(encoded).map_err(|e|e.to_string())?;
+            canonical_scopes &= serde_json::to_string(&scope).map_err(|e|e.to_string())? == *encoded;
+            if scope.1 == [Path::Records] { namespaces.insert(scope.0, encoded.clone()); }
+        }
+        // Existing scopes can contain lists joined by a layout migration.
+        let mut unchecked_addition_scopes = self.additions.keys().cloned().collect();
+        for transaction in transactions {
+            self.apply_in_place(transaction, canonical_scopes, &mut namespaces, &mut unchecked_addition_scopes)?;
+        }
+        Ok(self)
+    }
+
+    /// Publish the entire transaction only after all edits succeed.
+    fn apply_in_place(
+        &mut self,
+        transaction: &Transaction,
+        canonical_scopes: bool,
+        namespaces: &mut BTreeMap<String, String>,
+        unchecked_addition_scopes: &mut BTreeSet<String>,
+    ) -> Result<()> {
         if transaction.target != Target::Data(self.owner.clone()) {
             return Err("Transaction owner/version is not ready".into());
         }
-        let mut staged = self.clone();
         for edit in &transaction.edits {
             if let Edit::Patch { key, set, delete } = edit {
                 for (field, value) in set {
-                    staged.apply_edit(
+                    self.apply_edit(
                         &Edit::Set {
                             key: key.clone(),
                             path: vec![Path::Field(field.clone())],
                             value: value.clone(),
                         },
                         &transaction.revision,
+                        canonical_scopes,
+                        namespaces,
+                        unchecked_addition_scopes,
                     )?;
                 }
                 for field in delete {
-                    staged.apply_edit(
+                    self.apply_edit(
                         &Edit::Delete {
                             key: key.clone(),
                             path: vec![Path::Field(field.clone())],
                         },
                         &transaction.revision,
+                        canonical_scopes,
+                        namespaces,
+                        unchecked_addition_scopes,
                     )?;
                 }
             } else {
-                staged.apply_edit(edit, &transaction.revision)?;
+                self.apply_edit(edit, &transaction.revision, canonical_scopes, namespaces, unchecked_addition_scopes)?;
             }
         }
-        if staged
+        if self
             .revision
             .as_ref()
             .is_none_or(|previous| newer(&transaction.revision, previous))
         {
-            staged.revision = Some(transaction.revision.clone());
+            self.revision = Some(transaction.revision.clone());
         }
-        *self = staged;
         Ok(())
     }
-    fn apply_edit(&mut self, edit: &Edit, revision: &Revision) -> Result<()> {
+    /// Applies one edit while preserving the replay order of retained increments.
+    fn apply_edit(
+        &mut self,
+        edit: &Edit,
+        revision: &Revision,
+        canonical_scopes: bool,
+        namespaces: &mut BTreeMap<String, String>,
+        unchecked_addition_scopes: &mut BTreeSet<String>,
+    ) -> Result<()> {
         if let Edit::ReplaceRecords { prefix, records } = edit {
             if prefix.is_empty() {
                 return Err("Empty record namespace".into());
@@ -490,7 +580,7 @@ impl Data {
                     },
                     None => Edit::Delete { key, path: vec![] },
                 };
-                self.apply_edit(&effect, revision)?;
+                self.apply_edit(&effect, revision, canonical_scopes, namespaces, unchecked_addition_scopes)?;
             }
             self.versions.retain(|encoded, previous| {
                 let (key, path): (String, Vec<Path>) =
@@ -503,6 +593,7 @@ impl Data {
                         &serde_json::to_string(&(key, Vec::<Path>::new())).expect("scope"),
                     )
             });
+            namespaces.insert(prefix.clone(), namespace.clone());
             self.versions.insert(namespace, revision.clone());
             return Ok(());
         }
@@ -513,10 +604,23 @@ impl Data {
             _ => unreachable!(),
         };
         let scope = (edit.key().to_owned(), path.clone());
+        let key_prefix = format!("[{},", serde_json::to_string(&scope.0).map_err(|e|e.to_string())?);
         let mut descendants = Vec::new();
-        for (encoded, previous) in &self.versions {
+        let mut replaced = Vec::new();
+        // Indexed key ranges and namespace ancestors replace a scan of every field per edit.
+        let candidates: Box<dyn Iterator<Item = (&String, &Revision)> + '_> = if canonical_scopes {
+            let ancestors = scope.0.char_indices().map(|(index, _)| index)
+                .chain([scope.0.len()]).filter_map(|end| namespaces.get(&scope.0[..end]))
+                .filter_map(|encoded| self.versions.get_key_value(encoded));
+            Box::new(self.versions.range(key_prefix.clone()..)
+                .take_while(|(encoded, _)| encoded.starts_with(&key_prefix)).chain(ancestors))
+        } else { Box::new(self.versions.iter()) };
+        for (encoded, previous) in candidates {
             let (key, ancestor): (String, Vec<Path>) =
                 serde_json::from_str(encoded).map_err(|e| e.to_string())?;
+            if key == scope.0 && ancestor.starts_with(path) && !newer(previous, revision) {
+                replaced.push(encoded.clone());
+            }
             if ancestor == [Path::Records] && scope.0.starts_with(&key) {
                 if newer(previous, revision) {
                     return Ok(());
@@ -541,19 +645,23 @@ impl Data {
         descendants.sort_by_key(|(path, _)| path.len());
         edit.apply(&mut self.values)?;
         if let Edit::Increment { delta, .. } = edit {
-            let additions = self
-                .additions
-                .entry(serde_json::to_string(&scope).map_err(|e| e.to_string())?)
-                .or_default();
-            additions.push(Addition {
+            let encoded = serde_json::to_string(&scope).map_err(|e| e.to_string())?;
+            let sort_existing = unchecked_addition_scopes.remove(&encoded);
+            let additions = self.additions.entry(encoded).or_default();
+            if sort_existing {
+                additions.sort_by(|left, right| left.revision.cmp(&right.revision));
+            }
+            // Insert after equal revisions, as the stable sort did.
+            let index = additions.partition_point(|addition| &addition.revision <= revision);
+            additions.insert(index, Addition {
                 revision: revision.clone(),
                 delta: *delta,
             });
-            additions.sort_by(|left, right| left.revision.cmp(&right.revision));
         } else {
             // A checkpoint contains totals and the still-relevant additive effects.
             // Retain only effects after this assignment and reapply them to its new value.
             for (encoded, additions) in &mut self.additions {
+                if canonical_scopes && !encoded.starts_with(&key_prefix) { continue; }
                 let (key, nested): (String, Vec<Path>) =
                     serde_json::from_str(encoded).map_err(|e| e.to_string())?;
                 if key != scope.0 || !nested.starts_with(path) {
@@ -590,11 +698,7 @@ impl Data {
                 };
                 restore.apply(&mut self.values)?;
             }
-            self.versions.retain(|encoded, previous| {
-                let (key, nested): (String, Vec<Path>) =
-                    serde_json::from_str(encoded).expect("validated scope");
-                key != scope.0 || !nested.starts_with(path) || newer(previous, revision)
-            });
+            for encoded in replaced { self.versions.remove(&encoded); }
             self.versions.insert(
                 serde_json::to_string(&scope).map_err(|e| e.to_string())?,
                 revision.clone(),
@@ -1189,7 +1293,12 @@ pub(crate) fn serialized_digest<T: Serialize>(value: &T) -> Result<(String, u64)
         fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
     }
     let mut writer = HashWriter { hash: Sha256::new(), bytes: 0 };
-    serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+    // JSON emits many tiny writes. Buffer them without changing the canonical bytes.
+    {
+        let mut buffered = std::io::BufWriter::with_capacity(8192, &mut writer);
+        serde_json::to_writer(&mut buffered, value).map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut buffered).map_err(|e| e.to_string())?;
+    }
     Ok((format!("{:x}", writer.hash.finalize()), writer.bytes))
 }
 
@@ -1206,28 +1315,30 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn token(&self) -> Result<String> {
+        #[cfg(feature = "full")]
+        if self.data.owner.backend == Backend::Sql
+            && (self.data.sql.is_some() || self.data.values.values().all(|value|
+                value.get("columns").is_some() && value.get("rows").is_some())) {
+            return self.sql_token(&sql_state::snapshot(self, false)?);
+        }
         digest(self)
+    }
+
+    /// Binds SQL replacement to current raw rows and exact replay metadata.
+    #[cfg(feature = "full")]
+    fn sql_token(&self, raw: &sql_state::Summary) -> Result<String> {
+        digest(&("sql-state-v1", &self.node, &self.data.owner, &self.data.revision,
+            &self.data.restoration, &self.data.deleted, &self.data.aliases, &self.data.versions,
+            &self.data.additions, raw, &self.covered, self.generation, &self.damage))
     }
     /// Compare the materialized file values/tables, independently of replay bookkeeping.
     pub fn content_digest(&self) -> Result<String> {
         self.data.values_digest()
     }
-    /// Owners may project local SQL bookkeeping out of comparisons while retaining the full CAS/export snapshot.
-    pub fn projected_content_digest(&self, project: impl Fn(&str, &Value) -> Result<Option<Value>>) -> Result<String> {
-        use std::borrow::Cow;
-        let values = self.data.values.iter().map(|(name, value)| {
-            if self.data.owner.backend == Backend::Sql && value["columns"].as_array().is_none_or(Vec::is_empty) {
-                return Err(format!("Missing synchronized SQL table: {name}"));
-            }
-            let content = match project(name, value)? {
-                Some(projected) => Cow::Owned(projected),
-                None => Cow::Borrowed(value),
-            };
-            Ok((name, content))
-        }).collect::<Result<BTreeMap<_, _>>>()?;
-        digest(&values)
+    /// Counts synchronized business bytes without including history or snapshot metadata.
+    pub fn content_summary(&self) -> Result<(String, u64)> {
+        self.data.values_summary()
     }
-
     /// Installs authoritative data without allocating a business revision.
     pub fn replace(&mut self, expected: &str, source: &Self) -> Result<bool> {
         if source.damage.is_some() { return Err("A damaged snapshot cannot be authoritative".into()); }
@@ -1267,8 +1378,12 @@ pub struct Manifest {
     pub owner: Owner,
     pub node: String,
     pub revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoration: Option<Revision>,
     pub token: String,
     pub digest: String,
+    /// Canonical synchronized content bytes, excluding local bookkeeping and journal history.
+    pub contentBytes: u64,
     #[serde(default)]
     pub damaged: bool,
 }
@@ -1280,6 +1395,7 @@ pub enum Source {
     Remote,
 }
 
+/// Gives explicit restore baselines priority, then compares ordinary synchronized contents.
 pub fn compare_manifests(local: &Manifest, remote: &Manifest) -> Result<Source> {
     if local.owner != remote.owner {
         return Err("Snapshots are not at the same format/layout".into());
@@ -1290,11 +1406,14 @@ pub fn compare_manifests(local: &Manifest, remote: &Manifest) -> Result<Source> 
         (true, true) => return Err(format!("Neither peer has a complete synchronized file: {}", local.owner.path)),
         _ => {},
     }
+    if local.restoration != remote.restoration {
+        return Ok(if local.restoration > remote.restoration { Source::Local } else { Source::Remote });
+    }
     if local.digest == remote.digest {
         return Ok(Source::Equal);
     }
     Ok(
-        if (&local.revision, &local.node) >= (&remote.revision, &remote.node) {
+        if (local.contentBytes, &local.revision, &local.node) >= (remote.contentBytes, &remote.revision, &remote.node) {
             Source::Local
         } else {
             Source::Remote
@@ -1303,18 +1422,21 @@ pub fn compare_manifests(local: &Manifest, remote: &Manifest) -> Result<Source> 
 }
 
 impl Snapshot {
+    /// Captures the business digest and byte count together with the complete CAS token.
     pub fn manifest(&self) -> Result<Manifest> {
-        self.manifest_with_digest(self.content_digest()?)
+        self.manifest_with_content(self.content_summary()?)
     }
 
-    /// Use the owner's content digest while retaining the complete snapshot token.
-    pub fn manifest_with_digest(&self, digest: String) -> Result<Manifest> {
+    /// Uses the owner's digest and byte count while retaining the complete snapshot token.
+    pub fn manifest_with_content(&self, (digest, contentBytes): (String, u64)) -> Result<Manifest> {
         Ok(Manifest {
             owner: self.data.owner.clone(),
             node: self.node.clone(),
             revision: self.data.revision.clone(),
+            restoration: self.data.restoration.clone(),
             token: self.token()?,
             digest,
+            contentBytes,
             damaged: self.damage.is_some(),
         })
     }
@@ -1346,6 +1468,8 @@ pub fn compare(local: &Snapshot, remote: &Snapshot) -> Result<Option<Correction>
 
 #[path = "transaction/Journal.rs"]
 mod journal;
+#[path = "transaction/PreferenceState.rs"]
+mod preference_state;
 #[cfg(feature = "full")]
 #[path = "transaction/FileIndex.rs"]
 mod file_index;
@@ -1362,6 +1486,10 @@ pub mod preference;
 #[cfg(feature="full")]
 #[path="transaction/SqlSnapshot.rs"]
 pub mod sql_snapshot;
+
+#[cfg(feature="full")]
+#[path="transaction/SqlState.rs"]
+pub(crate) mod sql_state;
 
 #[cfg(feature = "full")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1404,28 +1532,64 @@ pub(crate) struct Table {
     pub(crate) rows: Vec<Vec<Cell>>,
 }
 
-/// Projects explicitly declared local columns and identity-only rows out of SQL content comparisons.
-/// Sorting after projection prevents local row IDs from leaking back through row order.
+/// Compares alias graphs by their final identities within each collection and namespace.
+/// Equivalent chains and flattened edges compare equally; self receipts carry no equivalence.
+/// Cycles and conflicting targets retain their original edges as evidence for correction.
+/// Preference sources use `<namespace>\u{1f}<identity>` with bare targets in that namespace.
 #[cfg(feature = "full")]
-pub fn project_sql_table(value: &Value, local_columns: &[&str], identity: Option<(&str, &str)>) -> Result<Value> {
+pub fn project_sql_alias_closure(value: &Value, local_columns: &[&str], source: &str, target: &str) -> Result<Value> {
     let mut table: Table = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
     if table.rows.iter().any(|row| row.len() != table.columns.len()) {
         return Err("SQL content projection has an invalid row width".into());
     }
-    if let Some((from, to)) = identity {
-        let locate = |column| table.columns.iter().position(|name| name == column).ok_or("Missing identity column");
-        let (from,to) = (locate(from)?,locate(to)?);
-        table.rows.retain(|row| row[from] != row[to]);
+    let locate = |column: &str| table.columns.iter().position(|name| name == column).ok_or("Missing identity column");
+    let (from, to) = (locate(source)?, locate(target)?);
+    let text = |row: &[Cell], index: usize| match row.get(index) { Some(Cell::Text(value)) => Some(value.clone()), _ => None };
+    let split = |key: &str| match key.rsplit_once('\u{1f}') {
+        Some((namespace, identity)) => (namespace.to_owned(), identity.to_owned()),
+        None => (String::new(), key.to_owned()),
+    };
+    let retained = table.columns.iter().enumerate().filter_map(|(index, name)|
+        (!local_columns.contains(&name.as_str())).then_some(index)).collect::<BTreeSet<_>>();
+    // The remaining columns plus the namespace name one equivalence space: a name means different
+    // things in different collections and in different preference files, so chains never cross them.
+    let scope = retained.iter().copied().filter(|index| *index != from && *index != to).collect::<Vec<_>>();
+    let claimOf = |row: &[Cell]| -> Option<(Vec<String>, String, String)> {
+        let (namespace, key) = split(&text(row, from)?);
+        let mut space = scope.iter().map(|index| text(row, *index)).collect::<Option<Vec<String>>>()?;
+        space.push(namespace);
+        Some((space, key, split(&text(row, to)?).1))
+    };
+    let mut claims = BTreeMap::<(Vec<String>, String), BTreeSet<String>>::new();
+    for row in &table.rows {
+        let Some((scope, key, value)) = claimOf(row) else { continue };
+        if key != value { claims.entry((scope, key)).or_default().insert(value); }
     }
-    let retained = table.columns.iter().enumerate().filter_map(|(i,name)|
-        (!local_columns.contains(&name.as_str())).then_some(i)).collect::<BTreeSet<_>>();
-    table.columns = table.columns.into_iter().enumerate().filter_map(|(i,value)| retained.contains(&i).then_some(value)).collect();
+    table.rows.retain(|row| claimOf(row).is_none_or(|(_, key, value)| key != value));
     for row in &mut table.rows {
-        *row = std::mem::take(row).into_iter().enumerate().filter_map(|(i,value)| retained.contains(&i).then_some(value)).collect();
+        if let Some((scope, mut current, _)) = claimOf(row) {
+            let mut seen = BTreeSet::new();
+            while seen.insert(current.clone()) {
+                match claims.get(&(scope.clone(), current.clone())) {
+                    None => { row[to] = Cell::Text(current); break; }
+                    Some(targets) if targets.len() == 1 => current = targets.first().expect("one target").clone(),
+                    Some(_) => break,
+                }
+            }
+        }
+        *row = retained.iter().map(|index| row[*index].clone()).collect();
     }
+    table.columns = retained.into_iter().map(|index| table.columns[index].clone()).collect();
     table.rows.sort_by_cached_key(|row| serde_json::to_string(row).expect("SQL cells serialize"));
     table.rows.dedup();
     serde_json::to_value(table).map_err(|error| error.to_string())
+}
+
+/// One owner-declared conversion from `from` to `from + 1` on private logical SQL tables.
+#[cfg(feature = "full")]
+pub struct SqlMigration {
+    pub from: u32,
+    pub apply: fn(&mut crate::SqliteStore::SqliteTransaction<'_>) -> std::result::Result<(), crate::SqliteStore::SqliteStoreError>,
 }
 
 /// Logical SQL snapshots include only the owner's explicit synchronized tables, never physical pages.
@@ -1439,6 +1603,8 @@ pub struct SqlDataset<'a> {
     /// Returns immutable operation identity, business time, origin, sequence in that order.
     pub revisions: &'a str,
     pub cleanup: &'a str,
+    /// Explicit format steps shared by metadata interpretation and historical initialization.
+    pub migrations: &'a [SqlMigration],
     /// Restores an owner-validated declaration inside the same transaction as its rows.
     pub restore_schema: Option<fn(&mut crate::SqliteStore::SqliteTransaction<'_>, &Value) -> std::result::Result<(Vec<String>, bool), crate::SqliteStore::SqliteStoreError>>,
 }
@@ -1450,6 +1616,27 @@ pub(crate) fn sql_identifier(name: &str) -> String {
 
 #[cfg(feature = "full")]
 impl SqlDataset<'_> {
+    /// Advances declared format steps on private rows without changing history or business order.
+    fn migrate_data(&self, data: &mut Data) -> Result<()> {
+        let mut owner = data.owner.clone();
+        owner.format = self.owner.format;
+        if owner != self.owner || data.owner.format > owner.format { return Err("SQL snapshot owner or future format differs".into()); }
+        let steps = (data.owner.format..owner.format).map(|from| self.migrations.iter().find(|step| step.from == from)
+            .ok_or_else(|| format!("Missing SQL format migration from {from} for {}", owner.path))).collect::<Result<Vec<_>>>()?;
+        if !steps.is_empty() {
+            if data.sql.is_none() && !data.values.is_empty() {
+                data.sql = Some(sql_snapshot::SqlSnapshot::from_values(self.store.storage.clone()
+                    .ok_or("SQL host requires disk-backed synchronization staging")?, &data.values)?);
+                data.values.clear();
+            }
+            if let Some(sql) = &data.sql {
+                data.sql = Some(sql.migrate(self.tables, |tx| { for step in steps { (step.apply)(tx)?; } Ok(()) })?);
+            }
+            data.owner = owner;
+        }
+        Ok(())
+    }
+
     fn prepare(&self) -> Result<()> {
         compaction::prepare(self.store).map_err(|e|e.to_string())?;
         if self.store.queryOne("SELECT 1 FROM sqlite_master WHERE name='_operit_transaction_checkpoint'",vec![]).map_err(|e|e.to_string())?.is_none() { return Ok(()); }
@@ -1486,32 +1673,39 @@ impl SqlDataset<'_> {
         Ok(covered)
     }
 
-    fn snapshot_in(
+    /// Reads replay metadata independently of the synchronized business rows.
+    fn metadata_in(
         &self,
         tx: &mut crate::SqliteStore::SqliteTransaction<'_>,
     ) -> std::result::Result<Snapshot, crate::SqliteStore::SqliteStoreError> {
         let mut data = Data::empty(self.owner.clone());
         let mut covered = BTreeSet::new();
         let mut damage = None;
-        if let Some(row)=tx.queryOne("SELECT i.operation_id,m.data,i.original FROM _operit_transaction_initialization i JOIN _operit_initialization_metadata m ON m.id=i.id WHERE i.id=1",vec![])? {
+        if let Some(row)=tx.queryOne("SELECT i.operation_id,m.data,i.original FROM _operit_initialization_metadata m LEFT JOIN _operit_transaction_initialization i ON m.id=i.id WHERE m.id=1",vec![])? {
             let metadata:Value=serde_json::from_str(&row.get::<_,String>(1)?).map_err(sql_error)?;
-            let owner:Owner=serde_json::from_value(metadata["owner"].clone()).map_err(sql_error)?;
-            let original:String=row.get(2)?;
-            let fingerprint=serde_json::from_str::<crate::SyncOperationStore::SyncOperation>(&original).map_err(|e|e.to_string()).and_then(|op|digest(&op));
-            if owner!=self.owner || fingerprint.as_ref().ok().map(String::as_str)!=metadata["originalFingerprint"].as_str() {
-                damage=Some(digest(&original).map_err(sql_error)?);
-            } else { data.revision=serde_json::from_value(metadata["revision"].clone()).map_err(sql_error)?; }
+            let mut owner = Data::empty(serde_json::from_value(metadata["owner"].clone()).map_err(sql_error)?);
+            let compatible = self.migrate_data(&mut owner).is_ok();
+            let original:Option<String>=row.get(2)?;
+            let pending = metadata["pendingRestoration"] == Value::Bool(true);
+            let fingerprint = original.as_ref().map(|original| format!("{:x}", Sha256::digest(original.as_bytes())));
+            if !compatible || (!pending && (fingerprint.is_none() || fingerprint.as_deref()!=metadata["originalFingerprint"].as_str())) {
+                damage=Some(digest(&metadata).map_err(sql_error)?);
+            } else {
+                data.revision=serde_json::from_value(metadata["revision"].clone()).map_err(sql_error)?;
+                data.restoration=serde_json::from_value(metadata["restoration"].clone()).map_err(sql_error)?;
+            }
             tx.visitRows("SELECT id FROM _operit_initialization_coverage",vec![], &mut |row| {
                 covered.insert(row.valueAt(0)?.asString()?); Ok(())
             })?;
-            covered.insert(row.get(0)?);
+            if let Some(id) = row.get::<_,Option<String>>(0)? { covered.insert(id); }
         }
-        data.sql=Some(sql_snapshot::SqlSnapshot::capture(self.store.storage.clone().ok_or_else(||sql_error("SQL host requires disk-backed synchronization staging"))?,tx,self.tables)?);
+        let restorationSuffix = data.restoration.as_ref().map(|baseline| format!(":restore:{}:{}", baseline.createdAt, baseline.originDeviceId));
         tx.visitRows(self.revisions, vec![], &mut |row| {
             let id = row.get::<_, String>(0).map_err(|e|operit_host_api::HostError::new(e.to_string()))?;
             let revision = Revision { createdAt: row.get(1).map_err(|e|operit_host_api::HostError::new(e.to_string()))?, originDeviceId: row.get(2).map_err(|e|operit_host_api::HostError::new(e.to_string()))?, sequence: row.get(3).map_err(|e|operit_host_api::HostError::new(e.to_string()))? };
             // Sealed history supplies receipts; only uncovered edits advance the restored data.
-            if !covered.contains(&id) && !revision.originDeviceId.starts_with("~init:") {
+            if !covered.contains(&id) && !revision.originDeviceId.starts_with("~init:")
+                && restorationSuffix.as_ref().is_none_or(|suffix| revision.originDeviceId.ends_with(suffix)) {
                 data.revision = data.revision.take().max(Some(revision));
             }
             covered.insert(id);
@@ -1526,11 +1720,83 @@ impl SqlDataset<'_> {
         })
     }
 
+    /// Captures transferable rows only for exports, initialization and replacement.
+    fn snapshot_in(&self, tx: &mut crate::SqliteStore::SqliteTransaction<'_>) -> std::result::Result<Snapshot, crate::SqliteStore::SqliteStoreError> {
+        let mut snapshot = self.metadata_in(tx)?;
+        snapshot.data.sql = Some(sql_snapshot::SqlSnapshot::capture(self.store.storage.clone()
+            .ok_or_else(||sql_error("SQL host requires disk-backed synchronization staging"))?, tx, self.tables)?);
+        Ok(snapshot)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.prepare()?;
         self.store
             .transaction(|tx| self.snapshot_in(tx))
             .map_err(|e| e.to_string())
+    }
+
+    /// Reads incremental raw and business roots without constructing a transferable snapshot.
+    pub fn manifest(&self, validate: fn(&BTreeMap<String, Value>) -> Result<()>) -> Result<Manifest> {
+        self.prepare()?;
+        self.store.transaction(|tx| {
+            let schema = sql_state::schema(tx, self.tables).map_err(sql_error)?;
+            let damaged_schema = validate(&schema).is_err() || schema.values().any(|table|
+                table["columns"].as_array().is_none_or(Vec::is_empty) || table["primaryKey"].as_array().is_none_or(Vec::is_empty));
+            let (metadata, raw, content) = if damaged_schema {
+                // A malformed owner still supplies exact CAS evidence so a healthy peer can repair it.
+                let snapshot = self.snapshot_in(tx)?;
+                let raw = sql_state::snapshot(&snapshot, false).map_err(sql_error)?;
+                (snapshot, raw.clone(), raw)
+            } else {
+                let [raw, content] = sql_state::current(tx, &self.owner, self.tables).map_err(sql_error)?;
+                (self.metadata_in(tx)?, raw, content)
+            };
+            let damaged = damaged_schema || metadata.damage.is_some();
+            Ok(Manifest { owner: self.owner.clone(), node: self.node.clone(), revision: metadata.data.revision.clone(),
+                restoration: metadata.data.restoration.clone(), token: metadata.sql_token(&raw).map_err(sql_error)?,
+                digest: content.hash, contentBytes: content.bytes, damaged })
+        }).map_err(|e|e.to_string())
+    }
+
+    /// Establishes restore authority using metadata only; synchronization exports its contents later.
+    pub fn rebase(&self, mut restoration: Revision, resetTables: &[&str],
+        retire: impl FnOnce(&mut crate::SqliteStore::SqliteTransaction<'_>) -> std::result::Result<(),crate::SqliteStore::SqliteStoreError>) -> Result<()> {
+        self.prepare()?;
+        self.store.transaction(|tx| {
+            if let Some(row) = tx.queryOne("SELECT data FROM _operit_initialization_metadata WHERE id=1", vec![])? {
+                let metadata:Value = serde_json::from_str(&row.get::<_,String>(0)?).map_err(sql_error)?;
+                let previous:Option<Revision> = serde_json::from_value(metadata["restoration"].clone()).map_err(sql_error)?;
+                if let Some(previous) = previous {
+                    restoration.createdAt = restoration.createdAt.max(previous.createdAt.saturating_add(1));
+                }
+            }
+            for table in resetTables {
+                tx.execute(&format!("DELETE FROM {}", sql_identifier(table)), vec![])?;
+            }
+            let origin = format!("~restore:{}:{}", restoration.createdAt, restoration.originDeviceId);
+            let id = format!("{origin}:1");
+            compaction::seal_identity(tx.raw(), &id, &origin, 1, restoration.createdAt, "")?;
+            tx.execute("INSERT OR IGNORE INTO _operit_initialization_coverage SELECT opId FROM sync_sql_operations", vec![])?;
+            tx.execute("INSERT OR IGNORE INTO _operit_initialization_coverage SELECT operation_id FROM _operit_transaction_initialization", vec![])?;
+            tx.execute("INSERT OR IGNORE INTO _operit_initialization_coverage VALUES(?1)", vec![crate::SqliteStore::SqliteValue::Text(id)])?;
+            tx.execute("DELETE FROM _operit_transaction_initialization", vec![])?;
+            let metadata = serde_json::to_string(&serde_json::json!({"owner":self.owner,"revision":restoration,"restoration":restoration,"pendingRestoration":true})).map_err(sql_error)?;
+            tx.execute("INSERT INTO _operit_initialization_metadata VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data", vec![crate::SqliteStore::SqliteValue::Text(metadata)])?;
+            retire(tx)
+        }).map_err(|e| e.to_string())
+    }
+
+    /// Materializes a pending restore initializer only when synchronization requests an export.
+    pub fn publishRestoration(&self) -> Result<()> {
+        self.prepare()?;
+        self.store.transaction(|tx| {
+            let Some(row) = tx.queryOne("SELECT data FROM _operit_initialization_metadata WHERE id=1", vec![])? else { return Ok(()); };
+            let metadata:Value = serde_json::from_str(&row.get::<_,String>(0)?).map_err(sql_error)?;
+            if metadata["pendingRestoration"] != Value::Bool(true) { return Ok(()); }
+            let snapshot = self.snapshot_in(tx)?;
+            let operation = compaction::Initialization::from_snapshot(&snapshot).operation(self.domain(), false).map_err(sql_error)?;
+            compaction::save_initialization(tx, &operation, &snapshot.covered, &snapshot.data)
+        }).map_err(|e| e.to_string())
     }
 
     pub fn repair(&self, expected: &str, source: &Snapshot) -> Result<bool> {
@@ -1552,28 +1818,18 @@ impl SqlDataset<'_> {
         self.receive_validated_initialization(operation,initialization,replay)
     }
 
-    pub(crate) fn receive_validated_initialization(&self,operation:&crate::SyncOperationStore::SyncOperation,initialization:compaction::Initialization,
+    /// Selects and installs a decoded initializer against one transaction-local state.
+    pub(crate) fn receive_validated_initialization(&self,operation:&crate::SyncOperationStore::SyncOperation,mut initialization:compaction::Initialization,
         replay:impl FnOnce(&mut crate::SqliteStore::SqliteTransaction<'_>,&Snapshot)->std::result::Result<(),crate::SqliteStore::SqliteStoreError>)->Result<bool> {
+        self.migrate_data(&mut initialization.data)?;
         if initialization.data.owner != self.owner || operation.domain != self.domain() { return Err("Initialization owner differs".into()); }
         if self.coverage()?.contains(&operation.opId) { return Ok(false); }
-        let current = self.snapshot()?;
-        if let Some(previous) = if current.damage.is_none() { self.initialization()? } else { None } {
-
-            if !initialization.covered.contains(&previous.opId)
-                && (current.data.revision.as_ref(), &previous.opId) >= (initialization.data.revision.as_ref(), &operation.opId) {
-                return Ok(false);
-            }
-        }
-        let expected = current.token()?;
-        drop(current);
         let source = Snapshot { damage: None, node: self.node.clone(), generation: 0,
             data: initialization.data, covered: initialization.covered };
-        if !self.commit_snapshot(&expected, std::borrow::Cow::Owned(source), initialization.definition, Some(operation), replay)? {
-            return Err("SQL owner changed while receiving initialization; retry required".into());
-        }
-        Ok(true)
+        self.commit_snapshot("", std::borrow::Cow::Owned(source), initialization.definition, Some(operation), replay)
     }
 
+    /// Keeps initializer selection and replay atomic while corrections retain their exported CAS boundary.
     fn commit_snapshot(&self, expected: &str, mut source: std::borrow::Cow<'_ ,Snapshot>, definition: Option<Value>,
         original: Option<&crate::SyncOperationStore::SyncOperation>,
         retire: impl FnOnce(&mut crate::SqliteStore::SqliteTransaction<'_>, &Snapshot) -> std::result::Result<(),crate::SqliteStore::SqliteStoreError>) -> Result<bool> {
@@ -1585,18 +1841,49 @@ impl SqlDataset<'_> {
         }
         let mut changed = false;
         let repaired = self.store.transaction(|tx| {
-            let current = self.snapshot_in(tx)?;
-            let expected = if expected.is_empty() {
+            let mut current = self.metadata_in(tx)?;
+            if let Some(operation) = original {
+                // The initializer is immutable, but local edits continue during download and decoding.
+                // Select it under the same lock used to install it and replay uncovered local originals.
+                if current.covered.contains(&operation.opId)
+                    || source.data.restoration < current.data.restoration { return Ok(false); }
+                if let Some(previous) = if current.damage.is_none() { compaction::initialization(tx)? } else { None } {
+                    if source.data.restoration == current.data.restoration
+                        && !source.covered.contains(&previous.opId)
+                        && (current.data.revision.as_ref(), &previous.opId) >= (source.data.revision.as_ref(), &operation.opId) {
+                        return Ok(false);
+                    }
+                }
+            } else if expected.is_empty() {
                 // Provisioning requires an empty database with no initialization or history.
                 let initialized = tx.queryOne("SELECT 1 FROM _operit_transaction_initialization WHERE id=1", vec![])?.is_some();
-                let occupied = current.data.sql.as_ref().ok_or_else(||sql_error("Missing SQL snapshot staging"))?.has_rows().map_err(sql_error)?;
+                let mut occupied = false;
+                for table in self.tables {
+                    occupied |= tx.queryOne(&format!("SELECT 1 FROM {} LIMIT 1", sql_identifier(table)), vec![])?.is_some();
+                }
                 if initialized || !current.covered.is_empty() || occupied { return Ok(false); }
-                current.token().map_err(sql_error)?
-            } else { expected.to_owned() };
+            } else {
+                let schema = sql_state::schema(tx, self.tables).map_err(sql_error)?;
+                let damaged = schema.values().any(|table| table["columns"].as_array().is_none_or(Vec::is_empty)
+                    || table["primaryKey"].as_array().is_none_or(Vec::is_empty));
+                let raw = if damaged {
+                    sql_state::snapshot(&self.snapshot_in(tx)?, false).map_err(sql_error)?
+                } else { sql_state::current(tx, &self.owner, self.tables).map_err(sql_error)?[0].clone() };
+                if current.sql_token(&raw).map_err(sql_error)? != expected { return Ok(false); }
+            }
             if source.damage.is_some() { return Err(sql_error("A damaged snapshot cannot be authoritative")); }
-            if current.token().map_err(sql_error)? != expected { return Ok(false); }
             if current.data.owner != source.data.owner { return Err(sql_error("Snapshot owners or migrations differ")); }
-            changed = current.data != source.data;
+            // Unequal replay metadata already proves a state change. Read rows only when
+            // equal metadata requires comparing business values before replacement.
+            changed = current.data.owner != source.data.owner || current.data.revision != source.data.revision
+                || current.data.restoration != source.data.restoration || current.data.deleted != source.data.deleted
+                || current.data.aliases != source.data.aliases || current.data.versions != source.data.versions
+                || current.data.additions != source.data.additions;
+            if !changed {
+                current.data.sql = Some(sql_snapshot::SqlSnapshot::capture(self.store.storage.clone()
+                    .ok_or_else(||sql_error("SQL host requires disk-backed synchronization staging"))?, tx, self.tables)?);
+                changed = current.data != source.data;
+            }
             let source=source.to_mut();
             source.generation = current.generation.checked_add(1).ok_or_else(||sql_error("Snapshot generation overflow"))?;
             source.node = current.node;
@@ -1616,7 +1903,7 @@ impl SqlDataset<'_> {
             if let Some(operation) = original {
                 compaction::save_initialization(tx, operation, &source.covered,&source.data)?;
             } else {
-                let mut initialization = compaction::Initialization::from_snapshot(&source);
+                let mut initialization = compaction::Initialization::from_snapshot(&*source);
                 initialization.definition = definition;
                 compaction::save_initialization(tx, &initialization.operation(self.domain(),false).map_err(sql_error)?, &source.covered,&source.data)?;
             }

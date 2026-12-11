@@ -8,10 +8,15 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 use operit_host_api::HostManager::HostManager;
 mod audio_playback;
+#[cfg(target_os = "android")]
+mod bundled_resources;
+#[cfg(target_os = "android")]
+pub use bundled_resources::AndroidBundledResourceHost;
 mod bluetooth;
 mod document_filesystem;
 mod filesystem;
 mod http;
+mod update_base;
 #[cfg(target_os = "android")]
 mod jni_thread;
 #[cfg(target_os = "android")]
@@ -29,11 +34,16 @@ mod secret_store;
 mod service_discovery;
 mod system_operation;
 mod terminal;
+mod terminal_chroot;
+#[cfg(target_os = "android")]
+pub use terminal_chroot::enter as androidEnterChroot;
+mod terminal_termux;
 #[path = "../../common/terminal_command.rs"]
 mod terminal_command;
 mod terminal_privilege;
+mod terminal_storage;
 #[cfg(target_os = "android")]
-pub use terminal::androidPrivilegedPtyOperation;
+pub use terminal::{androidExecShellProcess, androidPrivilegedPtyOperation};
 mod tts_playback;
 mod tts_synthesis;
 mod web_visit;
@@ -64,6 +74,8 @@ pub use runtime_storage::AndroidRuntimeStorageHost;
 pub use secret_store::{clearAndroidHostSecretStoreBridge, setAndroidHostSecretStoreBridge};
 pub use system_operation::AndroidSystemOperationHost;
 pub use terminal::AndroidTerminalHost;
+pub use terminal_storage::androidTerminalStorageOperation;
+pub use terminal_termux::TermuxLauncher;
 pub use tts_playback::{AndroidTtsPlaybackCommand, AndroidTtsPlaybackHost};
 pub use tts_synthesis::AndroidTtsSynthesisHost;
 pub use web_visit::AndroidWebVisitHost;
@@ -160,9 +172,11 @@ fn createBaseRuntimeHostManager(
     .withWebSocketHost(Arc::new(AndroidHttpHost::new()))
     .withHttpServerHost(Arc::new(operit_host_native_common::NativeHttpServerHost))
     .withTcpHost(Arc::new(operit_host_native_common::NativeTcpHost))
+    .withIceHost(Arc::new(operit_host_native_common::NativeIceHost))
     .withSerialPortHost(Arc::new(operit_host_native_common::NativeSerialPortHost))
     .withArchiveStagingHost(archiveStagingHost)
     .withRuntimeStorageWriteHost(runtimeStorageWriteHost)
     .withHostJavaScriptRuntimeHost(Arc::new(AndroidHostJavaScriptRuntimeHost::new()))
     .withHostRuntimeTaskSchedulerHost(Arc::new(AndroidHostRuntimeTaskSchedulerHost::new()))
 }
+mod update_apk;

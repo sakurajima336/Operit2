@@ -11,7 +11,7 @@ use crate::SyncOperationStore::{
 };
 use operit_host_api::PluginStorage::*;
 use operit_host_api::{RuntimeSqliteHost, RuntimeStorageHost, SqliteValue};
-use operit_util::RuntimeStorageLayout::{runtimeStorageOwnership, RuntimeStorageOwnership, PLUGIN_DATA_SPACE_DIR_PATH, PLUGIN_DATA_DEVICE_DIR_PATH};
+use operit_util::RuntimeStorageLayout::{runtimeStorageOwnership, RuntimeStorageOwnership};
 pub use operit_util::PluginStoragePaths::resolveStoragePath;
 use operit_util::PluginStoragePaths::storageNamespace;
 use serde_json::Value;
@@ -87,7 +87,7 @@ struct Database {
 }
 
 /// Preserves the durable database identity carried by a change transaction.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     pub path: String,
@@ -1308,7 +1308,13 @@ pub fn ownsFile(host: Arc<dyn RuntimeStorageHost>, path: &str) -> Result<bool, S
         .iter()
         .find_map(|suffix| path.strip_suffix(suffix))
         .unwrap_or(path);
-    if database.ends_with(".preferences.json") && [PLUGIN_DATA_SPACE_DIR_PATH, PLUGIN_DATA_DEVICE_DIR_PATH].iter().any(|root| database.strip_prefix(root).is_some_and(|relative| relative.starts_with('/'))) {
+    // Ownership comes from the database's live namespace, not from a copied
+    // marker. Workspace/output copies (even with stale or invalid markers)
+    // remain ordinary files on both the sending and receiving nodes.
+    if storageNamespace(database).is_err() {
+        return Ok(false);
+    }
+    if database.ends_with(".preferences.json") {
         resolveStoragePath(database).map_err(failure)?;
         return Ok(true);
     }
@@ -1316,12 +1322,19 @@ pub fn ownsFile(host: Arc<dyn RuntimeStorageHost>, path: &str) -> Result<bool, S
     if !host.exists(&marker)? {
         return Ok(false);
     }
-    let manifest: Manifest =
-        decodeManifest(serde_json::from_slice(&host.readBytes(&marker)?).map_err(|error| failure(error.to_string()))?)?;
+    let manifest = readStorageMarker(host.as_ref(), &marker)?;
     if manifest.path != database {
-        return Err(failure("Storage marker identity mismatch"));
+        return Err(failure(format!("Storage marker identity mismatch at {marker}: expected path {database:?}, found {:?}", manifest.path)));
     }
     Ok(true)
+}
+
+fn readStorageMarker(host: &dyn RuntimeStorageHost, marker: &str) -> Result<Manifest, SqliteStoreError> {
+    let bytes = host.readBytes(marker)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| failure(error.to_string()))
+        .and_then(decodeManifest)
+        .map_err(|error| failure(format!("Invalid storage marker at {marker}: {error}")))
 }
 
 /// Removes discovery metadata before an explicitly authorized plugin uninstall deletes its files.
@@ -1344,11 +1357,15 @@ fn registerFile(
     let marker = format!("{}.operit-storage.json", manifest.path);
     let mut current = manifest.clone();
     if host.exists(&marker)? {
-        let stored = decodeManifest(serde_json::from_slice(&host.readBytes(&marker)?).map_err(|error| failure(error.to_string()))?)?;
+        let stored = readStorageMarker(host.as_ref(), &marker)?;
         if stored.path != manifest.path || stored.owner != manifest.owner
             || stored.kind != manifest.kind || stored.sync != manifest.sync
         {
-            return Err(failure("Storage marker conflicts with database identity"));
+            return Err(failure(format!(
+                "Storage marker conflicts with database identity at {marker}: expected path={:?} owner={:?} kind={} sync={}, found path={:?} owner={:?} kind={} sync={}",
+                manifest.path, manifest.owner, kindName(&manifest.kind), manifest.sync,
+                stored.path, stored.owner, kindName(&stored.kind), stored.sync,
+            )));
         }
         current.merge = mergeDescriptorForOpen(stored.merge.clone(), manifest.merge.clone())?;
         if current.merge == stored.merge {
@@ -1356,7 +1373,7 @@ fn registerFile(
         }
     }
     let content = serde_json::to_vec(&current).map_err(|error| failure(error.to_string()))?;
-    host.writeBytes(&marker, &content)?;
+    host.writeBytesAtomically(&marker, &content)?;
     Ok(())
 }
 
@@ -1396,12 +1413,13 @@ pub fn receipt(
         let result = (|| -> Result<(), SqliteStoreError> {
             let store = openSyncedDatabase(host.clone(), &path)?.store;
             crate::Transaction::compaction::prepare(&store)?;
-            for row in store.queryRows(
+            store.visitRows(
                 "SELECT origin,sequence FROM _operit_log UNION SELECT origin,sequence FROM _operit_compacted ORDER BY origin,sequence",
-                Vec::new(),
-            )? {
-                receipt.observe(&row.get::<_, String>(0)?, row.get(1)?);
-            }
+                Vec::new(), &mut |row| {
+                    receipt.observe(&row.valueAt(0)?.asString()?, row.valueAt(1)?.asI64()?);
+                    Ok(())
+                },
+            )?;
             if let Some((_,origin,sequence)) = crate::Transaction::compaction::initialization_identity(&store)? { receipt.observe(&origin,sequence); }
             crate::Transaction::compaction::observe_coverage(&store,&mut receipt)?;
             Ok(())
@@ -1430,7 +1448,7 @@ fn withSyncDataset<R>(host: Arc<dyn RuntimeSqliteHost>, path: &str, node: &str,
         owner: crate::Transaction::Owner { backend: crate::Transaction::Backend::Sql, path: path.into(), format: 1, layout: 1 },
         node: node.into(), tables: &names,
         cleanup: "DELETE FROM _operit_dirty",
-        restore_schema: Some(restoreSnapshotSchema),
+        migrations: &[], restore_schema: Some(restoreSnapshotSchema),
         revisions: "SELECT origin || ':' || sequence,created_at,origin,sequence FROM _operit_log UNION SELECT id,business_time,origin,sequence FROM _operit_compacted" })
 }
 
@@ -1524,13 +1542,13 @@ pub fn syncCoverage(host: Arc<dyn RuntimeSqliteHost>, path: &str) -> Result<BTre
     withSyncDataset(host, path, "", |dataset| dataset.coverage())
 }
 
-/// Compares synchronized plugin records independently of local materialization bookkeeping.
-pub fn snapshotContentDigest(snapshot: &crate::Transaction::Snapshot) -> Result<String, String> {
-    let mut values=snapshot.data.values.clone();
-    if let Some(sql)=&snapshot.data.sql {
-        for (name,columns) in &sql.columns { values.insert(name.clone(),serde_json::json!({"columns":columns})); }
-        values.insert("_operit_tables".into(),sql.table("_operit_tables")?);
-    }
+/// Reads the indexed current state without constructing a complete SQL snapshot.
+pub fn syncManifest(host: Arc<dyn RuntimeSqliteHost>, path: &str, node: &str) -> Result<crate::Transaction::Manifest, String> {
+    withSyncDataset(host, path, node, |dataset| dataset.manifest(validateSnapshotSchema))
+}
+
+/// Validates declared synchronized tables independently of their business row payloads.
+fn validateSnapshotSchema(values: &BTreeMap<String, Value>) -> Result<(), String> {
     for (name, columns) in [
         ("_operit_versions", &["collection", "key", "created_at", "origin", "sequence"][..]),
         ("_operit_merge_map", &["collection", "origin", "remote_key", "canonical_key"][..]),
@@ -1556,15 +1574,18 @@ pub fn snapshotContentDigest(snapshot: &crate::Transaction::Snapshot) -> Result<
     if values.keys().filter(|name|!name.starts_with("_operit_")).cloned().collect::<BTreeSet<_>>() != declared {
         return Err("Synchronized SQL declarations are incomplete".into());
     }
-    if let Some(sql)=&snapshot.data.sql { return sql.content_digest(&snapshot.data.owner); }
-    snapshot.projected_content_digest(|table, value| match table {
-        // Derived reference/name projection may allocate a device-local CAS token.
-        "_operit_values" => crate::Transaction::project_sql_table(value, &["version"], None).map(Some),
-        // A receipt's self mapping and the origin recording an equivalent alias do not change its meaning.
-        // Real aliases remain in the comparison so an identity disagreement still requires correction.
-        "_operit_merge_map" => crate::Transaction::project_sql_table(value, &["origin"], Some(("remote_key", "canonical_key"))).map(Some),
-        _ => Ok(None),
-    })
+    Ok(())
+}
+
+/// Uses the same projected Merkle state for transferred snapshots and live SQL records.
+pub fn snapshotContentSummary(snapshot: &crate::Transaction::Snapshot) -> Result<(String, u64), String> {
+    if let Some(sql) = &snapshot.data.sql {
+        let mut schema = sql.columns.iter().map(|(name, columns)|
+            (name.clone(), serde_json::json!({"columns":columns}))).collect::<BTreeMap<_, _>>();
+        schema.insert("_operit_tables".into(), sql.table("_operit_tables")?);
+        validateSnapshotSchema(&schema)?;
+    } else { validateSnapshotSchema(&snapshot.data.values)?; }
+    crate::Transaction::sql_state::snapshot(snapshot, true).map(|summary| (summary.hash, summary.bytes))
 }
 
 /// Restores the source declaration and data as one authoritative baseline.
@@ -1639,6 +1660,16 @@ pub fn exportWithBudget<K: SyncOperationKnowledge>(
     limit: usize,
     maxBytes: usize,
 ) -> Result<(Vec<SyncOperation>, Vec<String>), SqliteStoreError> {
+    let (planned, mut errors) = planOperationsSince(host, clock, domains, limit)?;
+    let (operations, failures) = crate::SyncOperationStore::readPlannedSyncOperations(planned, limit, maxBytes, Ok).map_err(failure)?;
+    errors.extend(failures);
+    Ok((operations, errors))
+}
+
+/// Plans database outbox identities before the combined page reads any payload.
+pub fn planOperationsSince<K: SyncOperationKnowledge>(
+    host: Arc<dyn RuntimeSqliteHost>, clock: &K, domains: &[String], limit: usize,
+) -> Result<(Vec<crate::SyncOperationStore::PlannedSyncOperation>, Vec<String>), SqliteStoreError> {
     if !domains.is_empty()
         && !domains
             .iter()
@@ -1659,9 +1690,20 @@ pub fn exportWithBudget<K: SyncOperationKnowledge>(
             crate::Transaction::compaction::prepare(&store)?;
             let mut entries = Vec::new();
             if let Some((_,origin,sequence)) = crate::Transaction::compaction::initialization_identity(&store)? {
+                // Every seal rotates the checkpoint identity; peers that already
+                // cover the sealed history rebuild it from ordinary records.
                 if !clock.containsSequence(&origin,sequence) {
-                    let size: i64 = store.queryOne("SELECT length(CAST(original AS BLOB)) FROM _operit_transaction_initialization WHERE id=1", vec![])?.ok_or_else(||failure("Missing initialization"))?.get(0)?;
-                    entries.push((0,origin,sequence,stores.len(),usize::try_from(size).map_err(|_|failure("Invalid initialization size"))?));
+                    if let Some(reason) = crate::Transaction::compaction::initialization_transfer_reason(&store,clock)? {
+                        let size: i64 = store.queryOne("SELECT length(CAST(original AS BLOB)) FROM _operit_transaction_initialization WHERE id=1", vec![])?.ok_or_else(||failure("Missing initialization"))?.get(0)?;
+                        let shortOrigin = origin.trim_start_matches("~init:").get(..12).unwrap_or(origin.trim_start_matches("~init:"));
+                        operit_util::AppLogger::AppLogger::i("CoreSyncTrace", &format!(
+                            "sync_checkpoint.export path={path} origin={shortOrigin} sequence={sequence} bytes={size} reason={}",
+                            reason.as_str()));
+                        entries.push((0,origin,sequence,stores.len()));
+                    } else {
+                        operit_util::AppLogger::AppLogger::trace("CoreSyncTrace", &format!(
+                            "sync_checkpoint.covered path={path} origin={}", origin.trim_start_matches("~init:")));
+                    }
                 }
             }
             for row in store.queryRows(
@@ -1676,7 +1718,7 @@ pub fn exportWithBudget<K: SyncOperationKnowledge>(
                         break;
                     };
                     let rows = store.queryRows(
-                        "SELECT sequence,created_at,length(payload) FROM _operit_log WHERE origin=?1 AND sequence>=?2 AND outgoing=1 ORDER BY sequence LIMIT ?3",
+                        "SELECT sequence,created_at FROM _operit_log WHERE origin=?1 AND sequence>=?2 AND outgoing=1 ORDER BY sequence LIMIT ?3",
                         vec![SqliteValue::Text(origin.clone()), SqliteValue::Integer(next), SqliteValue::Integer(limit.min(256) as i64)],
                     )?;
                     if rows.is_empty() {
@@ -1687,14 +1729,11 @@ pub fn exportWithBudget<K: SyncOperationKnowledge>(
                         if clock.containsSequence(&origin, cursor) {
                             continue;
                         }
-                        let bytes = usize::try_from(row.get::<_, i64>(2)?)
-                            .map_err(|_| failure("Invalid transaction payload length"))?;
                         entries.push((
                             row.get::<_, i64>(1)?,
                             origin.clone(),
                             cursor,
                             stores.len(),
-                            bytes,
                         ));
                         missing += 1;
                         if missing == limit {
@@ -1715,42 +1754,26 @@ pub fn exportWithBudget<K: SyncOperationKnowledge>(
     }
     planned.sort();
     let mut operations = Vec::new();
-    let mut bytes = 0usize;
-    for (createdAt, origin, sequence, storeIndex, size) in planned {
-        if operations.len() >= limit {
-            break;
-        }
-        if !operations.is_empty() && bytes.saturating_add(size) > maxBytes {
-            break;
-        }
+    for (createdAt, origin, sequence, storeIndex) in planned.into_iter().take(limit) {
         let (path, store) = &stores[storeIndex];
-        let result = (|| -> Result<SyncOperation, SqliteStoreError> {
-            if origin.starts_with("~init:") {
-                return readInitialization(store)?.ok_or_else(||failure("Missing initialization"));
+        if origin.starts_with("~init:") {
+            match readInitialization(store).and_then(|operation| operation.ok_or_else(||failure("Missing initialization"))) {
+                Ok(operation) => operations.push(crate::SyncOperationStore::PlannedSyncOperation::ready(operation)),
+                Err(error) => errors.push(format!("export path={path} origin={origin} sequence={sequence}: {error}")),
             }
-            let payload: String = store
-                .queryRows(
-                    "SELECT payload FROM _operit_log WHERE origin=?1 AND sequence=?2",
-                    vec![
-                        SqliteValue::Text(origin.clone()),
-                        SqliteValue::Integer(sequence),
-                    ],
-                )?
-                .into_iter()
-                .next()
-                .ok_or_else(|| failure("Missing synchronization payload"))?
-                .get(0)?;
-            Ok(storageOperation(&origin, sequence, createdAt,
-                serde_json::from_str(&payload).map_err(|e|failure(e.to_string()))?))
-        })();
-        match result {
-            Ok(operation) => {
-                bytes = bytes.saturating_add(size);
-                operations.push(operation);
-            }
-            Err(error) => errors.push(format!(
-                "export path={path} origin={origin} sequence={sequence}: {error}"
-            )),
+        } else {
+            let store = store.clone();
+            operations.push(crate::SyncOperationStore::PlannedSyncOperation {
+                id: format!("{origin}:{sequence}"), revision: crate::Transaction::Revision {
+                    createdAt, originDeviceId: origin.clone(), sequence,
+                }, read: Box::new(move || {
+                    let row = store.queryOne("SELECT payload FROM _operit_log WHERE origin=?1 AND sequence=?2",
+                        vec![SqliteValue::Text(origin.clone()),SqliteValue::Integer(sequence)]).map_err(|error|error.to_string())?
+                        .ok_or("Missing synchronization payload")?;
+                    let payload: String = row.get(0).map_err(|error|error.to_string())?;
+                    Ok(storageOperation(&origin, sequence, createdAt, serde_json::from_str(&payload).map_err(|error|error.to_string())?))
+                }),
+            });
         }
     }
     Ok((operations, errors))
@@ -2064,6 +2087,17 @@ impl MergeCollection {
             None => tx.queryRows("SELECT key,value FROM _operit_values WHERE collection=?1 ORDER BY key", vec![SqliteValue::Text(self.name.clone())])?
                 .into_iter().map(|row| Ok((row.get(0)?, serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| failure(error.to_string()))?))).collect(),
         }
+    }
+
+    /// Tests a known identity through its primary key without reading the collection.
+    fn contains(&self, tx: &mut SqliteTransaction<'_>, key: &str) -> Result<bool, SqliteStoreError> {
+        let row = match &self.table {
+            Some(table) => tx.queryOne(&format!("SELECT 1 FROM {} WHERE {}=?1",
+                identifier(&self.name)?, identifier(&table.primary_key)?), vec![SqliteValue::Text(key.into())])?,
+            None => tx.queryOne("SELECT 1 FROM _operit_values WHERE collection=?1 AND key=?2",
+                vec![SqliteValue::Text(self.name.clone()), SqliteValue::Text(key.into())])?,
+        };
+        Ok(row.is_some())
     }
 
     /// Reads a required scalar identity or display name from a declared field.
@@ -2658,21 +2692,18 @@ fn mergePayload(
     payload: &mut Payload,
     operation: &SyncOperation,
     preferenceReferences: &BTreeMap<String, String>,
-) -> Result<(), SqliteStoreError> {
+) -> Result<bool, SqliteStoreError> {
     let Some(descriptor) = payload.manifest.merge.as_ref() else {
-        return Ok(());
+        return Ok(false);
     };
     validateMergeDescriptor(tx, descriptor, payload)?;
     let sourceChanges = payload.changes.clone();
     let mut pending = BTreeMap::<(String, String), String>::new();
+    let mut identities_changed = false;
     for entity in &descriptor.entities {
+        if !payload.changes.iter().any(|change| change.collection == entity.collection) { continue; }
         let collection = MergeCollection::open(tx, payload.manifest.kind, &entity.collection)?;
-        let localRows = collection.read(tx)?;
-        let localContent = localRows.iter().map(|(key, value)| {
-            let mut value = value.clone();
-            rewriteMergeReferences(tx, &collection, descriptor, &mut value, &pending, preferenceReferences)?;
-            Ok((key.clone(), collection.content(entity, &value)?))
-        }).collect::<Result<Vec<_>, SqliteStoreError>>()?;
+        let mut localContent = None;
         for change in payload
             .changes
             .iter_mut()
@@ -2687,14 +2718,20 @@ fn mergePayload(
                 || entity.match_mode == StorageMergeMatchMode::Identity
             {
                 resolveEntityKey(tx, entity, &remoteKey, &pending, preferenceReferences)?
-            } else if change.deleted || localRows.iter().any(|(key, _)| key == &remoteKey) {
+            } else if change.deleted || collection.contains(tx, &remoteKey)? {
                 remoteKey.clone()
             } else {
+                if localContent.is_none() {
+                    localContent = Some(collection.read(tx)?.into_iter().map(|(key, mut value)| {
+                        rewriteMergeReferences(tx, &collection, descriptor, &mut value, &pending, preferenceReferences)?;
+                        Ok((key, collection.content(entity, &value)?))
+                    }).collect::<Result<Vec<_>, SqliteStoreError>>()?);
+                }
                 let mut candidate = change.value.clone();
                 rewriteMergeReferences(tx, &collection, descriptor, &mut candidate, &pending, preferenceReferences)?;
                 let content = collection.content(entity, &candidate)?;
                 let mut equivalent = None;
-                for (key, item) in &localContent {
+                for (key, item) in localContent.as_ref().expect("content matching initialized") {
                     if item == &content && sameEntityChildren(tx, payload.manifest.kind, descriptor, entity, key, &remoteKey, &sourceChanges, &pending, preferenceReferences)? {
                         equivalent = Some(key);
                         break;
@@ -2703,6 +2740,7 @@ fn mergePayload(
                 if let Some(key) = equivalent {
                     if remoteKey < *key {
                         rekeyEntity(tx, payload.manifest.kind, descriptor, entity, key, &remoteKey, &operation.originDeviceId)?;
+                        identities_changed = true;
                         remoteKey.clone()
                     } else {
                         key.clone()
@@ -2767,7 +2805,7 @@ fn mergePayload(
     payload.changes.reverse();
     payload.changes.retain(|change| seen.insert((change.collection.clone(), change.key.clone())));
     payload.changes.reverse();
-    Ok(())
+    Ok(identities_changed || pending.iter().any(|((_, source), target)| source != target))
 }
 
 /// Canonicalizes stored references without changing their originating write versions or journal payloads.
@@ -2896,8 +2934,47 @@ pub fn applyOperation(
     operation: &SyncOperation,
     preferences: &BTreeMap<String, String>,
 ) -> Result<(), SqliteStoreError> {
-    if operation.domain == PLUGIN_STORAGE_SYNC_DOMAIN {
-        if operation.operation=="initialize" && operation.entityType=="initialization" {
+    applyOperations(host, storage, std::slice::from_ref(operation), preferences)
+}
+
+/// Commits adjacent transactions for one manifest together, preserving initialization boundaries.
+pub fn applyOperations(
+    host: Arc<dyn RuntimeSqliteHost>, storage: Arc<dyn RuntimeStorageHost>,
+    operations: &[SyncOperation], preferences: &BTreeMap<String, String>,
+) -> Result<(), SqliteStoreError> {
+    let mut remaining = operations;
+    while let Some(operation) = remaining.first() {
+        if operation.domain == PLUGIN_STORAGE_SYNC_DOMAIN && operation.operation == "initialize" && operation.entityType == "initialization" {
+            applyInitialization(host.clone(), storage.clone(), operation, preferences)?;
+            remaining = &remaining[1..];
+            continue;
+        }
+        let manifest = &operation.payload["manifest"];
+        let count = remaining.iter().take_while(|operation| operation.operation != "initialize"
+            && &operation.payload["manifest"] == manifest).count().max(1);
+        let batch = &remaining[..count];
+        let payloads = batch.iter().map(validateRemoteOperation).collect::<Result<Vec<_>, _>>()?;
+        let manifest = &payloads[0].manifest;
+        let database = openDatabase(host.clone(), manifest, String::new())?;
+        registerDatabase(host.clone(), manifest)?;
+        registerFile(storage.clone(), manifest)?;
+        database.store.transaction(|tx| {
+            reconcileIncomingPreferences(tx, &database, preferences)?;
+            for (operation, payload) in batch.iter().zip(&payloads) {
+                applyIncrementalOperation(tx, &database, operation, payload, preferences)?;
+            }
+            Ok(())
+        })?;
+        remaining = &remaining[count..];
+    }
+    Ok(())
+}
+
+/// Installs one complete baseline before subsequent incremental transactions.
+fn applyInitialization(
+    host: Arc<dyn RuntimeSqliteHost>, storage: Arc<dyn RuntimeStorageHost>,
+    operation: &SyncOperation, preferences: &BTreeMap<String, String>,
+) -> Result<(), SqliteStoreError> {
             let initialization=if crate::RuntimeFileSyncStore::RuntimeFileSyncStore::requiredBlob(operation).map_err(failure)?.is_some() {
                 crate::RuntimeFileSyncStore::RuntimeFileSyncStore::new(storage.clone(),"runtime/sync").readSqlInitialization(operation).map_err(failure)?
             } else { crate::Transaction::compaction::Initialization::decode(operation).map_err(failure)?.ok_or_else(||failure("Missing initialization"))? };
@@ -2909,9 +2986,11 @@ pub fn applyOperation(
             withSyncDataset(host,&path,"",|dataset|dataset.receive_validated_initialization(operation,initialization,|tx,snapshot| {
                 reconcileInitialization(tx,snapshot,Some((&database,preferences)))
             })).map_err(failure)?;
-            return Ok(());
-        }
-    }
+    Ok(())
+}
+
+/// Validates the immutable envelope and owner contract before opening a write transaction.
+fn validateRemoteOperation(operation: &SyncOperation) -> Result<Payload, SqliteStoreError> {
     if operation.domain != PLUGIN_STORAGE_SYNC_DOMAIN
         || operation.entityType != "transaction"
         || operation.operation != "commit"
@@ -2923,8 +3002,7 @@ pub fn applyOperation(
     {
         return Err(failure("Invalid plugin storage sync envelope"));
     }
-    let recordedPayload = operation.payload.clone();
-    let payload = decodePayload(recordedPayload.clone())?;
+    let payload = decodePayload(operation.payload.clone())?;
     if !payload.manifest.sync {
         return Err(failure("Remote storage must declare synchronization"));
     }
@@ -2949,14 +3027,17 @@ pub fn applyOperation(
             "Remote storage origin does not match its database path and epoch",
         ));
     }
-    let database = openDatabase(host.clone(), &payload.manifest, String::new())?;
-    registerDatabase(host, &payload.manifest)?;
-    registerFile(storage, &payload.manifest)?;
-    database.store.transaction(|tx| {
+    Ok(payload)
+}
+
+/// Applies one verified original and its receipt inside the owner's shared SQL transaction.
+fn applyIncrementalOperation(tx: &mut SqliteTransaction<'_>, database: &Database,
+    operation: &SyncOperation, payload: &Payload, preferences: &BTreeMap<String, String>,
+) -> Result<(), SqliteStoreError> {
         if crate::Transaction::compaction::retired(tx.raw(), operation)? { return Ok(()); }
         if let Some(row) = tx.queryOne("SELECT payload,created_at FROM _operit_log WHERE origin=?1 AND sequence=?2",vec![SqliteValue::Text(operation.originDeviceId.clone()),SqliteValue::Integer(operation.sequence)])? {
             let recorded: Value = serde_json::from_str(&row.get::<_,String>(0)?).map_err(|e|failure(e.to_string()))?;
-            if recorded != recordedPayload || row.get::<_,i64>(1)? != operation.createdAt { return Err(failure("Remote operation identity has conflicting content")); }
+            if recorded != operation.payload || row.get::<_,i64>(1)? != operation.createdAt { return Err(failure("Remote operation identity has conflicting content")); }
             return Ok(());
         }
         if crate::Transaction::covered_by_initialization(tx, operation)? {
@@ -2966,10 +3047,9 @@ pub fn applyOperation(
         {
             applyRecordedPayload(tx, &database, &payload, operation, preferences)?;
         }
-        tx.execute("INSERT INTO _operit_log(origin,sequence,created_at,payload,outgoing) VALUES(?1,?2,?3,?4,1) ON CONFLICT(origin,sequence) DO NOTHING",vec![SqliteValue::Text(operation.originDeviceId.clone()),SqliteValue::Integer(operation.sequence),SqliteValue::Integer(operation.createdAt),SqliteValue::Text(serde_json::to_string(&recordedPayload).map_err(|e|failure(e.to_string()))?)])?;
+        tx.execute("INSERT INTO _operit_log(origin,sequence,created_at,payload,outgoing) VALUES(?1,?2,?3,?4,1) ON CONFLICT(origin,sequence) DO NOTHING",vec![SqliteValue::Text(operation.originDeviceId.clone()),SqliteValue::Integer(operation.sequence),SqliteValue::Integer(operation.createdAt),SqliteValue::Text(serde_json::to_string(&operation.payload).map_err(|e|failure(e.to_string()))?)])?;
         compactRecord(tx, operation)?;
         Ok(())
-    })
 }
 
 fn applyRecordedPayload(tx: &mut SqliteTransaction<'_>, database: &Database, payload: &Payload,
@@ -2984,8 +3064,9 @@ fn applyRecordedPayload(tx: &mut SqliteTransaction<'_>, database: &Database, pay
             let mut payload = payload.clone();
             projectHistoricalRows(tx, &mut payload)?;
             payload.manifest.merge = database.merge.clone();
+            let mut identities_changed = false;
             if payload.manifest.merge.is_some() && !payload.changes.is_empty() {
-                mergePayload(
+                identities_changed = mergePayload(
                     tx,
                     &mut payload,
                     operation,
@@ -2994,6 +3075,7 @@ fn applyRecordedPayload(tx: &mut SqliteTransaction<'_>, database: &Database, pay
                 validatePayload(&payload)?;
             }
             let mut seen=BTreeSet::new();
+            let mut names_changed = false;
             if payload.changes.len()>1000 {return Err(failure("Remote transaction exceeds mutation limit"));}
             for change in &payload.changes {
                 if change.key.is_empty() || change.key.len() > 2048 || change.key.chars().any(char::is_control) || !seen.insert((&change.collection,&change.key)) {return Err(failure("Invalid or duplicate remote key"));}
@@ -3003,6 +3085,8 @@ fn applyRecordedPayload(tx: &mut SqliteTransaction<'_>, database: &Database, pay
                 }
                 if let Some(descriptor) = &database.merge {
                     rememberPayloadNames(tx, database.kind, descriptor, std::slice::from_ref(change))?;
+                    names_changed |= descriptor.entities.iter().any(|entity|
+                        entity.collection == change.collection && entity.name_column.is_some());
                 }
                 if database.kind==StorageKind::Sqlite {applyRow(tx,change)?;} else {
                     validateCollection(&database,&change.collection)?;
@@ -3012,9 +3096,11 @@ fn applyRecordedPayload(tx: &mut SqliteTransaction<'_>, database: &Database, pay
                 }
                 tx.execute("INSERT INTO _operit_versions VALUES(?1,?2,?3,?4,?5) ON CONFLICT(collection,key) DO UPDATE SET created_at=excluded.created_at,origin=excluded.origin,sequence=excluded.sequence",vec![SqliteValue::Text(change.collection.clone()),SqliteValue::Text(change.key.clone()),SqliteValue::Integer(operation.createdAt),SqliteValue::Text(operation.originDeviceId.clone()),SqliteValue::Integer(operation.sequence)])?;
             }
-            if !payload.changes.is_empty() {
-                if let Some(descriptor) = &database.merge {
+            if let Some(descriptor) = &database.merge {
+                if identities_changed {
                     reconcileLocalReferences(tx, database.kind, descriptor, preferences)?;
+                }
+                if names_changed || identities_changed {
                     reconcileMergeNames(tx, database.kind, descriptor)?;
                 }
             }
@@ -3037,10 +3123,23 @@ fn reconcileInitialization(tx: &mut SqliteTransaction<'_>, snapshot: &crate::Tra
         }
     }
     if let Some((database,preferences)) = replay {
+        reconcileIncomingPreferences(tx, database, preferences)?;
         let retained = crate::Transaction::ordered(retained, |op| &op.opId, crate::Transaction::Revision::fromOperation).map_err(failure)?;
         for operation in retained {
             let payload = decodePayload(operation.payload.clone())?;
             applyRecordedPayload(tx,database,&payload,&operation,preferences)?;
+        }
+    }
+    Ok(())
+}
+
+/// Projects newly supplied preference decisions once before applying a database batch.
+fn reconcileIncomingPreferences(tx: &mut SqliteTransaction<'_>, database: &Database,
+    preferences: &BTreeMap<String, String>) -> Result<(), SqliteStoreError> {
+    if !preferences.is_empty() {
+        if let Some(descriptor) = &database.merge {
+            reconcileLocalReferences(tx, database.kind, descriptor, preferences)?;
+            reconcileMergeNames(tx, database.kind, descriptor)?;
         }
     }
     Ok(())

@@ -669,7 +669,13 @@ fn indexed_preference_retirement_rolls_back_and_preserves_other_authors() {
 fn initialization_validation_preserves_canonical_identity() {
     use sha2::Digest;
     let data = Data::empty(super::super::Owner { backend: super::super::Backend::Sql, path: "runtime/probe.db".into(), format: 1, layout: 1 });
-    let original = Initialization { data, covered: BTreeSet::from(["a:1".into(),"b:2".into()]), definition: None }.operation("plugin_storage",false).unwrap();
+    let mut data = data;
+    data.values.insert("escaped/field".into(), json!({"text":"hello", "items":[1,true,null]}));
+    let initialization = Initialization { data, covered: BTreeSet::from(["a:1".into(),"b:2".into()]), definition: None };
+    let expected = json!({"storagePath":initialization.data.owner.path,"schemaVersion":initialization.data.owner.format,
+        "encrypted":false,"initialization":initialization});
+    let original = initialization.operation("plugin_storage",false).unwrap();
+    assert_eq!(original.payload, expected, "Moving snapshot values must preserve the existing wire envelope");
     let mut variants = vec![original.clone()];
     for pointer in ["/initialization/data/versions", "/initialization/data/additions", "/initialization/data/owner/layout", "/encrypted"] {
         let mut changed = original.clone();
@@ -700,7 +706,7 @@ fn disk_initializers_preserve_bytes_migrate_old_text_and_reject_changed_envelope
         fixture.store.execute("INSERT INTO business VALUES(1,?1)",vec![SqliteValue::Text("中文\\\"\n".repeat(8192))]).unwrap();
         let owner = SqlDataset { store:&fixture.store, owner:Owner { backend:Backend::Sql,
             path:"runtime/compaction.sqlite".into(),format:1,layout:1 },node:"probe".into(),tables:&["business"],
-            revisions:"SELECT 'peer:1',1,'peer',1",cleanup:"",restore_schema:None };
+            revisions:"SELECT 'peer:1',1,'peer',1",cleanup:"",migrations:&[],restore_schema:None };
         let snapshot = owner.snapshot().unwrap();
         let mut eager = snapshot.clone();
         eager.data = serde_json::from_slice(&serde_json::to_vec(&snapshot.data).unwrap()).unwrap();
@@ -722,7 +728,7 @@ fn disk_initializers_preserve_bytes_migrate_old_text_and_reject_changed_envelope
         journal.receiveOperations(&[forged]).unwrap();
         files.writeBlob(&reference,&bytes).unwrap();
         journal.receiveOperations(&[wire.clone()]).unwrap();
-        assert_eq!(journal.pendingOperations().unwrap(),vec![wire.clone()]);
+        assert!(journal.pendingOperations().unwrap().is_empty(), "SQL owners retain their own received originals");
         if checkpoint {
             fixture.store.executeBatch("CREATE TABLE _operit_transaction_checkpoint(id INTEGER PRIMARY KEY,snapshot TEXT)").unwrap();
             fixture.store.execute("INSERT INTO _operit_transaction_checkpoint VALUES(1,?1)",vec![text(&serde_json::to_string(&eager).unwrap())]).unwrap();
@@ -739,4 +745,19 @@ fn disk_initializers_preserve_bytes_migrate_old_text_and_reject_changed_envelope
         drop(snapshot);
         assert!(fixture.store.storage.as_ref().unwrap().list("runtime/sync/staging").unwrap().is_empty());
     }
+}
+/// Dependency-selected JSON map storage cannot change immutable operation fingerprints.
+#[test]
+fn object_field_order_preserves_transaction_identity() {
+    let operation: crate::SyncOperationStore::SyncOperation = serde_json::from_str(r#"{
+        "opId":"writer:1","originDeviceId":"writer","sequence":1,"domain":"preferences",
+        "entityType":"entry","entityId":"file","operation":"set","semantics":"transaction",
+        "payload":{"z":{"second":2,"first":1},"a":[{"z":0,"a":1}]},"createdAt":1,"schemaVersion":1
+    }"#).unwrap();
+    let mut sorted = operation.clone();
+    sorted.payload.sort_all_objects();
+    assert_eq!(super::super::operation_digest(&operation).unwrap(),super::super::operation_digest(&sorted).unwrap());
+    assert_eq!(super::super::operation_digest(&operation).unwrap(),digest(&sorted).unwrap());
+    sorted.payload["a"][0]["z"] = json!(2);
+    assert_ne!(super::super::operation_digest(&operation).unwrap(),super::super::operation_digest(&sorted).unwrap());
 }

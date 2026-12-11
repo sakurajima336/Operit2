@@ -3,12 +3,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../settings/components/SettingsControlStyles.dart';
-import '../components/ExtensionAvatar.dart';
+import '../components/MarketEntryAvatar.dart';
 import '../components/ExtensionMotion.dart';
 import '../components/ExtensionNavigation.dart';
 import '../components/ExtensionTopBar.dart';
@@ -71,8 +72,8 @@ class _MarketEntryDetailScreenState extends State<MarketEntryDetailScreen> {
 
   bool get _installing => _installState.isInstalling(widget.entryId);
 
-  GeneratedProvidersMarketStatsApiServiceCoreProxy get _market =>
-      widget.clients.providersMarketStatsApiService;
+  GeneratedApplicationMarketStatsApiServiceCoreProxy get _market =>
+      widget.clients.application.marketStatsApiService();
 
   @override
   void initState() {
@@ -427,9 +428,9 @@ class _MarketEntryDetailScreenState extends State<MarketEntryDetailScreen> {
               entry.title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: Theme.of(
-                context,
-              ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+              style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                fontWeight: OperitFontWeight.bold,
+              ),
             ),
       child: entry == null ? _buildPending(context) : _buildEntry(entry),
     );
@@ -484,9 +485,9 @@ class _MarketEntryDetailScreenState extends State<MarketEntryDetailScreen> {
     final wide = MediaQuery.sizeOf(context).width >= 600;
     return StoreDetailScaffold(
       header: StoreDetailHeader(
-        icon: ExtensionAvatar(
-          seed: marketEntryAvatarSeed(entry),
-          label: entry.title,
+        icon: MarketEntryAvatar(
+          clients: widget.clients,
+          entry: entry,
           size: wide ? 88 : 72,
         ),
         title: entry.title,
@@ -913,7 +914,10 @@ class _MarketEntryDetailScreenState extends State<MarketEntryDetailScreen> {
       StoreInfoItem('来源', entry.source?.url ?? ''),
       StoreInfoItem('版本', entry.latestVersion?.version ?? ''),
       StoreInfoItem('格式', entry.latestVersion?.formatVer ?? ''),
-      StoreInfoItem('ToolPkg API', entry.latestVersion?.apiVersion ?? ''),
+      if (entry.type == 'script' ||
+          entry.type == 'package' ||
+          entry.type == 'toolpkg')
+        StoreInfoItem('API 版本', entry.latestVersion?.apiVersion ?? '1.0.0'),
       StoreInfoItem(
         '首次发布',
         formatMarketDate(entry.publishedAt ?? entry.createdAt),
@@ -1059,7 +1063,7 @@ class _ParticipantChip extends StatelessWidget {
               Text(
                 participant.author.login,
                 style: theme.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w600,
+                  fontWeight: OperitFontWeight.bold,
                 ),
               ),
               Text(
@@ -1147,7 +1151,7 @@ class _LikeButton extends StatelessWidget {
                     storeCompactCount(count),
                     key: ValueKey<int>(count),
                     style: theme.textTheme.labelLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                   ),
                 ),

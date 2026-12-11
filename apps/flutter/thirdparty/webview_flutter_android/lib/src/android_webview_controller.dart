@@ -399,7 +399,7 @@ class AndroidWebViewController extends PlatformWebViewController {
       WeakReference<AndroidWebViewController> weakReference,
     ) {
       return (_, __, String url, String message, String defaultValue) async {
-        final Future<String> Function(JavaScriptTextInputDialogRequest)?
+        final Future<String?> Function(JavaScriptTextInputDialogRequest)?
         callback = weakReference.target?._onJavaScriptPrompt;
         if (callback != null) {
           final request = JavaScriptTextInputDialogRequest(
@@ -407,7 +407,7 @@ class AndroidWebViewController extends PlatformWebViewController {
             url: url,
             defaultText: defaultValue,
           );
-          final String result = await callback.call(request);
+          final String? result = await callback.call(request);
           return result;
         }
         return '';
@@ -443,7 +443,7 @@ class AndroidWebViewController extends PlatformWebViewController {
   _onJavaScriptAlert;
   Future<bool> Function(JavaScriptConfirmDialogRequest request)?
   _onJavaScriptConfirm;
-  Future<String> Function(JavaScriptTextInputDialogRequest request)?
+  Future<String?> Function(JavaScriptTextInputDialogRequest request)?
   _onJavaScriptPrompt;
 
   void Function(ScrollPositionChange scrollPositionChange)?
@@ -472,7 +472,7 @@ class AndroidWebViewController extends PlatformWebViewController {
   int get webViewIdentifier =>
       android_webview.PigeonInstanceManager.instance.getIdentifier(_webView)!;
 
-  /// Installs a native ScriptHandler before future page scripts execute.
+  /// Registers native or lifecycle injection according to WebView provider support.
   @override
   Future<String> addUserScript(WebViewUserScript userScript) async {
     final identifier = await const MethodChannel('operit/webview_user_scripts')
@@ -489,7 +489,7 @@ class AndroidWebViewController extends PlatformWebViewController {
     return identifier;
   }
 
-  /// Removes one native document-start ScriptHandler.
+  /// Removes one script registration from the Android host.
   @override
   Future<void> removeUserScript(String identifier) =>
       const MethodChannel('operit/webview_user_scripts').invokeMethod<void>(
@@ -518,6 +518,18 @@ class AndroidWebViewController extends PlatformWebViewController {
     return loadFileWithParams(
       AndroidLoadFileParams(absoluteFilePath: absoluteFilePath),
     );
+  }
+
+  /// Opens approved links using Android's Intent parser and application resolver.
+  @override
+  Future<bool> openExternalApplication(String url) async {
+    final opened = await const MethodChannel(
+      'operit/webview_external_navigation',
+    ).invokeMethod<bool>('open', url);
+    if (opened == null) {
+      throw StateError('Android did not return an application launch result');
+    }
+    return opened;
   }
 
   @override
@@ -755,6 +767,18 @@ class AndroidWebViewController extends PlatformWebViewController {
   Future<void> setGeolocationEnabled(bool enabled) =>
       _webView.settings.setGeolocationEnabled(enabled);
 
+  /// Connects HTML upload inputs to the Android host's document picker.
+  @override
+  Future<void> enableFileChooser() => setOnShowFileSelector((params) async {
+    if (params.mode == FileSelectorMode.save) return const <String>[];
+    final uris = await const MethodChannel('operit/file_input')
+        .invokeListMethod<String>('pickWebViewFiles', <String, Object>{
+          'acceptTypes': params.acceptTypes,
+          'multiple': params.mode == FileSelectorMode.openMultiple,
+        });
+    return uris!;
+  });
+
   /// Sets the callback that is invoked when the client should show a file
   /// selector.
   Future<void> setOnShowFileSelector(
@@ -868,12 +892,13 @@ class AndroidWebViewController extends PlatformWebViewController {
 
   @override
   Future<void> setOnJavaScriptTextInputDialog(
-    Future<String> Function(JavaScriptTextInputDialogRequest request)
+    Future<String?> Function(JavaScriptTextInputDialogRequest request)
     onJavaScriptTextInputDialog,
   ) async {
     _onJavaScriptPrompt = onJavaScriptTextInputDialog;
     return _webChromeClient.setSynchronousReturnValueForOnJsPrompt(true);
   }
+
 
   @override
   Future<void> setVerticalScrollBarEnabled(bool enabled) =>
@@ -1724,10 +1749,28 @@ class AndroidNavigationDelegate extends PlatformNavigationDelegate {
             String contentDisposition,
             String mimetype,
             int contentLength,
-          ) {
-            if (weakThis.target != null) {
-              weakThis.target?._handleNavigation(url, isForMainFrame: true);
+          ) async {
+            final delegate = weakThis.target;
+            final callback = delegate?._onNavigationRequest;
+            if (callback == null) {
+              return;
             }
+            final scheme = Uri.parse(url).scheme;
+            final cookie = scheme == 'http' || scheme == 'https'
+                ? await android_webview.CookieManager.instance.getCookies(url)
+                : null;
+            await callback(
+              NavigationRequest(
+                url: url,
+                isMainFrame: true,
+                isDownload: true,
+                headers: <String, String>{
+                  'User-Agent': userAgent,
+                  if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+                },
+                contentDisposition: contentDisposition,
+              ),
+            );
           },
     );
   }
@@ -1781,9 +1824,20 @@ class AndroidNavigationDelegate extends PlatformNavigationDelegate {
     final LoadRequestCallback? onLoadRequest = _onLoadRequest;
     final NavigationRequestCallback? onNavigationRequest = _onNavigationRequest;
 
-    // The client is only allowed to stop navigations that target the main frame because
-    // overridden URLs are passed to `loadUrl` and `loadUrl` cannot load a subframe.
-    if (!isForMainFrame ||
+    final uri = Uri.parse(url);
+    final applicationLink =
+        uri.hasScheme &&
+        !const {
+          'http',
+          'https',
+          'file',
+          'content',
+          'about',
+          'data',
+          'blob',
+          'javascript',
+        }.contains(uri.scheme);
+    if ((!isForMainFrame && !applicationLink) ||
         onNavigationRequest == null ||
         onLoadRequest == null) {
       return;
@@ -1794,11 +1848,12 @@ class AndroidNavigationDelegate extends PlatformNavigationDelegate {
     );
 
     if (returnValue is NavigationDecision &&
-        returnValue == NavigationDecision.navigate) {
+        returnValue == NavigationDecision.navigate &&
+        isForMainFrame) {
       onLoadRequest(LoadRequestParams(uri: Uri.parse(url), headers: headers));
     } else if (returnValue is Future<NavigationDecision>) {
       returnValue.then((NavigationDecision shouldLoadUrl) {
-        if (shouldLoadUrl == NavigationDecision.navigate) {
+        if (shouldLoadUrl == NavigationDecision.navigate && isForMainFrame) {
           onLoadRequest(
             LoadRequestParams(uri: Uri.parse(url), headers: headers),
           );

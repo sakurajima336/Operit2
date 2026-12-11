@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fixture, load } from "./harness.mjs";
+import { fixture, load, message } from "./harness.mjs";
 
 /** Renders the actual Compose screen with real service requests and controlled host state. */
 async function screenFixture(options = {}) {
@@ -10,6 +10,7 @@ async function screenFixture(options = {}) {
     effects = new Map();
   const screen = load("ui/settings.ui", {
     ...f.globals,
+    getLang: () => options.lang ?? "zh-CN",
     ToolPkg: {
       ...f.globals.ToolPkg,
       ipc: {
@@ -194,5 +195,32 @@ test("logout requires an explicit second action before deleting the account", as
   await f.click("logout");
   await f.click("confirmLogout");
   assert.equal(f.config.account, null);
+  f.dispose();
+});
+
+test("settings screen selects the intended failed delivery", async () => {
+  const model = load("model");
+  const config = model.defaultConfig();
+  config.failedDeliveries = ["alice", "bob"].map((user, index) => ({
+    event: model.inbound(message(index + 1, user)), state: "failed", delivered: index, error: "失败",
+  }));
+  const f = await screenFixture({ config });
+  assert.match(f.text(), /alice/);
+  assert.match(f.text(), /bob/);
+  await f.click("discardDelivery1");
+  assert.equal(f.config.failedDeliveries.length, 1);
+  assert.equal(f.config.failedDeliveries[0].event.userId, "alice");
+  f.dispose();
+});
+
+test("non-Chinese locales render English WeChat settings text instead of Chinese", async () => {
+  const f = await screenFixture({ lang: "en" });
+  const text = f.text();
+  assert.match(text, /WeChat Bot/);
+  assert.match(text, /Connect WeChat/);
+  assert.match(text, /Reply settings/);
+  assert.doesNotMatch(text, /微信机器人/);
+  assert.doesNotMatch(text, /接入微信/);
+  assert.doesNotMatch(text, /回复设置/);
   f.dispose();
 });

@@ -38,6 +38,13 @@ impl WebRuntimeStorageHost {
 }
 
 impl RuntimeStorageHost for WebRuntimeStorageHost {
+    /// Keeps device-specific terminal launch profiles and the sync journal identity
+    /// outside portable application snapshots.
+    fn isSnapshotExcludedPath(&self, path: &str) -> bool {
+        path == operit_host_api::RuntimeStorageLayout::TERMINAL_PROFILES_PATH
+            || path == operit_host_api::RuntimeStorageLayout::RUNTIME_SYNC_LOCAL_DEVICE_ID_PATH
+    }
+
     fn openWriteSession(&self, path: &str) -> HostResult<Option<Box<dyn operit_host_api::RuntimeStorageWriteSession>>> {
         Ok(Some(operit_host_api::RuntimeStorageWriteHost::createWriteSession(self, path)?))
     }
@@ -225,6 +232,15 @@ struct WebRuntimeSqliteConnection {
 }
 
 unsafe impl Send for WebRuntimeSqliteConnection {}
+
+impl Drop for WebRuntimeSqliteConnection {
+    /// Releases worker-owned SQLite memory when staged snapshot connections leave scope.
+    fn drop(&mut self) {
+        if let Err(error) = call_sqlite("close", &[JsValue::from_str(&self.id)]) {
+            eprintln!("Failed to close browser SQLite connection: {error}");
+        }
+    }
+}
 
 // Connection and transaction calls share the same bridge conversion and bounded query fallback.
 macro_rules! sqlite_access {

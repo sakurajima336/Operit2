@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "tools/build_scripts"))
 import cli_common
 from windows_bash import REQUIRED_FILES as BASH_REQUIRED_FILES
+from windows_powershell import REQUIRED_FILES as POWERSHELL_REQUIRED_FILES
 
 
 class WindowsRuntimePackagingTests(unittest.TestCase):
@@ -34,6 +35,14 @@ class WindowsRuntimePackagingTests(unittest.TestCase):
             self.patches.enter_context(patch.object(cli_common, name))
         self.patches.enter_context(patch.object(cli_common, "windows_aarch64_env", return_value={}))
         self.patches.enter_context(patch.object(cli_common, "prepare_windows_bash", side_effect=self.stage_bash))
+        self.patches.enter_context(patch.object(cli_common, "prepare_windows_powershell", side_effect=self.stage_powershell))
+
+    def stage_powershell(self, destination, arch):
+        """Model the matching PowerShell distribution while checking actual package contents."""
+        for relative in POWERSHELL_REQUIRED_FILES:
+            path = destination / "powershell" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f"bundled PowerShell {arch}".encode())
 
     # Model the downloaded runtime while exercising actual package staging and ZIP contents.
     def stage_bash(self, destination, arch):
@@ -47,18 +56,21 @@ class WindowsRuntimePackagingTests(unittest.TestCase):
         for arch, default_target in (("x86_64", True), ("x86_64", False), ("aarch64", False)):
             with self.subTest(arch=arch, default_target=default_target):
                 target = cli_common.cli_target("windows", arch)
-                binary = (self.root / "apps/cli/target/release/operit2.exe"
+                binary_name = cli_common.cli_binary_name("windows")
+                binary = (self.root / "apps/cli/target/release" / binary_name
                           if default_target else cli_common.cli_target_binary_path(target))
                 binary.parent.mkdir(parents=True, exist_ok=True)
                 binary.write_bytes(b"cli executable")
                 binary.with_name("operit_local_llm.dll").write_bytes(b"native inference runtime")
                 archive_path = cli_common.build_cli_target(target, use_default_target=default_target)
                 with ZipFile(archive_path) as archive:
-                    self.assertEqual(archive.read("operit2.exe"), b"cli executable")
+                    self.assertEqual(archive.read(binary_name), b"cli executable")
                     self.assertEqual(archive.read("operit_local_llm.dll"), b"native inference runtime")
                     self.assertIn("install.bat", archive.namelist())
                     for relative in BASH_REQUIRED_FILES:
                         self.assertEqual(archive.read(f"bash/{relative}"), f"bundled Bash {arch}".encode())
+                    for relative in POWERSHELL_REQUIRED_FILES:
+                        self.assertEqual(archive.read(f"powershell/{relative}"), f"bundled PowerShell {arch}".encode())
 
     # A missing native dependency must prevent publication of an unusable package.
     def test_windows_package_rejects_a_missing_runtime(self):

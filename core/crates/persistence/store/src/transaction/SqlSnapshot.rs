@@ -8,10 +8,26 @@ use super::{Cell, Data, Result, sql_identifier};
 
 fn fail(error: impl std::fmt::Display) -> SqliteStoreError { SqliteStoreError::Message(error.to_string()) }
 fn host_error(error: impl std::fmt::Display) -> HostError { HostError::new(error.to_string()) }
+const INSERT_ROW: &str = "INSERT INTO rows(name,value) VALUES(?1,?2)
+    ON CONFLICT(name,value) DO UPDATE SET copies=copies+1";
 struct StagingHost(Arc<dyn RuntimeStorageHost>);
 impl RuntimeSqliteHost for StagingHost {
     fn runtimeStorage(&self) -> Option<Arc<dyn RuntimeStorageHost>> { Some(self.0.clone()) }
     fn openSqliteDatabase(&self, path: &str) -> HostResult<Box<dyn RuntimeSqliteConnection>> { self.0.openTransactionDatabase(path) }
+}
+
+/// Retains one encoded row within the synchronization decoder budget.
+struct RowBuffer(Vec<u8>);
+impl std::io::Write for RowBuffer {
+    /// Rejects oversized JSON before extending the row buffer.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > (8*1024*1024usize).saturating_sub(self.0.len()) {
+            return Err(std::io::Error::other("SQL record exceeds the bounded synchronization decoder budget"));
+        }
+        std::io::Write::write(&mut self.0, bytes)
+    }
+    /// Row bytes are already retained in memory.
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 pub struct SqlSnapshot {
@@ -30,19 +46,24 @@ impl Drop for SqlSnapshot {
     }
 }
 impl SqlSnapshot {
-    pub(crate) fn new(storage: Arc<dyn RuntimeStorageHost>) -> Result<Self> {
+    /// Opens a private database whose logical table names cannot collide with snapshot bookkeeping.
+    fn staging(storage: Arc<dyn RuntimeStorageHost>) -> Result<Self> {
         let path = format!("runtime/sync/staging/{}.sqlite", uuid::Uuid::new_v4());
         let store = SqliteStore::openWithHost(Arc::new(StagingHost(storage.clone())), &path).map_err(|e|e.to_string())?;
         let snapshot = Self { store:Some(store), storage, path, columns:BTreeMap::new() };
-        // These settings apply to the disposable staging database, never to business durability.
-        snapshot.store().executeBatch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
-            CREATE TABLE rows(id INTEGER PRIMARY KEY,name TEXT NOT NULL,value TEXT NOT NULL);
-            CREATE INDEX row_order ON rows(name,value);
-            CREATE TABLE projected(name TEXT NOT NULL,value TEXT NOT NULL);
-            CREATE INDEX projected_order ON projected(name,value);").map_err(|e|e.to_string())?;
+        snapshot.store().executeBatch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;").map_err(|e|e.to_string())?;
         Ok(snapshot)
     }
-    fn store(&self) -> &SqliteStore { self.store.as_ref().expect("live snapshot") }
+    /// Creates the typed row carrier used by bounded snapshot readers and writers.
+    pub(crate) fn new(storage: Arc<dyn RuntimeStorageHost>) -> Result<Self> {
+        let snapshot = Self::staging(storage)?;
+        // Store the row in canonical sort order without copying its payload into a second B-tree.
+        // Raw snapshots preserve multiplicity; the content projection is already defined as distinct.
+        snapshot.store().executeBatch("CREATE TABLE rows(name TEXT NOT NULL,value TEXT NOT NULL,copies INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY(name,value)) WITHOUT ROWID;").map_err(|e|e.to_string())?;
+        Ok(snapshot)
+    }
+    pub(crate) fn store(&self) -> &SqliteStore { self.store.as_ref().expect("live snapshot") }
     pub(crate) fn from_values(storage:Arc<dyn RuntimeStorageHost>,values:&BTreeMap<String,Value>)->Result<Arc<Self>> {
         let mut snapshot=Self::new(storage)?;
         for (name,table) in values {
@@ -66,9 +87,10 @@ impl SqlSnapshot {
                 if columns.is_empty() { continue; }
                 tx.visitRows(&format!("SELECT {} FROM {}", columns.iter().map(|v|sql_identifier(v)).collect::<Vec<_>>().join(","),sql_identifier(name)), vec![], &mut |row| {
                     let cells=row.values.into_iter().map(Cell::from).collect::<Vec<_>>();
-                    if super::serialized_digest(&cells).map_err(host_error)?.1>8*1024*1024 { return Err(host_error("SQL record exceeds the bounded synchronization decoder budget")); }
-                    let value = serde_json::to_string(&cells).map_err(host_error)?;
-                    stage.execute("INSERT INTO rows(name,value) VALUES(?1,?2)",vec![SqliteValue::Text(name.clone()),SqliteValue::Text(value)]).map_err(host_error)?;
+                    let mut value = RowBuffer(Vec::new());
+                    serde_json::to_writer(&mut value, &cells).map_err(host_error)?;
+                    let value = String::from_utf8(value.0).map_err(host_error)?;
+                    stage.execute(INSERT_ROW,vec![SqliteValue::Text(name.clone()),SqliteValue::Text(value)]).map_err(host_error)?;
                     Ok(())
                 })?;
             }
@@ -77,15 +99,33 @@ impl SqlSnapshot {
         Ok(Arc::new(snapshot))
     }
     pub(crate) fn has_rows(&self) -> Result<bool> { self.store().queryOne("SELECT 1 FROM rows LIMIT 1",vec![]).map(|v|v.is_some()).map_err(|e|e.to_string()) }
+    /// Migrates a private typed SQL view while retaining the verified original bytes unchanged.
+    pub(crate) fn migrate(&self, tables: &[&str], migrate: impl FnOnce(&mut SqliteTransaction<'_>) -> std::result::Result<(), SqliteStoreError>) -> Result<Arc<Self>> {
+        let stage = Self::staging(self.storage.clone())?;
+        stage.store().transaction(|tx| {
+            for (name, columns) in &self.columns {
+                tx.execute(&format!("CREATE TABLE {}({})", sql_identifier(name),
+                    columns.iter().map(|column| sql_identifier(column)).collect::<Vec<_>>().join(",")), vec![])?;
+            }
+            let names = self.columns.keys().cloned().collect::<Vec<_>>();
+            self.install(tx, &names)?;
+            migrate(tx)?;
+            Self::capture(self.storage.clone(), tx, tables)
+        }).map_err(|error| error.to_string())
+    }
     pub(crate) fn insert(&self, name: &str, cells: &[Cell]) -> Result<()> {
-        self.store().execute("INSERT INTO rows(name,value) VALUES(?1,?2)",vec![SqliteValue::Text(name.into()),SqliteValue::Text(serde_json::to_string(&cells).map_err(|e|e.to_string())?)]).map_err(|e|e.to_string())?;
+        self.store().execute(INSERT_ROW,vec![SqliteValue::Text(name.into()),SqliteValue::Text(serde_json::to_string(&cells).map_err(|e|e.to_string())?)]).map_err(|e|e.to_string())?;
         Ok(())
     }
-    pub(crate) fn visit(&self, name: &str, projected: bool, visitor: &mut dyn FnMut(Vec<Cell>) -> Result<()>) -> Result<()> {
-        let sql = if projected { "SELECT DISTINCT value FROM projected WHERE name=?1 ORDER BY value" } else { "SELECT value FROM rows WHERE name=?1 ORDER BY value" };
+    pub(crate) fn visit(&self, name: &str, visitor: &mut dyn FnMut(Vec<Cell>) -> Result<()>) -> Result<()> {
+        let sql = "SELECT value,copies FROM rows WHERE name=?1 ORDER BY value";
         self.store().visitRows(sql,vec![SqliteValue::Text(name.into())],&mut |row| {
-            let value: Vec<Cell> = serde_json::from_str(&row.get::<_,String>(0).map_err(host_error)?).map_err(host_error)?;
-            visitor(value).map_err(host_error)
+            let value: String = row.get(0).map_err(host_error)?;
+            let copies: i64 = row.get(1).map_err(host_error)?;
+            for _ in 0..copies {
+                visitor(serde_json::from_str(&value).map_err(host_error)?).map_err(host_error)?;
+            }
+            Ok(())
         }).map_err(|e|e.to_string())
     }
     pub(crate) fn install(&self, tx: &mut SqliteTransaction<'_>, names: &[String]) -> std::result::Result<(),SqliteStoreError> {
@@ -97,12 +137,34 @@ impl SqlSnapshot {
             let expected = tx.queryRows(&format!("PRAGMA table_info({})",sql_identifier(name)),vec![])?.iter()
                 .map(|row|row.get::<_,String>("name")).collect::<std::result::Result<Vec<_>,_>>()?;
             if columns != &expected { return Err(fail("SQL snapshot schema mismatch")); }
-            let query = format!("INSERT INTO {}({}) VALUES({})",sql_identifier(name),columns.iter().map(|v|sql_identifier(v)).collect::<Vec<_>>().join(","),(0..columns.len()).map(|_|"?").collect::<Vec<_>>().join(","));
-            self.visit(name,false,&mut |row| {
+            let prefix = format!("INSERT INTO {}({}) VALUES ",sql_identifier(name),columns.iter().map(|v|sql_identifier(v)).collect::<Vec<_>>().join(","));
+            let placeholders = format!("({})", vec!["?"; columns.len()].join(","));
+            let max_rows = (900 / columns.len().max(1)).clamp(1, 64);
+            let mut params = Vec::new();
+            let mut count = 0;
+            let mut bytes = 0;
+            let insert = |tx: &mut SqliteTransaction<'_>, params: &mut Vec<SqliteValue>, count: usize| -> Result<()> {
+                if count > 0 {
+                    tx.execute(&format!("{prefix}{}", vec![placeholders.as_str(); count].join(",")), std::mem::take(params)).map_err(|e|e.to_string())?;
+                }
+                Ok(())
+            };
+            self.visit(name,&mut |row| {
                 if row.len() != columns.len() { return Err("SQL snapshot schema mismatch".into()); }
-                tx.execute(&query,row.into_iter().map(Into::into).collect()).map_err(|e|e.to_string())?;
+                let row_bytes = row.iter().map(|cell| match cell {
+                    Cell::Text(value) => value.len(), Cell::Blob(value) => value.len(), _ => 8,
+                }).sum::<usize>();
+                if count > 0 && (count == max_rows || bytes + row_bytes > 256 * 1024) {
+                    insert(tx, &mut params, count)?;
+                    count = 0;
+                    bytes = 0;
+                }
+                params.extend(row.into_iter().map(SqliteValue::from));
+                count += 1;
+                bytes += row_bytes;
                 Ok(())
             }).map_err(fail)?;
+            insert(tx, &mut params, count).map_err(fail)?;
         }
         Ok(())
     }
@@ -110,59 +172,81 @@ impl SqlSnapshot {
     pub(crate) fn table(&self, name: &str) -> Result<Value> {
         let columns = self.columns.get(name).ok_or("Missing SQL table")?;
         let mut rows = Vec::new();
-        self.visit(name,false,&mut |row| { rows.push(serde_json::to_value(row).map_err(|e|e.to_string())?); Ok(()) })?;
+        self.visit(name,&mut |row| { rows.push(serde_json::to_value(row).map_err(|e|e.to_string())?); Ok(()) })?;
         Ok(serde_json::json!({"columns":columns,"rows":rows}))
     }
-    pub(crate) fn content_digest(&self, owner: &super::Owner) -> Result<String> {
-        if self.columns.values().any(Vec::is_empty) { return Err("Missing synchronized SQL table".into()); }
-        let mut projected_columns = self.columns.clone();
-        for (name, columns) in &self.columns {
-            let (local, identity): (&[&str],Option<(&str,&str)>) = if owner.path == operit_util::RuntimeStorageLayout::SQLITE_DATABASE_PATH {
-                match name.as_str() { "messages"=>( &["messageId"],None), "message_variants"=>( &["variantId"],None), _=>continue }
-            } else {
-                match name.as_str() { "_operit_values"=>( &["version"],None), "_operit_merge_map"=>( &["origin"],Some(("remote_key","canonical_key"))), _=>continue }
-            };
-            let identity = identity.map(|(a,b)| Ok::<_,String>((columns.iter().position(|v|v==a).ok_or("Missing identity source column")?,columns.iter().position(|v|v==b).ok_or("Missing identity destination column")?))).transpose()?;
-            let removed = columns.iter().enumerate().filter_map(|(i,v)|local.contains(&v.as_str()).then_some(i)).collect::<Vec<_>>();
-            projected_columns.insert(name.clone(),columns.iter().filter(|v|!local.contains(&v.as_str())).cloned().collect());
-            // SQLite projects and sorts on disk without a Rust row or sort-key collection.
-            self.store().transaction(|tx| {
-                let params=vec![SqliteValue::Text(name.clone())];
-                if tx.queryOne("SELECT 1 FROM rows WHERE name=?1 AND json_array_length(value)!=?2 LIMIT 1",
-                    vec![params[0].clone(),SqliteValue::Integer(columns.len() as i64)])?.is_some() { return Err(fail("Invalid SQL row width")); }
-                tx.execute("DELETE FROM projected WHERE name=?1",params.clone())?;
-                let paths=removed.iter().rev().map(|i|format!(",'$[{i}]'")).collect::<String>();
-                let value=if paths.is_empty() { "value".into() } else { format!("json_remove(value{paths})") };
-                let filter=identity.map_or(String::new(),|(a,b)|format!(" AND json_extract(value,'$[{a}]')!=json_extract(value,'$[{b}]')"));
-                tx.execute(&format!("INSERT INTO projected SELECT name,{value} FROM rows WHERE name=?1{filter}"),params)?;
-                Ok(())
-            }).map_err(|e|e.to_string())?;
-        }
-        super::digest(&Values { snapshot:self, columns:&projected_columns, projected:true })
-    }
-    pub(crate) fn values(&self) -> Values<'_> { Values { snapshot:self, columns:&self.columns, projected:false } }
+    pub(crate) fn values(&self) -> Values<'_> { Values { snapshot:self, columns:&self.columns } }
     pub(crate) fn files(&self) -> RuntimeFileSyncStore { RuntimeFileSyncStore::new(self.storage.clone(),"runtime/sync") }
 }
 
-pub(crate) struct Values<'a> { snapshot:&'a SqlSnapshot, columns:&'a BTreeMap<String,Vec<String>>, projected:bool }
+pub(crate) struct Values<'a> { snapshot:&'a SqlSnapshot, columns:&'a BTreeMap<String,Vec<String>> }
 impl Serialize for Values<'_> {
     fn serialize<S:Serializer>(&self, serializer:S) -> std::result::Result<S::Ok,S::Error> {
         let mut map = serializer.serialize_map(Some(self.columns.len()))?;
         for (name,columns) in self.columns {
-            let projected = self.projected && columns != &self.snapshot.columns[name];
-            map.serialize_entry(name,&LogicalTable { columns,rows:Rows { snapshot:self.snapshot,name,projected } })?;
+            map.serialize_entry(name,&LogicalTable { columns,rows:Rows { snapshot:self.snapshot,name } })?;
         }
         map.end()
     }
 }
 #[derive(Serialize)]
 struct LogicalTable<'a> { columns:&'a Vec<String>, rows:Rows<'a> }
-struct Rows<'a> { snapshot:&'a SqlSnapshot,name:&'a str,projected:bool }
+struct Rows<'a> { snapshot:&'a SqlSnapshot,name:&'a str }
 impl Serialize for Rows<'_> {
     fn serialize<S:Serializer>(&self, serializer:S) -> std::result::Result<S::Ok,S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-        self.snapshot.visit(self.name,self.projected,&mut |row|seq.serialize_element(&row).map_err(|e|e.to_string())).map_err(serde::ser::Error::custom)?;
+        let sql = "SELECT value,copies FROM rows WHERE name=?1 ORDER BY value";
+        self.snapshot.store().visitRows(sql,vec![SqliteValue::Text(self.name.into())],&mut |row| {
+            let value: String = row.get(0).map_err(host_error)?;
+            let copies: i64 = row.get(1).map_err(host_error)?;
+            // Rows were validated and canonically encoded when entering this snapshot.
+            let encoded: &serde_json::value::RawValue = serde_json::from_str(&value).map_err(host_error)?;
+            for _ in 0..copies { seq.serialize_element(encoded).map_err(host_error)?; }
+            Ok(())
+        }).map_err(serde::ser::Error::custom)?;
         seq.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Multi-statement installation preserves typed cells and canonical snapshot bytes.
+    #[test]
+    fn batched_install_preserves_typed_rows_across_parameter_boundaries() {
+        let root = std::env::temp_dir().join(format!("operit-sql-install-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspace")));
+        let rows = (0..130).map(|index| vec![Cell::Integer(index),
+            Cell::Text(format!("中文\n\"{index}")), Cell::Blob(vec![0, 127, 255])]).collect::<Vec<_>>();
+        let source = SqlSnapshot::from_values(storage.clone(), &BTreeMap::from([("records".into(),
+            serde_json::json!({"columns":["id","value","bytes"],"rows":rows}))])).unwrap();
+        let database = SqliteStore::openWithHost(Arc::new(StagingHost(storage.clone())), "runtime/test.sqlite").unwrap();
+        database.executeBatch("CREATE TABLE records(id INTEGER PRIMARY KEY,value TEXT,bytes BLOB)").unwrap();
+        database.transaction(|tx| source.install(tx, &["records".into()])).unwrap();
+        let restored = database.transaction(|tx| SqlSnapshot::capture(storage.clone(), tx, &["records"])).unwrap();
+        assert_eq!(serde_json::to_vec(&source.values()).unwrap(), serde_json::to_vec(&restored.values()).unwrap());
+        drop(restored);
+        drop(source);
+        drop(database);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Encoded SQL rows retain the historical wire bytes, ordering and duplicate rows.
+    #[test]
+    fn encoded_rows_preserve_canonical_bytes_and_multiplicity() {
+        let root = std::env::temp_dir().join(format!("operit-sql-row-wire-{}",uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(root.join("runtime"),root.join("workspace")));
+        let row = vec![Cell::Null,Cell::Integer(i64::MIN),Cell::Real((-0.0f64).to_bits()),
+            Cell::Text("中文\n\t\\\"".into()),Cell::Blob(vec![0,127,255])];
+        let table = serde_json::json!({"columns":["null","integer","real","text","blob"],"rows":[row.clone(),row]});
+        let snapshot = SqlSnapshot::from_values(storage,&BTreeMap::from([("records".into(),table)])).unwrap();
+        let mut rows = Vec::new();
+        snapshot.visit("records",&mut |row| { rows.push(row); Ok(()) }).unwrap();
+        let historical = BTreeMap::from([("records",super::super::Table { columns:snapshot.columns["records"].clone(),rows })]);
+        assert_eq!(serde_json::to_vec(&snapshot.values()).unwrap(),serde_json::to_vec(&historical).unwrap());
+        drop(snapshot);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -171,12 +255,13 @@ pub(crate) struct DataWire<'a> { pub data:&'a Data, pub canonical:bool }
 impl Serialize for DataWire<'_> {
     fn serialize<S:Serializer>(&self, serializer:S) -> std::result::Result<S::Ok,S::Error> {
         let d=self.data;
-        let mut map=serializer.serialize_map(Some(7))?;
-        let keys=if self.canonical { ["additions","aliases","deleted","owner","revision","values","versions"] } else { ["owner","values","revision","deleted","aliases","versions","additions"] };
+        let mut map=serializer.serialize_map(Some(7 + usize::from(d.restoration.is_some())))?;
+        let keys=if self.canonical { ["additions","aliases","deleted","owner","restoration","revision","values","versions"] } else { ["owner","values","revision","restoration","deleted","aliases","versions","additions"] };
         for key in keys { match key {
-            "owner"=>if self.canonical { map.serialize_entry(key,&serde_json::to_value(&d.owner).map_err(serde::ser::Error::custom)?)?; } else { map.serialize_entry(key,&d.owner)?; },
-            "values"=>if let Some(sql)=&d.sql { map.serialize_entry(key,&sql.values())?; } else { map.serialize_entry(key,&d.values)?; },
+            "owner"=>if self.canonical { map.serialize_entry(key,&super::CanonicalValue(&serde_json::to_value(&d.owner).map_err(serde::ser::Error::custom)?))?; } else { map.serialize_entry(key,&d.owner)?; },
+            "values"=>if let Some(sql)=&d.sql { map.serialize_entry(key,&sql.values())?; } else { map.serialize_entry(key,&super::CanonicalValues(&d.values))?; },
             "revision"=>map.serialize_entry(key,&d.revision)?, "deleted"=>map.serialize_entry(key,&d.deleted)?,
+            "restoration"=>if let Some(restoration)=&d.restoration { map.serialize_entry(key,restoration)?; },
             "aliases"=>map.serialize_entry(key,&d.aliases)?, "versions"=>map.serialize_entry(key,&d.versions)?,
             _=>map.serialize_entry(key,&d.additions)?,
         } }
@@ -190,7 +275,7 @@ impl Serialize for Initializer<'_> {
         let mut map=serializer.serialize_map(None)?;
         map.serialize_entry("covered",&self.0.covered)?;
         map.serialize_entry("data",&DataWire { data:&self.0.data,canonical:true })?;
-        if let Some(definition)=&self.0.definition { map.serialize_entry("definition",definition)?; }
+        if let Some(definition)=&self.0.definition { map.serialize_entry("definition",&super::CanonicalValue(definition))?; }
         map.end()
     }
 }
@@ -323,6 +408,9 @@ impl<'de> Visitor<'de> for RowsSeed<'_>{
 }
 pub(crate) fn read_staged<T:de::DeserializeOwned>(storage:Arc<dyn RuntimeStorageHost>,path:&str,reference:&crate::RuntimeFileSyncStore::RuntimeFileSyncReference)->Result<(T,Arc<SqlSnapshot>)>{
     let mut snapshot=SqlSnapshot::new(storage.clone())?;
+    // This private temporary database is discarded on every decoding error.
+    // One transaction avoids a filesystem commit for each decoded row.
+    snapshot.store().executeBatch("BEGIN").map_err(|e|e.to_string())?;
     let budget=Rc::new(Counter::new(None));
     let reader=crate::SyncBlobIo::reader(storage.as_ref(),path,reference);
     let bounded=ParseBudget { inner:reader,row:budget.clone(),metadata:16*1024*1024 };
@@ -333,6 +421,7 @@ pub(crate) fn read_staged<T:de::DeserializeOwned>(storage:Arc<dyn RuntimeStorage
     drop(deserializer);
     crate::SyncBlobIo::verify_reader(buffered.into_inner().inner,reference)?;
     let value=serde_json::from_value(value).map_err(|e|e.to_string())?;
+    snapshot.store().executeBatch("COMMIT").map_err(|e|e.to_string())?;
     Ok((value,Arc::new(snapshot)))
 }
 pub(crate) fn validate_initialization(wire:&crate::SyncOperationStore::SyncOperation,mut original:crate::SyncOperationStore::SyncOperation,sql:Arc<SqlSnapshot>)->Result<super::compaction::Initialization>{

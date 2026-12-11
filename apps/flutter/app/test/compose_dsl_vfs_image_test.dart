@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:operit2/core/bridge/OperitRuntimeBridge.dart';
 import 'package:operit2/core/link/CoreLinkCodec.dart';
 import 'package:operit2/core/link/CoreLinkProtocol.dart';
+import 'package:operit2/core/logging/ClientLogger.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyClients.g.dart';
 import 'package:operit2/ui/common/markdown/MarkdownImageRenderer.dart';
 import 'package:operit2/ui/common/markdown/MarkdownRemoteImage.dart';
@@ -20,25 +21,53 @@ final png = base64Decode(
 
 /// Verifies shared VFS image resolution and the production Markdown rendering path.
 void main() {
-  test(
-    'both VFS image roots pass through without native fallback',
-    () {
-      expect(
-        composeDslVfsImagePath('/app/data/image.png'),
-        '/app/data/image.png',
-      );
-      expect(
-        composeDslVfsImagePath('/mnt/macos/image.png'),
-        '/mnt/macos/image.png',
-      );
-      expect(
-        composeDslVfsImagePath('file:///app/data/image.png'),
-        '/app/data/image.png',
-      );
-      expect(composeDslVfsImagePath('/application/image.png'), isNull);
-      expect(composeDslVfsImagePath('/mnt-other/image.png'), isNull);
-    },
-  );
+  testWidgets('corrupt VFS images log their source and byte metadata', (
+    tester,
+  ) async {
+    await ClientLogger.initialize();
+    await ClientLogger.clear();
+    const path = '/operitapp/config/avatars/corrupt.image';
+    final provider = ComposeDslVfsImage(
+      path: path,
+      owner: Object(),
+      readBytes: (_) async => Uint8List.fromList([1, 2, 3, 4]),
+    );
+    final failure = Completer<Object>();
+    final listener = ImageStreamListener(
+      (_, _) => fail('Corrupt bytes decoded'),
+      onError: (Object error, StackTrace? stack) => failure.complete(error),
+    );
+    final stream = provider.resolve(ImageConfiguration.empty)
+      ..addListener(listener);
+    await tester.runAsync(() => failure.future);
+    stream.removeListener(listener);
+    final log = await ClientLogger.readText();
+    expect(log, contains('path=$path'));
+    expect(log, contains('bytes=4'));
+    expect(log, contains('mime='));
+  });
+  test('both VFS image roots pass through without native fallback', () {
+    expect(
+      composeDslVfsImagePath('/app/data/image.png'),
+      '/app/data/image.png',
+    );
+    expect(
+      composeDslVfsImagePath('/mnt/macos/image.png'),
+      '/mnt/macos/image.png',
+    );
+    expect(
+      composeDslVfsImagePath('file:///app/data/image.png'),
+      '/app/data/image.png',
+    );
+    expect(composeDslVfsImagePath('/application/image.png'), isNull);
+    expect(composeDslVfsImagePath('/mnt-other/image.png'), isNull);
+    for (final path in [
+      'core-mac://virtual/local/folders/mount/image.png',
+      'core-mac:/virtual/local/folders/mount/image.png',
+    ]) {
+      expect(composeDslVfsImagePath(path), path);
+    }
+  });
   testWidgets(
     'Markdown shared images read Core VFS and reuse the decoded image',
     (tester) async {
@@ -79,13 +108,8 @@ void main() {
 
       await render();
       expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
-      expect(bridge.calls.single.methodName, 'executeTool');
-      expect((bridge.calls.single.args as Map)['tool'], {
-        'name': 'read_file_binary',
-        'parameters': [
-          {'name': 'path', 'value': path},
-        ],
-      });
+      expect(bridge.calls.single.methodName, 'readFileBytes');
+      expect((bridge.calls.single.args as Map)['path'], path);
       await render();
       expect(bridge.calls, hasLength(1));
       expect(tester.takeException(), isNull);
@@ -103,15 +127,14 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: MarkdownRemoteImage(
-          url:
-              '/operitapp/outputs/2026-11-04_00-00-00-000/images/missing.png',
+          url: '/operitapp/outputs/2026-11-04_00-00-00-000/images/missing.png',
           clients: GeneratedCoreProxyClients(bridge),
         ),
       ),
     );
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
-    expect(bridge.calls.single.methodName, 'executeTool');
+    expect(bridge.calls.single.methodName, 'readFileBytes');
     expect(tester.takeException(), isNull);
   });
 
@@ -132,13 +155,8 @@ void main() {
       );
       expect(bytes, orderedEquals(png));
       final request = bridge.calls.single;
-      expect(request.methodName, 'executeTool');
-      expect((request.args as Map)['tool'], {
-        'name': 'read_file_binary',
-        'parameters': [
-          {'name': 'path', 'value': path},
-        ],
-      });
+      expect(request.methodName, 'readFileBytes');
+      expect((request.args as Map)['path'], path);
     },
   );
   test(
@@ -558,15 +576,12 @@ class _VfsFileBridge extends OperitRuntimeBridge {
   @override
   Future<Uint8List> callBytes(CoreCallRequest request) async {
     calls.add(request);
-    return encodeCoreLink([
-      0,
-      {
-        'toolName': 'read_file_binary',
-        'success': success,
-        'result': result,
-        'error': error,
-      },
-    ]);
+    if (!success) throw StateError(error ?? 'File read failed');
+    final content = result['contentBase64'];
+    if (content is! String) {
+      throw StateError('Core did not return binary file content');
+    }
+    return encodeCoreLink({'Ok': base64Decode(content)});
   }
 
   @override
@@ -576,6 +591,8 @@ class _VfsFileBridge extends OperitRuntimeBridge {
   Future<CoreEvent> watchSnapshot(CoreWatchRequest request) =>
       throw UnimplementedError();
   @override
-  Stream<CoreEvent> watchStream(CoreWatchRequest request) =>
-      throw UnimplementedError();
+  Stream<CoreEvent> watchStream(CoreWatchRequest request) {
+    expect(request.propertyName, 'materializedFilesRevisionFlow');
+    return const Stream.empty();
+  }
 }

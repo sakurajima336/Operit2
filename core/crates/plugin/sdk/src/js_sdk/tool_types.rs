@@ -47,7 +47,6 @@ pub struct ToolResultMap {
     #[display(action = "search", icon = "search", target = "pattern")]
     pub grep_code: GrepResultData,
     #[display(action = "search", icon = "search", target = "pattern")]
-    pub grep_context: GrepResultData,
     #[display(action = "info", icon = "file", target = "path")]
     pub file_info: FileInfoData,
     #[display(action = "archive", icon = "folder", target = "destination")]
@@ -80,7 +79,7 @@ pub struct ToolResultMap {
     pub browser_evaluate: String,
     pub browser_file_upload: String,
     pub browser_fill_form: String,
-    pub browser_handle_dialog: String,
+    pub browser_dialog: String,
     pub browser_hover: String,
     #[display(action = "visit", icon = "web", target = "url")]
     pub browser_navigate: String,
@@ -145,6 +144,7 @@ pub struct ToolResultMap {
     #[display(action = "speak", icon = "audio", target = "text")]
     pub tts_synthesize: TtsSynthesizeResultData,
     pub tts_speak: TtsSpeakResultData,
+    pub tts_cancel: BooleanResultData,
     #[display(action = "transcribe", icon = "audio", target = "path")]
     pub stt_transcribe: SttTranscribeResultData,
     pub tts_list_configs: TtsListConfigsResultData,
@@ -160,6 +160,8 @@ pub struct ToolResultMap {
     pub list_core_nodes: String,
     pub switch_core: String,
     pub package_proxy: ToolResultData,
+    #[display(action = "wait", icon = "time", target = "execution_id")]
+    pub package_wait: JsonResultData,
     pub get_terminal_info: TerminalInfoResultData,
     #[display(action = "execute", icon = "terminal", target = "command")]
     pub execute_in_terminal_session: TerminalCommandResultData,
@@ -203,6 +205,10 @@ pub struct ToolResultMap {
     pub send_message_to_ai_streaming: MessageSendResultData,
     pub chat_send_message: ChatSendMessageResultData,
     pub chat_observe: ChatObservationResultData,
+    pub chat_deliver_prepared: ChatPreparedDeliveryResultData,
+    pub chat_list_scheduled_messages: ChatScheduledMessagesResultData,
+    pub chat_schedule_message: ChatScheduleMessageResultData,
+    pub chat_cancel_scheduled_message: ChatCancelScheduledMessageResultData,
     pub chat_cancel: ChatCancelResultData,
     pub chat_read_extension: ChatReadExtensionResultData,
     pub chat_write_extension: ChatWriteExtensionResultData,

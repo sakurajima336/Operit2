@@ -1,7 +1,11 @@
 package app.operit
 
+import app.operit.shizuku.EmbeddedShizukuActivity
+
 import android.Manifest
+import android.app.AlertDialog
 import android.app.AppOpsManager
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -18,19 +22,21 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.util.Locale
-import rikka.shizuku.Shizuku
 
 class AndroidPlatformChannel(
     private val activity: MainActivity,
     private val runtimeHost: AndroidRuntimeHost,
 ) {
     private val storageAccess = AndroidStorageAccess(activity)
+    private val localDirectories = AndroidLocalDirectoryAccess(activity, storageAccess::isGranted)
+    private val accessibilitySetup = AndroidAccessibilitySetup(activity)
+    private val rootSetup = AndroidRootSetup(activity)
     private var pendingPermissionResult: MethodChannel.Result? = null
-    private var pendingShizukuAuthorizationResult: MethodChannel.Result? = null
-    private var pendingShizukuAuthorizationListener: Shizuku.OnRequestPermissionResultListener? = null
 
     fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
+            "localDirectoryRoots" -> localDirectoryRoots(result)
+            "localDirectoryList", "localDirectoryCreate" -> localDirectoryOperation(call, result)
             "androidRuntimePaths" -> androidRuntimePaths(result)
             "hostEventScheduleFailures" -> runtimeHost.runRuntime(result) {
                 AndroidHostEventScheduler.readUndelivered(activity).map { it.toMap() }
@@ -43,11 +49,13 @@ class AndroidPlatformChannel(
                 } else {
                     try {
                         val command = org.json.JSONObject(request)
-                        if (command.getString("operation") == "launchMode") {
-                            val rescue = false
-                            result.success("{\"ok\":true,\"value\":{\"rescue\":$rescue}}")
-                        } else {
-                            runtimeHost.runBackground {
+                        when (command.getString("operation")) {
+                            "launchMode" -> result.success("{\"ok\":true,\"value\":{\"rescue\":false,\"canManageFiles\":true}}")
+                            "manageFiles" -> {
+                                OperitDocumentManagement.open(activity)
+                                result.success("{\"ok\":true,\"value\":null}")
+                            }
+                            else -> runtimeHost.runBackground {
                                 try {
                                     val response = OperitRuntimeNative.dataRescue(runtimeHost.defaultRuntimeRootPath(), request, runtimeHost)
                                     activity.runOnUiThread { result.success(response) }
@@ -66,6 +74,7 @@ class AndroidPlatformChannel(
             "localRuntimeStoragePaths" -> localRuntimeStoragePaths(call, result)
             "setLocalRuntimeStorage" -> setLocalRuntimeStorage(call, result)
             "startLocalCoreService" -> startLocalCoreService(result)
+            "switchRuntimeIdentity" -> result.success("{\"ok\":true,\"restartRequired\":true}")
             "restartApplication",
             "terminateApplication" -> terminateApplication(result)
             "localRuntimeStartupStatus" -> localRuntimeStartupStatus(result)
@@ -75,6 +84,34 @@ class AndroidPlatformChannel(
             else -> return false
         }
         return true
+    }
+
+    /** Obtains shared-storage authorization before opening the in-application folder browser. */
+    private fun localDirectoryRoots(result: MethodChannel.Result) {
+        try {
+            storageAccess.request { granted ->
+                if (granted) {
+                    runtimeHost.runRuntime(result) { localDirectories.roots() }
+                } else {
+                    result.error("STORAGE_PERMISSION_REQUIRED", "Shared storage permission was not granted", null)
+                }
+            }
+        } catch (error: Exception) {
+            result.error("DIRECTORY_ACCESS_ERROR", error.message, null)
+        }
+    }
+
+    /** Runs local folder enumeration and creation on a Host worker rather than Flutter's UI thread. */
+    private fun localDirectoryOperation(call: MethodCall, result: MethodChannel.Result) {
+        runtimeHost.runRuntime(result) {
+            val path = requireNotNull(call.argument<String>("path")) { "Directory path is required" }
+            when (call.method) {
+                "localDirectoryList" -> localDirectories.list(path)
+                "localDirectoryCreate" -> localDirectories.create(path,
+                    requireNotNull(call.argument<String>("name")) { "Folder name is required" })
+                else -> error("Unknown local directory operation")
+            }
+        }
     }
 
     /** Reads image byte payloads from the Android clipboard. */
@@ -202,6 +239,9 @@ class AndroidPlatformChannel(
                         runtimeHost.defaultRuntimeRootPath(),
                         content,
                     )
+                if (org.json.JSONObject(response).getBoolean("ok")) {
+                    OperitDocumentManagement.notifyRootsChanged(activity)
+                }
                 activity.runOnUiThread { result.success(response) }
             } catch (error: Throwable) {
                 activity.runOnUiThread {
@@ -325,6 +365,7 @@ class AndroidPlatformChannel(
                 hasBluetoothConnectPermission() && hasBluetoothScanPermission(),
             ),
             "android.overlay" to requirement("android.overlay", canDrawOverlays()),
+            "android.accessibility" to requirementWithStatus("android.accessibility", accessibilitySetup.status()),
             "android.batteryOptimization" to requirement(
                 "android.batteryOptimization",
                 activity.isExternalRuntime || isIgnoringBatteryOptimizations(),
@@ -361,11 +402,18 @@ class AndroidPlatformChannel(
                 openOverlayPermissionSettings()
                 result.success(null)
             }
-            "android.batteryOptimization" -> {
-                openBatteryOptimizationSettings()
-                result.success(null)
-            }
+            "android.batteryOptimization" -> openBackgroundTaskSettings(result)
             "android.shizuku" -> requestShizukuAuthorization(result)
+            "android.accessibility" -> {
+                try {
+                    accessibilitySetup.request { error ->
+                        if (error == null) result.success(null)
+                        else result.error("ACCESSIBILITY_SETUP_ERROR", error.message, null)
+                    }
+                } catch (error: Exception) {
+                    result.error("ACCESSIBILITY_SETUP_ERROR", error.message, null)
+                }
+            }
             "android.root" -> requestRootAuthorization(call, result)
             else -> {
                 result.error("INVALID_ONBOARDING_REQUIREMENT", "Invalid onboarding requirement", null)
@@ -385,64 +433,29 @@ class AndroidPlatformChannel(
         return requirementWithStatus("android.shizuku", status)
     }
 
-    /** Requests the Shizuku authorization needed for optional Android host features. */
+    /** Opens native backend management even when a service is already authorized or disconnected. */
     private fun requestShizukuAuthorization(result: MethodChannel.Result) {
-        when (AndroidPrivilegeAuthorization.shizukuAuthorizationStatus()) {
-            ShizukuAuthorizationStatus.Unavailable -> {
-                result.error(
-                    "SHIZUKU_UNAVAILABLE",
-                    "Start Shizuku or Sui before requesting host authorization",
-                    null,
-                )
-                return
-            }
-            ShizukuAuthorizationStatus.Authorized -> {
-                result.success(null)
-                return
-            }
-            ShizukuAuthorizationStatus.Missing -> Unit
-        }
-        if (pendingShizukuAuthorizationResult != null) {
-            result.error(
-                "SHIZUKU_AUTHORIZATION_REQUEST_ACTIVE",
-                "A Shizuku permission request is already active",
-                null,
-            )
-            return
-        }
-        val listener =
-            object : Shizuku.OnRequestPermissionResultListener {
-                /** Completes the matching Flutter request after Shizuku responds. */
-                override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
-                    if (requestCode != SHIZUKU_PERMISSION_REQUEST_CODE) {
-                        return
-                    }
-                    Shizuku.removeRequestPermissionResultListener(this)
-                    pendingShizukuAuthorizationListener = null
-                    val pendingResult = pendingShizukuAuthorizationResult
-                    pendingShizukuAuthorizationResult = null
-                    pendingResult?.success(null)
-                }
-            }
-        pendingShizukuAuthorizationResult = result
-        pendingShizukuAuthorizationListener = listener
         try {
-            Shizuku.addRequestPermissionResultListener(listener)
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-        } catch (error: Throwable) {
-            Shizuku.removeRequestPermissionResultListener(listener)
-            pendingShizukuAuthorizationListener = null
-            pendingShizukuAuthorizationResult = null
-            result.error("SHIZUKU_AUTHORIZATION_REQUEST_ERROR", error.message, null)
+            activity.startActivity(Intent(activity, EmbeddedShizukuActivity::class.java))
+            result.success(null)
+        } catch (error: Exception) {
+            result.error("SHIZUKU_SETUP_ERROR", error.message, null)
         }
     }
 
     /** Verifies and records the user's explicit Root authorization. */
     private fun requestRootAuthorization(call: MethodCall, result: MethodChannel.Result) {
-        runtimeHost.runBackground {
-            try {
-                val current = AndroidPrivilegeAuthorization.rootExecutionSettings(activity)
-                val mode = call.argument<String>("rootExecutionMode")?.let {
+        try {
+            val current = AndroidPrivilegeAuthorization.rootExecutionSettings(activity)
+            val requestedMode = call.argument<String>("rootExecutionMode")
+            val requestedCommand = call.argument<String>("suCommand")
+            if (requestedMode == null && requestedCommand == null) {
+                rootSetup.request(current) { settings ->
+                    if (settings == null) result.success(null)
+                    else authorizeRootSettings(settings, result)
+                }
+            } else {
+                val mode = requestedMode?.let {
                     when (it) {
                         "auto" -> AndroidRootExecutionMode.Auto
                         "libsu" -> AndroidRootExecutionMode.ForceLibsu
@@ -450,9 +463,19 @@ class AndroidPlatformChannel(
                         else -> throw IllegalArgumentException("unsupported Root execution mode: $it")
                     }
                 } ?: current.mode
-                val command = call.argument<String>("suCommand") ?: current.suCommand
+                authorizeRootSettings(AndroidRootExecutionSettings(mode, requestedCommand ?: current.suCommand), result)
+            }
+        } catch (error: Exception) {
+            result.error("ROOT_PERMISSION_REQUEST_ERROR", error.message, null)
+        }
+    }
+
+    /** Saves validated settings and verifies their Root identity on a Host worker. */
+    private fun authorizeRootSettings(settings: AndroidRootExecutionSettings, result: MethodChannel.Result) {
+        runtimeHost.runBackground {
+            try {
                 AndroidPrivilegeAuthorization.configureRootExecution(
-                    activity, AndroidRootExecutionSettings(mode, command),
+                    activity, settings,
                 )
                 verifyRootAuthorization()
                 activity.runOnUiThread { result.success(null) }
@@ -486,7 +509,14 @@ class AndroidPlatformChannel(
     }
 
     /** Routes settings completion to the pending install or file-management permission slot. */
-    fun onActivityResult(requestCode: Int): Boolean = storageAccess.onActivityResult(requestCode)
+    fun onActivityResult(requestCode: Int): Boolean =
+        accessibilitySetup.onActivityResult(requestCode) || storageAccess.onActivityResult(requestCode)
+
+    /** Releases pending authorization setup when the runtime channel is detached. */
+    fun clear() {
+        accessibilitySetup.release()
+        rootSetup.release()
+    }
 
     /** Requests notification posting access required by Android task status surfaces. */
     private fun requestNotificationPermission(result: MethodChannel.Result) {
@@ -560,14 +590,37 @@ class AndroidPlatformChannel(
         }
     }
 
-    private fun openBatteryOptimizationSettings() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val intent =
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:${activity.packageName}")
-                }
-            activity.startActivity(intent)
+    /** Lets the user choose the app's battery usage page or the Android exemption prompt. */
+    private fun openBackgroundTaskSettings(result: MethodChannel.Result) {
+        val exemption = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.fromParts("package", activity.packageName, null),
+        )
+        val open: (Intent) -> Unit = { intent ->
+            try {
+                activity.startActivity(intent)
+                result.success(null)
+            } catch (error: ActivityNotFoundException) {
+                result.error("BACKGROUND_SETTINGS_UNAVAILABLE", error.message, null)
+            }
         }
+        val batteryUsage = appBatteryUsageIntent(activity)
+        if (batteryUsage == null) {
+            open(exemption)
+            return
+        }
+
+        val choices = arrayOf(
+            activity.getText(R.string.background_battery_usage),
+            activity.getText(R.string.background_ignore_optimization),
+        )
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.background_task_settings)
+            .setItems(choices) { _, selected ->
+                open(if (selected == 0) batteryUsage else exemption)
+            }
+            .setOnCancelListener { result.success(null) }
+            .show()
     }
 
     /** Opens Android usage-access settings for app foreground-time statistics. */
@@ -689,7 +742,6 @@ class AndroidPlatformChannel(
             "android.fileManagement", "android.root", "android.shizuku", "android.batteryOptimization",
         )
         private const val ONBOARDING_PERMISSION_REQUEST_CODE = 2407
-        private const val SHIZUKU_PERMISSION_REQUEST_CODE = 2408
         private const val ROOT_AUTHORIZATION_TIMEOUT_MS = 30_000L
     }
 }

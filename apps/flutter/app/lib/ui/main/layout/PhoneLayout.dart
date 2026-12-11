@@ -5,19 +5,24 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show ThemeDesktopSidebarSurface;
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 
 import '../../../core/bridge/OperitRuntimeBridge.dart';
 import '../../../core/bridge/ProxyCoreRuntimeBridge.dart';
+import '../../../l10n/generated/app_localizations.dart';
 
 import '../components/DrawerConversationState.dart';
 import '../components/DrawerContent.dart';
 import '../components/NavigationDrawerAppearance.dart';
 import '../navigation/AppNavigationModels.dart';
+import '../MainLayoutController.dart';
 import 'DrawerMotionScope.dart';
-import '../../theme/OperitGlassSurface.dart';
+import 'SidebarDockController.dart';
+import '../../theme/OperitTheme.dart';
 import '../../common/interactions/DrawerGestureExclusion.dart';
+import '../../common/components/RetainedPage.dart';
 
 class PhoneLayout extends StatefulWidget {
   /// Creates the retained phone content and its animated navigation drawer.
@@ -72,6 +77,7 @@ class _PhoneLayoutState extends State<PhoneLayout>
   double _verticalDrag = 0;
   final Set<int> _touchPointers = <int>{};
   Offset? _edgeSwipeStart;
+  int _activePluginDrags = 0;
 
   /// Connects the drawer state to its spring animation and motion lifecycle.
   @override
@@ -149,6 +155,33 @@ class _PhoneLayoutState extends State<PhoneLayout>
     _contentActivation.value++;
   }
 
+  /// Shows the workspace drop zone only while a plugin is being dragged.
+  void _handlePluginDockDragChanged(bool active) {
+    if (mounted) {
+      setState(() => _activePluginDrags += active ? 1 : -1);
+    }
+  }
+
+  /// Docks the plugin into the visible chat's workspace and dismisses the drawer.
+  void _dockPlugin(
+    SidebarDockController dock,
+    MainLayoutController layout,
+    SidebarDockDragPayload payload,
+  ) {
+    final openWorkspace = layout.workspaceDockDestination;
+    if (openWorkspace == null ||
+        !dock.canMove(payload.entryId, SidebarDockLocation.secondary)) {
+      return;
+    }
+    dock.move(
+      payload.entryId,
+      location: SidebarDockLocation.secondary,
+      insertionIndex: dock.secondaryViews.length,
+    );
+    openWorkspace();
+    widget.onCloseDrawer();
+  }
+
   /// Resets accumulated movement for a new drawer gesture.
   void _handleHorizontalDragStart(DragStartDetails details) {
     _currentDrag = 0;
@@ -221,6 +254,12 @@ class _PhoneLayoutState extends State<PhoneLayout>
   @override
   Widget build(BuildContext context) {
     final appearance = navigationDrawerAppearanceOf(context);
+    final drawerBorderRadius = const BorderRadiusDirectional.only(
+      topEnd: Radius.circular(16),
+      bottomEnd: Radius.circular(16),
+    ).resolve(Directionality.of(context));
+    final layout = MainLayoutScope.maybeOf(context);
+    final dock = SidebarDockScope.maybeOf(context);
     final animatedChild = _PhoneLayoutAnimatedChild(
       content: RepaintBoundary(
         child: DrawerMotionScope(
@@ -259,6 +298,7 @@ class _PhoneLayoutState extends State<PhoneLayout>
                 loading: drawerState.loading,
                 onNavigationEntrySelected: _handleNavigationEntrySelected,
                 onConversationActivated: _handleConversationActivated,
+                onPluginDockDragChanged: _handlePluginDockDragChanged,
               );
             },
           ),
@@ -376,7 +416,22 @@ class _PhoneLayoutState extends State<PhoneLayout>
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: widget.onCloseDrawer,
-                    child: const ColoredBox(color: Colors.transparent),
+                    child:
+                        _activePluginDrags > 0 &&
+                            layout != null &&
+                            layout.workspaceDockDestination != null &&
+                            dock != null
+                        ? _PhoneWorkspaceDropTarget(
+                            canAccept: (payload) =>
+                                layout.workspaceDockDestination != null &&
+                                dock.canMove(
+                                  payload.entryId,
+                                  SidebarDockLocation.secondary,
+                                ),
+                            onAccept: (payload) =>
+                                _dockPlugin(dock, layout, payload),
+                          )
+                        : const ColoredBox(color: Colors.transparent),
                   ),
                 ),
               Positioned(
@@ -386,8 +441,8 @@ class _PhoneLayoutState extends State<PhoneLayout>
                 top: 0,
                 bottom: 0,
                 width: widget.drawerWidth,
-                child: TickerMode(
-                  enabled: isDrawerOpen,
+                child: RetainedPage(
+                  active: isDrawerOpen,
                   child: Transform.translate(
                     // A fixed Stack slot keeps drag frames in the paint phase.
                     offset: Offset(drawerOffset, 0),
@@ -398,6 +453,7 @@ class _PhoneLayoutState extends State<PhoneLayout>
                         // Isolate the complete sidebar surface as well as its controls.
                         child: DecoratedBox(
                           decoration: BoxDecoration(
+                            borderRadius: drawerBorderRadius,
                             boxShadow: <BoxShadow>[
                               if (drawerProgress > 0.001)
                                 BoxShadow(
@@ -408,14 +464,12 @@ class _PhoneLayoutState extends State<PhoneLayout>
                                 ),
                             ],
                           ),
-                          child: OperitGlassSurface(
+                          child: ThemeDesktopSidebarSurface(
                             color: appearance.containerColor,
-                            layer: OperitGlassSurfaceLayer.panel,
-                            transparentAlpha: 0.035,
-                            borderRadius: const BorderRadiusDirectional.only(
-                              topEnd: Radius.circular(16),
-                              bottomEnd: Radius.circular(16),
-                            ).resolve(Directionality.of(context)),
+                            snapshot: OperitTheme.of(
+                              context,
+                            ).themePreferenceSnapshot,
+                            borderRadius: drawerBorderRadius,
                             // Fade controls without isolating the backdrop.
                             child: Opacity(
                               opacity: clampedDrawerContentAlpha,
@@ -432,6 +486,63 @@ class _PhoneLayoutState extends State<PhoneLayout>
           );
         },
       ),
+    );
+  }
+}
+
+class _PhoneWorkspaceDropTarget extends StatelessWidget {
+  /// Creates the workspace landing area in the space beside the open drawer.
+  const _PhoneWorkspaceDropTarget({
+    required this.canAccept,
+    required this.onAccept,
+  });
+
+  final bool Function(SidebarDockDragPayload) canAccept;
+  final ValueChanged<SidebarDockDragPayload> onAccept;
+
+  /// Highlights the workspace landing area when the dragged plugin enters it.
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return DragTarget<SidebarDockDragPayload>(
+      onWillAcceptWithDetails: (details) => canAccept(details.data),
+      onAcceptWithDetails: (details) => onAccept(details.data),
+      builder: (context, candidates, rejected) {
+        final hovered = candidates.isNotEmpty;
+        return ColoredBox(
+          color: hovered
+              ? colors.primaryContainer
+              : colors.surfaceContainerHigh,
+          child: SafeArea(
+            left: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      Icons.drive_folder_upload_outlined,
+                      color: colors.primary,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      AppLocalizations.of(context)!.workspaceDockDropTarget,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: hovered
+                            ? colors.onPrimaryContainer
+                            : colors.onSurface,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

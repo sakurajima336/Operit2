@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:operit2/core/application/OperitBuildIdentity.dart';
 import 'package:operit2/data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/ui/features/settings/about/AboutOperitScreen.dart';
 import 'package:operit2/ui/theme/OperitTheme.dart';
@@ -14,15 +15,26 @@ void main() {
     await _pumpAbout(tester);
     await tester.pumpAndSettle();
 
-    expect(find.text('Operit2'), findsWidgets);
+    expect(find.text(operitAppDisplayName), findsWidgets);
     expect(find.text('版本 2.0.0+15'), findsOneWidget);
     expect(find.text('项目源码'), findsOneWidget);
 
+    await tester.ensureVisible(find.text('开源许可证'));
     await tester.tap(find.text('开源许可证'));
     await tester.pumpAndSettle();
 
     expect(find.text('flutter_math_fork'), findsOneWidget);
     expect(find.text('AGPL-3.0'), findsWidgets);
+    await tester.scrollUntilVisible(
+      find.text('HarmonyOS Sans SC'),
+      150,
+      scrollable: find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(find.text('HarmonyOS Sans SC'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('about page preserves the exact installed build number', (
@@ -81,6 +93,9 @@ void _setPackageMetadata({
 
 /// Renders the About page inside the application theme scope.
 Future<void> _pumpAbout(WidgetTester tester) {
+  final dispatcher = tester.binding.platformDispatcher;
+  dispatcher.localesTestValue = const [Locale('zh')];
+  addTearDown(dispatcher.clearLocalesTestValue);
   return tester.pumpWidget(
     OperitTheme(
       initialThemePreferenceSnapshot:

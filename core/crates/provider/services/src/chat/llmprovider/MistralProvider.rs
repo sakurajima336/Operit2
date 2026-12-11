@@ -1,9 +1,10 @@
+use super::ApiKeyProvider::KeyGetter;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::OpenAIProvider::OpenAIProvider;
 use crate::chat::llmprovider::AIService::{AIService, AiServiceError, SendMessageRequest};
-use operit_util::stream::RevisableTextStream::RevisableTextStreamLike;
+use operit_model::AiResponseStream::AiResponseStream;
 use operit_util::ChatMarkupRegex::{attr_value, tag_ranges, ChatMarkupRegex};
 
 pub struct MistralProvider {
@@ -14,7 +15,7 @@ impl MistralProvider {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         api_endpoint: String,
-        api_key: String,
+        key_getter: KeyGetter,
         model_name: String,
         provider_type: String,
         custom_headers: Vec<(String, String)>,
@@ -26,7 +27,7 @@ impl MistralProvider {
         Self {
             inner: OpenAIProvider::new_with_capabilities(
                 api_endpoint,
-                api_key,
+                key_getter,
                 model_name,
                 provider_type,
                 custom_headers,
@@ -48,7 +49,13 @@ impl MistralProvider {
             .and_then(Value::as_array_mut)
         {
             let mut next_tool_call_ordinal = 0usize;
+            let mut call_ids = std::collections::HashMap::new();
             for message in messages {
+                if message["role"] == "tool" {
+                    let original = message["tool_call_id"].as_str().expect("tool result requires an ID");
+                    message["tool_call_id"] = json!(call_ids.get(original).expect("tool result matches an earlier call"));
+                    continue;
+                }
                 if message.get("role").and_then(Value::as_str) != Some("assistant") {
                     continue;
                 }
@@ -58,6 +65,7 @@ impl MistralProvider {
                     for tool_call in tool_calls.iter_mut() {
                         let call_id = generate_mistral_tool_call_id(next_tool_call_ordinal);
                         next_tool_call_ordinal += 1;
+                        call_ids.insert(tool_call["id"].as_str().expect("tool call requires an ID").to_string(), call_id.clone());
                         if let Some(object) = tool_call.as_object_mut() {
                             object.insert("id".to_string(), json!(call_id));
                         }
@@ -72,6 +80,11 @@ impl MistralProvider {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for MistralProvider {
+    /// Forwards server usage independently of the live display counters.
+    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+        self.inner.reported_token_usage()
+    }
+
     fn input_token_count(&self) -> i64 {
         self.inner.input_token_count()
     }
@@ -80,6 +93,12 @@ impl AIService for MistralProvider {
     }
     fn output_token_count(&self) -> i64 {
         self.inner.output_token_count()
+    }
+    fn cache_write_input_token_count(&self) -> i64 {
+        self.inner.cache_write_input_token_count()
+    }
+    fn reasoning_token_count(&self) -> i64 {
+        self.inner.reasoning_token_count()
     }
     fn provider_model(&self) -> String {
         self.inner.provider_model()
@@ -90,10 +109,13 @@ impl AIService for MistralProvider {
     fn cancel_streaming(&mut self) {
         self.inner.cancel_streaming();
     }
-    async fn send_message(
+    /// Selects the same protocol as the underlying request serializer.
+    fn uses_text_tool_protocol(&self) -> bool { self.inner.uses_text_tool_protocol() }
+
+    async fn send_provider_message(
         &mut self,
         request: SendMessageRequest,
-    ) -> Result<Box<dyn RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         let request_body = self.create_request_body(&request)?;
         self.inner
             .send_prepared_request(request, request_body)

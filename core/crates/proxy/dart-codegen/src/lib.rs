@@ -30,6 +30,7 @@ fn dart_field_default_expr(field: &SerializableField, dart_ty: &str) -> Option<&
     }
     match dart_ty {
         "String" | "int" | "double" | "bool" | "Uint8List" => Some(dart_default_value(dart_ty)),
+        "MessageProviderData" => Some("const MessageProviderData()"),
         ty if ty.starts_with("List<") || ty.starts_with("Map<") || ty.ends_with('?') => {
             Some(dart_default_value(ty))
         }
@@ -335,6 +336,7 @@ fn include_source_tree_model_types(
     reachable: &mut HashSet<String>,
     serializable_types: &HashMap<String, SerializableType>,
 ) {
+    collect_reachable_type("operit_model::AiResponseStream::AiResponseEvent", serializable_types, reachable);
     for type_name in serializable_types.keys() {
         let crate_name = type_name.split("::").next().unwrap_or_default();
         if !matches!(crate_name, "operit_node_runtime") {
@@ -646,12 +648,28 @@ fn render_dart_struct(
     } else {
         output.push_str(&format!("  const {class_name}({{\n"));
         for field in fields {
+            let field_type = dart_type(&field.ty, serializable_types);
+            let name = dart_identifier(&field.name);
+            match dart_field_default_expr(field, &field_type).filter(|value| *value != "Uint8List(0)") {
+                Some(default) => output.push_str(&format!("    {field_type} {name} = {default},\n")),
+                None => output.push_str(&format!("    required {field_type} {name},\n")),
+            }
+        }
+        output.push_str("  }) : _linkView = null");
+        for field in fields {
+            let name = dart_identifier(&field.name);
+            output.push_str(&format!(", _{name} = {name}"));
+        }
+        output.push_str(";\n\n");
+        output.push_str(&format!("  {class_name}._shared(this._linkView)"));
+        for (index, field) in fields.iter().enumerate() {
+            let name = dart_identifier(&field.name);
             output.push_str(&format!(
-                "    required this.{},\n",
-                dart_identifier(&field.name)
+                "{} _{name} = null",
+                if index == 0 { " :" } else { "," }
             ));
         }
-        output.push_str("  });\n\n");
+        output.push_str(";\n\n  final CoreLinkStructView? _linkView;\n\n");
     }
     output.push_str(&format!(
         "  factory {class_name}.fromJson(Map<String, Object?> json) {{\n"
@@ -685,11 +703,11 @@ fn render_dart_struct(
         output.push_str("    );\n");
     }
     output.push_str("  }\n\n");
-    output.push_str(&render_dart_message_pack_struct_decoder(
-        &class_name,
-        fields,
-        serializable_types,
-    ));
+    output.push_str(&if fields.is_empty() {
+        format!("  factory {class_name}.fromMessagePack(CoreLinkValueReader reader) {{ reader.skipValue(); return {class_name}(); }}\n\n")
+    } else {
+        format!("  factory {class_name}.fromMessagePack(CoreLinkValueReader reader) => {class_name}._shared(readCoreLinkStruct(reader));\n\n")
+    });
     output.push_str("  Map<String, Object?> toJson() {\n");
     output.push_str("    return <String, Object?>{\n");
     for field in fields {
@@ -711,70 +729,20 @@ fn render_dart_struct(
             "  /// Rust field `{}` serialized as `{}`.\n",
             field.name, field.json_name
         ));
-        output.push_str(&format!(
-            "  final {} {};\n",
-            dart_type(&field.ty, serializable_types),
-            dart_identifier(&field.name)
-        ));
+        let field_type = dart_type(&field.ty, serializable_types);
+        let name = dart_identifier(&field.name);
+        let backing = if field_type.ends_with('?') {
+            field_type.clone()
+        } else {
+            format!("{field_type}?")
+        };
+        let decode = dart_message_pack_decode_expr("reader", &field_type, serializable_types);
+        let missing = dart_field_default_expr(field, &field_type)
+            .map(|value| format!(", missing: () => {value}"))
+            .unwrap_or_default();
+        output.push_str(&format!("  final {backing} _{name};\n  {field_type} get {name} => _linkView == null ? _{name} as {field_type} : _linkView!.read<{field_type}>('{}', (reader) => {decode}{missing});\n", dart_string_literal(&field.json_name)));
     }
     output.push_str("}\n\n");
-    output
-}
-
-/// Renders direct MessagePack decoding for one generated struct.
-fn render_dart_message_pack_struct_decoder(
-    class_name: &str,
-    fields: &[SerializableField],
-    serializable_types: &HashMap<String, SerializableType>,
-) -> String {
-    let mut output = String::new();
-    output.push_str(&format!(
-        "  factory {class_name}.fromMessagePack(CoreLinkValueReader reader) {{\n"
-    ));
-    output.push_str("    final fieldCount = reader.readMapLength();\n");
-    for field in fields {
-        let field_type = dart_type(&field.ty, serializable_types);
-        let field_name = dart_identifier(&field.name);
-        output.push_str(&format!("    late {field_type} {field_name};\n"));
-        output.push_str(&format!("    var has_{field_name} = false;\n"));
-    }
-    output.push_str("    for (var fieldIndex = 0; fieldIndex < fieldCount; fieldIndex += 1) {\n");
-    output.push_str("      switch (reader.readString()) {\n");
-    for field in fields {
-        let field_type = dart_type(&field.ty, serializable_types);
-        let field_name = dart_identifier(&field.name);
-        output.push_str(&format!(
-            "        case '{}':\n          {field_name} = {};\n          has_{field_name} = true;\n          break;\n",
-            dart_string_literal(&field.json_name),
-            dart_message_pack_decode_expr("reader", &field_type, serializable_types),
-        ));
-    }
-    output.push_str("        default:\n          reader.skipValue();\n      }\n    }\n");
-    for field in fields {
-        let field_name = dart_identifier(&field.name);
-        let field_type = dart_type(&field.ty, serializable_types);
-        if let Some(default) = dart_field_default_expr(field, &field_type) {
-            output.push_str(&format!(
-                "    if (!has_{field_name}) {{\n      {field_name} = {default};\n    }}\n"
-            ));
-        } else {
-            output.push_str(&format!(
-                "    if (!has_{field_name}) {{\n      throw FormatException('Missing {class_name}.{}');\n    }}\n",
-                dart_string_literal(&field.json_name),
-            ));
-        }
-    }
-    if fields.is_empty() {
-        output.push_str(&format!("    return {class_name}();\n"));
-    } else {
-        output.push_str(&format!("    return {class_name}(\n"));
-        for field in fields {
-            let field_name = dart_identifier(&field.name);
-            output.push_str(&format!("      {field_name}: {field_name},\n"));
-        }
-        output.push_str("    );\n");
-    }
-    output.push_str("  }\n\n");
     output
 }
 
@@ -1002,7 +970,7 @@ fn render_dart_tagged_enum(
             ));
             if let Some(content_name) = content_name {
                 output.push_str(&format!(
-                    "    final data = map['{}'] as Map<String, Object?>? ?? <String, Object?>{{}};\n",
+                    "    final data = map['{}'];\n",
                     dart_string_literal(content_name)
                 ));
             } else {
@@ -1017,11 +985,20 @@ fn render_dart_tagged_enum(
                 dart_string_literal(&variant.json_name)
             ));
             for field in &variant.fields {
+                let value = if content_name.is_some() && !externally_tagged {
+                    if variant.fields_are_named {
+                        format!("(data as Map<String, Object?>)['{}']", field.json_name)
+                    } else {
+                        "data".to_string()
+                    }
+                } else {
+                    format!("data['{}']", field.json_name)
+                };
                 output.push_str(&format!(
                     "{}: {}, ",
                     dart_identifier(&field.name),
                     dart_decode_expr(
-                        &format!("data['{}']", field.json_name),
+                        &value,
                         &dart_type(&field.ty, serializable_types),
                         serializable_types
                     )
@@ -1034,6 +1011,20 @@ fn render_dart_tagged_enum(
         ));
         output.push_str("    };\n  }\n\n");
         output.push_str("  Map<String, Object?> toJson() {\n");
+        if !externally_tagged {
+            if let Some(content_name) = content_name {
+                let tag_name = tag_name.expect("adjacent enum tag is present");
+                for variant in variants.iter().filter(|variant| !variant.fields_are_named) {
+                    let payload = match variant.fields.first() {
+                        Some(field) => format!(", '{}': {}", dart_string_literal(content_name), dart_encode_expr(
+                            &dart_tagged_enum_encode_value(&field.name, &dart_type(&field.ty, serializable_types), variants, serializable_types),
+                            &dart_type(&field.ty, serializable_types), serializable_types)),
+                        None => String::new(),
+                    };
+                    output.push_str(&format!("    if (tag == '{}') return <String, Object?>{{'{}': tag{payload}}};\n", dart_string_literal(&variant.json_name), dart_string_literal(tag_name)));
+                }
+            }
+        }
         output.push_str("    final data = <String, Object?>{\n");
         for variant in variants {
             output.push_str(&format!(
@@ -1143,50 +1134,23 @@ fn render_dart_tagged_enum_message_pack_decoder(
     }
 
     let tag_name = tag_name.expect("tagged enum tag metadata is missing");
-    output.push_str("    final fieldCount = reader.readMapLength();\n");
+    output.push_str("    final data = readCoreLinkStruct(reader);\n");
     output.push_str(&format!(
-        "    if (fieldCount < 1) {{ throw FormatException('Tagged {enum_name} payload is empty'); }}\n"
-    ));
-    output.push_str("    final tagKey = reader.readString();\n");
-    output.push_str(&format!(
-        "    if (tagKey != '{}') {{ throw FormatException('Tagged {enum_name} tag key is invalid'); }}\n",
+        "    final tag = data.read<String>('{}', (reader) => reader.readString());\n",
         dart_string_literal(tag_name),
     ));
-    output.push_str("    final tag = reader.readString();\n");
     if let Some(content_name) = content_name {
-        output.push_str("    if (fieldCount == 1) {\n");
-        output.push_str("      return switch (tag) {\n");
-        for variant in variants.iter().filter(|variant| variant.fields_are_unit) {
-            output.push_str(&format!(
-                "        '{}' => {enum_name}.{}(),\n",
-                dart_string_literal(&variant.json_name),
-                dart_identifier(&variant.name),
-            ));
-        }
-        output.push_str(&format!(
-            "        _ => throw ArgumentError('Unknown {enum_name} tag: $tag'),\n"
-        ));
-        output.push_str("      };\n    }\n");
-        output.push_str(&format!(
-            "    if (fieldCount != 2) {{ throw FormatException('Adjacent {enum_name} payload must contain tag and content'); }}\n"
-        ));
-        output.push_str("    final contentKey = reader.readString();\n");
-        output.push_str(&format!(
-            "    if (contentKey != '{}') {{ throw FormatException('Adjacent {enum_name} content key is invalid'); }}\n",
-            dart_string_literal(content_name),
-        ));
         output.push_str("    return switch (tag) {\n");
-        for variant in variants.iter().filter(|variant| !variant.fields_are_unit) {
+        for variant in variants {
+            let payload = dart_tagged_enum_variant_payload(
+                "reader", enum_name, variant, serializable_types, None,
+            );
+            let payload = if variant.fields_are_unit { payload } else {
+                format!("data.read<{enum_name}>('{}', (reader) => {payload})", dart_string_literal(content_name))
+            };
             output.push_str(&format!(
-                "      '{}' => {},\n",
+                "      '{}' => {payload},\n",
                 dart_string_literal(&variant.json_name),
-                dart_tagged_enum_variant_payload(
-                    "reader",
-                    enum_name,
-                    variant,
-                    serializable_types,
-                    None,
-                ),
             ));
         }
         output.push_str(&format!(
@@ -1205,7 +1169,7 @@ fn render_dart_tagged_enum_message_pack_decoder(
                 enum_name,
                 variant,
                 serializable_types,
-                Some("fieldCount - 1"),
+                Some("data"),
             ),
         ));
     }
@@ -1222,19 +1186,14 @@ fn dart_tagged_enum_variant_payload(
     enum_name: &str,
     variant: &SerializableEnumVariant,
     serializable_types: &HashMap<String, SerializableType>,
-    known_field_count: Option<&str>,
+    struct_view: Option<&str>,
 ) -> String {
     let variant_name = dart_identifier(&variant.name);
     if variant.fields_are_unit {
-        if let Some(field_count) = known_field_count {
-            return format!(
-                "(() {{ for (var index = 0; index < {field_count}; index += 1) {{ {reader}.readString(); {reader}.skipValue(); }} return {enum_name}.{variant_name}(); }})()"
-            );
-        }
         return format!("{enum_name}.{variant_name}()");
     }
     if !variant.fields_are_named {
-        if let Some(field_count) = known_field_count {
+        if let Some(view) = struct_view {
             if variant.fields.len() == 1 {
                 let field = &variant.fields[0];
                 if let Some(SerializableType {
@@ -1246,49 +1205,19 @@ fn dart_tagged_enum_variant_payload(
                 }) = serializable_types.get(&field.ty)
                 {
                     let nested_class = dart_class_name(&field.ty, serializable_types);
-                    let mut output = String::from("(() { ");
-                    for nested_field in nested_fields {
-                        let nested_name = dart_identifier(&nested_field.name);
-                        let nested_type = dart_type(&nested_field.ty, serializable_types);
-                        output.push_str(&format!(
-                            "late {nested_type} {nested_name}; var has_{nested_name} = false; "
-                        ));
-                    }
-                    output.push_str(&format!(
-                        "for (var index = 0; index < {field_count}; index += 1) {{"
-                    ));
-                    output.push_str(&format!("switch ({reader}.readString()) {{"));
-                    for nested_field in nested_fields {
-                        let nested_name = dart_identifier(&nested_field.name);
-                        let nested_type = dart_type(&nested_field.ty, serializable_types);
-                        output.push_str(&format!(
-                            "case '{}': {nested_name} = {}; has_{nested_name} = true; break;",
-                            dart_string_literal(&nested_field.json_name),
-                            dart_message_pack_decode_expr(reader, &nested_type, serializable_types),
-                        ));
-                    }
-                    output.push_str(&format!("default: {reader}.skipValue(); }} }}"));
-                    for nested_field in nested_fields {
-                        let nested_name = dart_identifier(&nested_field.name);
-                        output.push_str(&format!(
-                            " if (!has_{nested_name}) {{ throw FormatException('Missing {nested_class}.{}'); }}",
-                            dart_string_literal(&nested_field.json_name),
-                        ));
-                    }
-                    output.push_str(&format!(
-                        " return {enum_name}.{variant_name}(value: {nested_class}("
-                    ));
-                    for nested_field in nested_fields {
-                        let nested_name = dart_identifier(&nested_field.name);
-                        output.push_str(&format!("{nested_name}: {nested_name}, "));
-                    }
-                    output.push_str(")); })()");
-                    return output;
+                    let value = if nested_fields.is_empty() { format!("{nested_class}()") }
+                        else { format!("{nested_class}._shared({view})") };
+                    return format!("{enum_name}.{variant_name}(value: {value})");
                 }
             }
             return format!(
                 "throw StateError('Internally tagged tuple variant {enum_name}.{variant_name} requires a struct payload')"
             );
+        }
+        if variant.fields.len() == 1 {
+            let field = &variant.fields[0];
+            let value = dart_message_pack_decode_expr(reader, &dart_type(&field.ty, serializable_types), serializable_types);
+            return format!("{enum_name}.{variant_name}({}: {value})", dart_identifier(&field.name));
         }
         let mut output = format!("(() {{ final itemCount = {reader}.readArrayLength(); if (itemCount != {}) {{ throw FormatException('Invalid {enum_name}.{variant_name} item count'); }} return {enum_name}.{variant_name}(", variant.fields.len());
         for field in &variant.fields {
@@ -1302,40 +1231,18 @@ fn dart_tagged_enum_variant_payload(
         output.push_str("); })()");
         return output;
     }
-    let mut output = String::from("(() { ");
-    for field in &variant.fields {
-        let field_name = dart_identifier(&field.name);
-        let field_type = dart_type(&field.ty, serializable_types);
-        output.push_str(&format!(
-            "late {field_type} {field_name}; var has_{field_name} = false; "
-        ));
-    }
-    if let Some(field_count) = known_field_count {
-        output.push_str(&format!(
-            "for (var index = 0; index < {field_count}; index += 1) {{"
-        ));
-    } else {
-        output.push_str(&format!("final fieldCount = {reader}.readMapLength(); for (var index = 0; index < fieldCount; index += 1) {{"));
-    }
-    output.push_str(&format!("switch ({reader}.readString()) {{"));
-    for field in &variant.fields {
-        let field_name = dart_identifier(&field.name);
-        let field_type = dart_type(&field.ty, serializable_types);
-        output.push_str(&format!(
-            "case '{}': {field_name} = {}; has_{field_name} = true; break;",
-            dart_string_literal(&field.json_name),
-            dart_message_pack_decode_expr(reader, &field_type, serializable_types)
-        ));
-    }
-    output.push_str(&format!("default: {reader}.skipValue(); }} }}"));
-    for field in &variant.fields {
-        let field_name = dart_identifier(&field.name);
-        output.push_str(&format!(" if (!has_{field_name}) {{ throw FormatException('Missing {enum_name}.{variant_name}.{}'); }}", dart_string_literal(&field.json_name)));
-    }
+    let mut output = match struct_view {
+        Some(_) => String::from("(() { "),
+        None => format!("(() {{ final data = readCoreLinkStruct({reader}); "),
+    };
+    let view = struct_view.unwrap_or("data");
     output.push_str(&format!(" return {enum_name}.{variant_name}("));
     for field in &variant.fields {
         let field_name = dart_identifier(&field.name);
-        output.push_str(&format!("{field_name}: {field_name}, "));
+        let field_type = dart_type(&field.ty, serializable_types);
+        let decode = dart_message_pack_decode_expr("reader", &field_type, serializable_types);
+        let missing = dart_field_default_expr(field, &field_type).map(|value| format!(", missing: () => {value}")).unwrap_or_default();
+        output.push_str(&format!("{field_name}: {view}.read<{field_type}>('{}', (reader) => {decode}{missing}), ", dart_string_literal(&field.json_name)));
     }
     output.push_str("); })()");
     output
@@ -1457,6 +1364,9 @@ fn reachable_serializable_types(
                     }
                     collect_reachable_type(&watch.item_type, serializable_types, &mut out);
                 }
+                MethodProtocol::ReverseStream(stream) => {
+                    collect_reachable_type(&stream.item_type, serializable_types, &mut out);
+                }
                 _ => {}
             }
         }
@@ -1549,6 +1459,7 @@ fn dart_type(ty: &str, serializable_types: &HashMap<String, SerializableType>) -
             "int".to_string()
         }
         "f32" | "f64" => "double".to_string(),
+        "serde_json::Number" => "num".to_string(),
         "String" | "&str" => "String".to_string(),
         "serde_json::Value" => "Object?".to_string(),
         _ => match serializable_types.get(ty) {
@@ -1600,23 +1511,24 @@ fn dart_message_pack_decode_expr(
         "bool" => format!("{reader}.readBool()"),
         "int" => format!("{reader}.readInt()"),
         "double" => format!("{reader}.readDouble()"),
+        "num" => format!("{reader}.readValue() as num"),
         "String" => format!("{reader}.readString()"),
         "Uint8List" => format!("{reader}.readBytes()"),
         _ => {
             if let Some(inner) = list_inner(dart_type) {
                 return format!(
-                    "(() {{ final length = {reader}.readArrayLength(); return List<{}>.generate(length, (_) => {}, growable: false); }})()",
+                    "readCoreLinkList<{}>({reader}, (item) => {})",
                     inner,
-                    dart_message_pack_decode_expr(reader, inner, serializable_types)
+                    dart_message_pack_decode_expr("item", inner, serializable_types)
                 );
             }
             if let Some((key, value_type)) = map_inner(dart_type) {
                 return format!(
-                    "(() {{ final length = {reader}.readMapLength(); final result = <{}, {}>{{}}; for (var index = 0; index < length; index += 1) {{ result[{}] = {}; }} return result; }})()",
+                    "readCoreLinkMap<{}, {}>({reader}, (key) => {}, (value) => {})",
                     key,
                     value_type,
-                    dart_message_pack_decode_expr(reader, key, serializable_types),
-                    dart_message_pack_decode_expr(reader, value_type, serializable_types),
+                    dart_message_pack_decode_expr("key", key, serializable_types),
+                    dart_message_pack_decode_expr("value", value_type, serializable_types),
                 );
             }
             if let Some(inner) = stream_inner(dart_type) {
@@ -1653,7 +1565,7 @@ fn dart_decode_expr(
     if dart_type == "void" {
         return "null".to_string();
     }
-    if matches!(dart_type, "bool" | "int" | "String") {
+    if matches!(dart_type, "bool" | "int" | "num" | "String") {
         return format!("{value} as {dart_type}");
     }
     if dart_type == "double" {
@@ -1702,7 +1614,7 @@ fn dart_encode_expr(
         if inner == "Object?"
             || matches!(
                 inner,
-                "bool" | "int" | "double" | "String" | "Uint8List" | "void"
+                "bool" | "int" | "double" | "num" | "String" | "Uint8List" | "void"
             )
         {
             return value.to_string();
@@ -1732,7 +1644,7 @@ fn dart_encode_expr(
     }
     if matches!(
         dart_type,
-        "bool" | "int" | "double" | "String" | "Uint8List" | "void"
+        "bool" | "int" | "double" | "num" | "String" | "Uint8List" | "void"
     ) {
         return value.to_string();
     }
@@ -2134,14 +2046,53 @@ mod tests {
         }
     }
 
+    /// Includes DTOs used exclusively by typed reverse input streams in generated Dart models.
+    #[test]
+    fn reverse_stream_item_models_are_reachable() {
+        let mut method = watch_method("String", WatchStreamProtocol::JsonStream);
+        method.protocol = MethodProtocol::ReverseStream(ReverseStreamProtocol {
+            argument_name: "feedback".into(),
+            item_type: "Feedback".into(),
+        });
+        let object = SourceObject {
+            object_id: "test".into(),
+            schema_key: "test".into(),
+            dispatch_name: "test".into(),
+            full_type: "Service".into(),
+            access: ObjectAccess::DefaultConstruct,
+            path_match: operit_rslink_codegen::ObjectPathMatch::Exact,
+            methods: vec![method],
+        };
+        let types = HashMap::from([(
+            "Feedback".into(),
+            SerializableType {
+                full_type: "Feedback".into(),
+                supports_serialize: true,
+                supports_deserialize: true,
+                kind: SerializableTypeKind::Struct { fields: vec![] },
+            },
+        )]);
+        assert!(render_dart_models(&[object], &types).contains("class Feedback"));
+    }
+
     #[test]
     fn full_stream_watches_decode_directly_for_scalars_and_lists() {
         for (protocol, item_type, dart_type) in [
             (WatchStreamProtocol::JsonStream, "String", "String"),
-            (WatchStreamProtocol::JsonStream, "Vec<String>", "List<String>"),
+            (
+                WatchStreamProtocol::JsonStream,
+                "Vec<String>",
+                "List<String>",
+            ),
+            (
+                WatchStreamProtocol::JsonStream,
+                "operit_link::CoreBuffer",
+                "Uint8List",
+            ),
             (WatchStreamProtocol::StringStream, "String", "String"),
         ] {
-            let output = render_dart_watch_method(&watch_method(item_type, protocol), &HashMap::new());
+            let output =
+                render_dart_watch_method(&watch_method(item_type, protocol), &HashMap::new());
             assert!(output.contains("CoreLinkStreamEventValueDecoder()"));
             assert!(output.contains(&format!("eventValueDecoder.decode<{dart_type}>")));
             assert!(!output.contains("CoreLinkListEventDecoder"));
@@ -2267,10 +2218,21 @@ mod tests {
         assert!(internal.contains("final data = map;"));
         assert!(internal.contains("{'type': tag, ...data}"));
         let adjacent = render(&variants, Some("kind"), Some("payload"));
-        assert!(adjacent.contains("final data = map['payload'] as Map<String, Object?>?"));
+        assert!(adjacent.contains("final data = map['payload'];"));
         assert!(adjacent.contains("{'kind': tag, 'payload': data}"));
         let external = render(&variants, None, None);
         assert!(external.contains("final tag = map.keys.single;"));
         assert!(external.contains("'committed': <String, Object?>{"));
+    }
+
+    /// Matches serde's direct scalar payload for adjacent newtype variants used by semantic events.
+    #[test]
+    fn adjacent_newtypes_keep_their_direct_payload_and_units_omit_it() {
+        let mut checkpoint = variant("checkpoint", &[("value", "String")]);
+        checkpoint.fields_are_named = false;
+        let code = render(&[checkpoint, variant("round_committed", &[])], Some("type"), Some("data"));
+        assert!(code.contains("value: data as String"));
+        assert!(code.contains("{'type': tag, 'data': value}"));
+        assert!(code.contains("if (tag == 'round_committed') return <String, Object?>{'type': tag};"));
     }
 }

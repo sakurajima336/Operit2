@@ -26,6 +26,197 @@ import 'package:operit_ui/operit_ui.dart' show buildOperitThemeData;
 /// Verifies the real named-theme selector and generated proxy calls without a platform runtime.
 void main() {
   setUp(ClientLogger.initialize);
+  testWidgets('theme color picker syncs HSV, RGB and HEX inputs', (
+    tester,
+  ) async {
+    final bridge = _ThemeBridge();
+    final capture = const bool.fromEnvironment('THEME_COLOR_PICKER_CAPTURE');
+    if (capture) {
+      await (FontLoader('Aptos')..addFont(
+            rootBundle.load('packages/operit_ui/assets/fonts/noto-sans-sc.ttf'),
+          ))
+          .load();
+      await (FontLoader(
+        'MaterialIcons',
+      )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
+      tester.binding.platformDispatcher.localesTestValue = const [Locale('zh')];
+      addTearDown(tester.binding.platformDispatcher.clearLocalesTestValue);
+    }
+    final originalColor = capture ? 0xFF3380CC : 0x803380CC;
+    final snapshot = ThemePreferenceSnapshot.fromJson(
+      UserPreferencesManager.defaultThemePreferenceSnapshot.toJson()
+        ..['themeMode'] = 'light'
+        ..['useCustomColors'] = true
+        ..['customPrimaryColor'] = originalColor,
+    );
+    final boundary = capture ? GlobalKey() : null;
+    await _pumpEditor(
+      tester,
+      bridge,
+      size: capture ? const Size(1100, 840) : const Size(390, 844),
+      initialSnapshot: snapshot,
+      captureKey: boundary,
+    );
+    final l10n = AppLocalizations.of(tester.element(find.byType(TabBar)))!;
+    final custom = find.text(l10n.settingsAppearanceColorCustom).first;
+    await tester.ensureVisible(custom);
+    await tester.pumpAndSettle();
+    await tester.tap(custom);
+    await tester.pumpAndSettle();
+    final primary = find.text(l10n.settingsAppearancePrimaryColor);
+    await tester.tap(primary);
+    await tester.pumpAndSettle();
+    final dialog = find.byType(Dialog).last;
+    final save = find.widgetWithText(FilledButton, l10n.save).last;
+    final sliders = find.descendant(of: dialog, matching: find.byType(Slider));
+    final fields = find.descendant(
+      of: dialog,
+      matching: find.byType(TextField),
+    );
+
+    /// Reads the current channel text from its real editor.
+    String value(int index) =>
+        tester.widget<TextField>(fields.at(index)).controller!.text;
+
+    /// Selects a color input mode within the picker.
+    Future<void> mode(String label) async {
+      final segment = find.descendant(of: dialog, matching: find.text(label));
+      await tester.tap(segment.first);
+      await tester.pumpAndSettle();
+    }
+
+    expect(value(0), '209.8');
+    await tester.enterText(fields.at(0), '180');
+    await tester.pumpAndSettle();
+    expect(tester.widget<Slider>(sliders.first).value, 180);
+    await mode('RGB');
+    expect([value(0), value(1), value(2)], ['51', '204', '204']);
+    await tester.enterText(fields.at(0), '256');
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    expect(find.text('0–255'), findsOneWidget);
+    await tester.enterText(fields.at(0), '40');
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+    await mode('HEX');
+    expect(value(0), '#28CCCC');
+    await tester.enterText(fields.first, '#269D8F');
+    await tester.pumpAndSettle();
+    await mode('HSV');
+    expect(double.parse(value(0)), closeTo(172.94, 0.01));
+
+    if (boundary != null) {
+      final extent = tester
+          .getRect(
+            find.descendant(of: dialog, matching: find.byType(Material)).first,
+          )
+          .inflate(20);
+      await tester.runAsync(() async {
+        final render =
+            boundary.currentContext!.findRenderObject()!
+                as RenderRepaintBoundary;
+        final image = await (render.layer! as OffsetLayer).toImage(
+          extent,
+          pixelRatio: 2,
+        );
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        await File(
+          Platform.environment['OPERIT_THEME_COLOR_PICKER_PNG']!,
+        ).writeAsBytes(bytes!.buffer.asUint8List());
+        image.dispose();
+      });
+    }
+
+    await mode('RGB');
+    await tester.tap(sliders.at(1));
+    await tester.pumpAndSettle();
+    final green = int.parse(value(1));
+    expect(green, isNot(157));
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final hex = (0x26008F | (green << 8)).toRadixString(16).toUpperCase();
+    expect(find.text('#$hex'), findsOneWidget);
+    await tester.tap(primary);
+    await tester.pumpAndSettle();
+    final savedColor = Color(
+      (originalColor & 0xFF000000) | int.parse(hex, radix: 16),
+    );
+    expect(
+      tester
+          .widgetList<DecoratedBox>(
+            find.descendant(of: dialog, matching: find.byType(DecoratedBox)),
+          )
+          .any((box) => (box.decoration as BoxDecoration).color == savedColor),
+      isTrue,
+    );
+    await mode('HEX');
+    await tester.enterText(fields.first, '#FFFFFF');
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, l10n.cancel).last);
+    await tester.pumpAndSettle();
+    expect(find.text('#$hex'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('custom color swatch shows saved black and white seeds', (
+    tester,
+  ) async {
+    final bridge = _ThemeBridge();
+    final snapshot = ThemePreferenceSnapshot.fromJson(
+      UserPreferencesManager.defaultThemePreferenceSnapshot.toJson()
+        ..['useCustomColors'] = true
+        ..['customPrimaryColor'] = 0xFF000000
+        ..['customSecondaryColor'] = 0xFFFFFFFF,
+    );
+    await _pumpEditor(
+      tester,
+      bridge,
+      size: const Size(1000, 800),
+      initialSnapshot: snapshot,
+    );
+    final label = find.text('Custom colors').first;
+    await tester.ensureVisible(label);
+    await tester.pumpAndSettle();
+    final tile = find.ancestor(of: label, matching: find.byType(InkWell)).first;
+    final gradients = tester
+        .widgetList<DecoratedBox>(
+          find.descendant(of: tile, matching: find.byType(DecoratedBox)),
+        )
+        .map((box) => box.decoration)
+        .whereType<BoxDecoration>()
+        .map((decoration) => decoration.gradient)
+        .whereType<LinearGradient>();
+    expect(gradients.single.colors, <Color>[
+      Colors.black,
+      Colors.black,
+      Colors.white,
+      Colors.white,
+    ]);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  for (final size in [const Size(390, 844), const Size(1000, 600)]) {
+    testWidgets('initial loading stays a thin top bar at $size', (
+      tester,
+    ) async {
+      final bridge = _ThemeBridge()..publishInitialCatalog = false;
+      await _mount(tester, bridge, size: size, waitForCatalog: false);
+      await tester.pump(const Duration(seconds: 1));
+
+      final progress = find.byType(LinearProgressIndicator);
+      expect(progress, findsOneWidget);
+      expect(tester.getSize(progress), Size(size.width, 4));
+      expect(tester.getTopLeft(progress), Offset.zero);
+      expect(find.byKey(const ValueKey('theme-card:day')), findsNothing);
+
+      bridge._publish();
+      await tester.pumpAndSettle();
+      expect(progress, findsNothing);
+      expect(find.byKey(const ValueKey('theme-card:day')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'creation exposes grouped sources and changes the explicit selection',
     (tester) async {
@@ -624,6 +815,116 @@ void main() {
   );
 
   testWidgets(
+    'mobile editor keeps the live preview pinned while settings scroll',
+    (tester) async {
+      final bridge = _ThemeBridge();
+      await _pumpEditor(tester, bridge);
+      final previewFinder = find.byType(ChatAppearancePreview);
+      expect(previewFinder, findsOneWidget);
+      final previewState = tester.state(previewFinder);
+      final previewTopLeft = tester.getTopLeft(previewFinder);
+      await tester.drag(_settingsList('theme'), const Offset(0, -800));
+      await tester.pumpAndSettle();
+      expect(previewFinder, findsOneWidget);
+      expect(tester.getTopLeft(previewFinder), previewTopLeft);
+      expect(tester.state(previewFinder), same(previewState));
+      expect(
+        _listState(tester, 'theme').position.pixels,
+        greaterThan(0),
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'mobile preview collapses to a pinned bar and expands back',
+    (tester) async {
+      final bridge = _ThemeBridge();
+      await _pumpEditor(tester, bridge);
+      expect(find.byType(ChatAppearancePreview), findsOneWidget);
+      // The expand badge exists only on the collapsed pinned bar.
+      final expandBadge = find.text('Expand');
+      expect(expandBadge, findsNothing);
+      await tester.tap(find.byTooltip('Collapse'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatAppearancePreview), findsNothing);
+      expect(expandBadge, findsOneWidget);
+      final barTopLeft = tester.getTopLeft(expandBadge);
+      await tester.drag(_settingsList('theme'), const Offset(0, -800));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(expandBadge), barTopLeft);
+      await tester.tap(expandBadge);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatAppearancePreview), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'short mobile editor defaults to the collapsed bar without overflowing',
+    (tester) async {
+      final bridge = _ThemeBridge();
+      await _pumpEditor(tester, bridge, size: const Size(700, 420));
+      expect(find.byType(ChatAppearancePreview), findsNothing);
+      final expandBadge = find.text('Expand');
+      expect(expandBadge, findsOneWidget);
+      await tester.tap(expandBadge);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatAppearancePreview), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'settings scroll position survives the wide and narrow switch',
+    (tester) async {
+      final bridge = _ThemeBridge();
+      await _pumpEditor(tester, bridge, size: const Size(1000, 800));
+      final wideState = _listState(tester, 'theme');
+      final wideOffset = 400.0.clamp(
+        0.0,
+        wideState.position.maxScrollExtent,
+      );
+      wideState.position.jumpTo(wideOffset);
+      await tester.pumpAndSettle();
+      expect(wideState.position.pixels, wideOffset);
+      const narrowSize = Size(390, 844);
+      tester.view.physicalSize = narrowSize;
+      await tester.binding.setSurfaceSize(narrowSize);
+      await tester.pumpAndSettle();
+      final narrowState = _listState(tester, 'theme');
+      expect(narrowState, isNot(same(wideState)));
+      final narrowMax = narrowState.position.maxScrollExtent;
+      final expected = wideOffset < narrowMax ? wideOffset : narrowMax;
+      expect(
+        narrowState.position.pixels,
+        moreOrLessEquals(expected, epsilon: 1.0),
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'mobile editor stays pinned and overflow-free at large text scale',
+    (tester) async {
+      final bridge = _ThemeBridge();
+      await _pumpEditor(tester, bridge, textScale: 2.0);
+      final previewFinder = find.byType(ChatAppearancePreview);
+      expect(previewFinder, findsOneWidget);
+      final previewState = tester.state(previewFinder);
+      await tester.drag(_settingsList('theme'), const Offset(0, -600));
+      await tester.pumpAndSettle();
+      expect(tester.state(previewFinder), same(previewState));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'horizontal thumbnail loads the saved background without writing preferences',
     (tester) async {
       final bridge = _ThemeBridge();
@@ -718,6 +1019,50 @@ void main() {
   );
 
   if (const bool.fromEnvironment('THEME_DESIGN_CAPTURE')) {
+    testWidgets('capture the actual monochrome theme editor', (tester) async {
+      final font = FontLoader('Aptos')
+        ..addFont(
+          rootBundle.load('packages/operit_ui/assets/fonts/noto-sans-sc.ttf'),
+        );
+      await font.load();
+      final icons = FontLoader('MaterialIcons')
+        ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
+      await icons.load();
+      tester.binding.platformDispatcher.localesTestValue = const [Locale('zh')];
+      addTearDown(tester.binding.platformDispatcher.clearLocalesTestValue);
+      for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+        final snapshot = ThemePreferenceSnapshot.fromJson(
+          UserPreferencesManager.defaultThemePreferenceSnapshot.toJson()
+            ..['themeMode'] = mode.name
+            ..['useCustomColors'] = true
+            ..['customPrimaryColor'] = 0xFF000000
+            ..['customSecondaryColor'] = 0xFFFFFFFF
+            ..['userChatStyle'] = 'bubble'
+            ..['aiChatStyle'] = 'bubble',
+        );
+        final boundary = GlobalKey();
+        await _pumpEditor(
+          tester,
+          _ThemeBridge(),
+          size: const Size(1200, 980),
+          initialSnapshot: snapshot,
+          captureKey: boundary,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.runAsync(() async {
+          final image = await (boundary.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary)
+              .toImage(pixelRatio: 2);
+          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+          final folder = Platform.environment['OPERIT_THEME_RENDER_DIR']!;
+          await Directory(folder).create(recursive: true);
+          await File('$folder/monochrome-${mode.name}.png')
+              .writeAsBytes(bytes!.buffer.asUint8List());
+          image.dispose();
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
     testWidgets('render the theme library, creation and editor screens', (
       tester,
     ) async {
@@ -920,6 +1265,7 @@ Future<void> _mount(
   Future<void> Function(String)? onEdit,
   ThemePreferenceSnapshot? currentSnapshot,
   double textScale = 1,
+  bool waitForCatalog = true,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -946,17 +1292,77 @@ Future<void> _mount(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
       home: Scaffold(
-        body: StatefulBuilder(
-          builder: (context, update) => ThemeConfigurationControl(
-            clients: GeneratedCoreProxyClients(bridge),
-            onEdit: onEdit,
+        body: SizedBox.expand(
+          child: StatefulBuilder(
+            builder: (context, update) => ThemeConfigurationControl(
+              clients: GeneratedCoreProxyClients(bridge),
+              onEdit: onEdit,
+            ),
           ),
         ),
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (waitForCatalog) await tester.pumpAndSettle();
   expect(tester.takeException(), isNull);
+}
+
+/// Pumps the appearance route at an explicit window size and opens the editor.
+Future<void> _pumpEditor(
+  WidgetTester tester,
+  _ThemeBridge bridge, {
+  Size size = const Size(390, 844),
+  double textScale = 1,
+  ThemePreferenceSnapshot? initialSnapshot,
+  GlobalKey? captureKey,
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPhysicalSize);
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final app = OperitTheme(
+    initialThemePreferenceSnapshot:
+        initialSnapshot ?? UserPreferencesManager.defaultThemePreferenceSnapshot,
+    initialThemeIsReady: false,
+    unconfiguredChildEnabled: true,
+    hostInteractionHostsEnabled: false,
+    child: MediaQuery(
+      data: MediaQueryData.fromView(tester.view).copyWith(
+        textScaler: TextScaler.linear(textScale),
+      ),
+      child: Scaffold(
+        body: AppearanceSettingsPanel(
+          clients: GeneratedCoreProxyClients(bridge),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpWidget(
+    captureKey == null ? app : RepaintBoundary(key: captureKey, child: app),
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('theme-edit:day')));
+  await tester.pumpAndSettle();
+  expect(find.byType(TabBar), findsOneWidget);
+}
+
+/// Locates one category's settings list by its persistent storage identity.
+Finder _settingsList(String storageId) => find.byKey(
+  PageStorageKey<String>('appearance-settings-list:$storageId'),
+);
+
+/// Reaches the scrollable state inside one category's settings list.
+ScrollableState _listState(WidgetTester tester, String storageId) {
+  return tester.state(
+    find
+        .descendant(
+          of: _settingsList(storageId),
+          matching: find.byType(Scrollable),
+        )
+        .first,
+  );
 }
 
 /// Controls only the external theme-owner boundary while the actual widget and codecs execute.
@@ -972,6 +1378,7 @@ class _ThemeBridge extends OperitRuntimeBridge {
   final Map<CoreWatchRequest, StreamController<CoreEvent>> watches = {};
   String? active = 'day';
   Object? failure;
+  bool publishInitialCatalog = true;
 
   /// Encodes only supported owner operations and publishes committed state after acknowledgements.
   @override
@@ -1049,7 +1456,7 @@ class _ThemeBridge extends OperitRuntimeBridge {
           'Unexpected theme owner operation: ${request.methodName}',
         );
     }
-    return encodeCoreLink([0, result]);
+    return encodeCoreLink({'Ok': result});
   }
 
   /// Publishes the real declared owner input over the generated typed watch codec.
@@ -1060,7 +1467,9 @@ class _ThemeBridge extends OperitRuntimeBridge {
     }
     late StreamController<CoreEvent> controller;
     controller = StreamController<CoreEvent>(
-      onListen: () => controller.add(_event(request)),
+      onListen: () {
+        if (publishInitialCatalog) controller.add(_event(request));
+      },
       onCancel: () => watches.remove(request),
     );
     watches[request] = controller;
@@ -1154,6 +1563,7 @@ Map<String, Object?> _templatePackage() => <String, Object?>{
     'desktopWidgets',
     'appLifecycleHooks',
     'messageProcessingPlugins',
+    'messageTransformHooks',
     'xmlRenderPlugins',
     'inputMenuTogglePlugins',
     'chatInputHooks',

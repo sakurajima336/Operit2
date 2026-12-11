@@ -7,16 +7,17 @@ use operit_host_api::{
 
 use operit_tools::tools::ToolResultDataClasses::{
     HiddenTerminalCommandResultData, JsOptional, StringResultData, TerminalCommandResultData,
-    TerminalImplementation, TerminalInfoResultData, TerminalSessionCloseResultData,
+    TerminalImplementation, TerminalInfoResultData, TerminalProfileInfoData, TerminalSessionCloseResultData,
     TerminalSessionCreationResultData, TerminalSessionScreenResultData,
     TerminalType, TerminalTypeInfoData, ToolResultData,
 };
 use operit_tools::ConversationMarkupManager::ToolResult;
 use operit_tools::ToolExecutionManager::{
-    AITool, ToolExecutionManager, ToolAccessSpec, ToolBoundary, ToolEffect, ToolExecutor, ToolValidationResult,
+    AITool, ToolExecutionManager, ToolAccessSpec, ToolBoundary, ToolEffect, AsyncToolExecutor, ToolInvocationContext, ToolInvocationFuture, ToolValidationResult,
 };
 use operit_vfs::VisualFileSystem::VisualFileSystem;
 use operit_host_api::TerminalWorkingDirectory::{directoryChangeCommand, enterTerminalDirectory};
+use operit_store::CoreNodeIdentityStore::CoreNodeIdentityStore;
 
 const HIDDEN_TERMINAL_TIMEOUT_MS: u64 = 120000;
 
@@ -47,36 +48,140 @@ pub struct TerminalToolExecutor {
 }
 
 impl StandardTerminalTools {
-    /// Acquires the newest idle generation without submitting directory commands to a busy shell.
-    pub(crate) fn availableSession(&self, name: &str, terminalType: &str, reserved: &std::collections::BTreeSet<String>) -> HostResult<TerminalSessionInfo> {
+    /// Resolves the selected profile and launches a fresh process in the current file directory.
+    pub(crate) fn openSelectedSession(&self, name: &str, requestedType: Option<&str>, requestedProfile: Option<&str>, command: Option<String>) -> HostResult<TerminalSessionInfo> {
         let host = self.host()?;
-        let prefix = format!("{name}_generation_");
-        let sessions = host.listSessions()?;
-        let latest = sessions.iter().filter(|session| session.terminalType == terminalType)
-            .filter_map(|session| {
-                let generation = if session.sessionName == name { 0 }
-                    else { session.sessionName.strip_prefix(&prefix)?.parse::<u64>().ok()? };
-                Some((generation, session.commandRunning || reserved.contains(&session.sessionId)))
-            }).max_by_key(|(generation, _)| *generation);
-        let generation = match latest {
-            Some((generation, true)) => generation.checked_add(1).ok_or_else(|| HostError::new("Terminal session generation exhausted"))?,
-            Some((generation, false)) => generation,
-            None => 0,
+        if requestedType.is_some() && requestedProfile.is_some() {
+            return Err(HostError::new("Specify profileId or terminalType, not both"));
+        }
+        let (terminal, terminalType, sessionName) = if let Some(kind) = requestedType {
+            let info = host.terminalInfo()?;
+            let entry = info.types.into_iter().find(|entry| entry.terminalType == kind)
+                .ok_or_else(|| HostError::new("Terminal interpreter is not registered"))?;
+            if !entry.available { return Err(HostError::new("Terminal interpreter is unavailable")); }
+            (entry.terminal, kind.to_string(), name.to_string())
+        } else {
+            let settings = host.terminalProfileSettings()?;
+            let id = requestedProfile.unwrap_or(&settings.defaultProfileId);
+            let profile = settings.profiles.into_iter().find(|profile| profile.id == id)
+                .ok_or_else(|| HostError::new(format!("Terminal profile is not registered: {id}")))?;
+            (format!("profile:{}", profile.id), profile.terminalType, format!("{name}_profile_{}", profile.id))
         };
-        let sessionName = if generation == 0 { name.to_string() } else { format!("{prefix}{generation}") };
-        let directory = self.fileDirectory()?.map(|workspace| {
-            operit_host_api::TerminalWorkingDirectory::resolveSessionDirectory(
-                host, Some(terminalType), &workspace, &|path| {
-                    self.filesystem.as_ref()
-                        .ok_or_else(|| HostError::new("Workspace VFS is not configured for terminal tools"))?
-                        .terminalDirectory(host, path).map_err(HostError::new)
-                },
+        let workingDir = self.fileDirectory()?.map(|path| self.resolveFileDirectory(host, &terminal, &terminalType, &path)).transpose()?;
+        host.openTerminalSession(&operit_host_api::TerminalSessionRequest { sessionName, terminal, terminalType, workingDir, command })
+    }
+
+    /// Acquires the newest idle generation without submitting directory commands to a busy shell.
+    pub(crate) fn availableSession(
+        &self,
+        name: &str,
+        terminalType: &str,
+        reserved: &std::collections::BTreeSet<String>,
+    ) -> HostResult<TerminalSessionInfo> {
+        self.availableSelectedSession(name, Some(terminalType), None, reserved)
+    }
+
+    /// Acquires a session in an exact saved profile or explicitly requested legacy interpreter.
+    pub(crate) fn availableSelectedSession(
+        &self,
+        name: &str,
+        requestedType: Option<&str>,
+        requestedProfile: Option<&str>,
+        reserved: &std::collections::BTreeSet<String>,
+    ) -> HostResult<TerminalSessionInfo> {
+        let host = self.host()?;
+        if requestedType.is_some() && requestedProfile.is_some() {
+            return Err(HostError::new(
+                "Specify profileId or terminalType, not both",
+            ));
+        }
+        let profile = if requestedType.is_none() {
+            let settings = host.terminalProfileSettings()?;
+            let id = requestedProfile.unwrap_or(&settings.defaultProfileId);
+            Some(
+                settings
+                    .profiles
+                    .into_iter()
+                    .find(|profile| profile.id == id)
+                    .ok_or_else(|| {
+                        HostError::new(format!("Terminal profile is not registered: {id}"))
+                    })?,
             )
-        }).transpose()?;
-        let session = host.createOrGetTypedSession(&sessionName, terminalType)?;
+        } else {
+            None
+        };
+        let info = host.terminalInfo()?;
+        let terminalType = match &profile {
+            Some(profile) => profile.terminalType.as_str(),
+            None => requestedType.ok_or_else(|| HostError::new("Terminal selection is missing"))?,
+        };
+        let terminal = match &profile {
+            Some(profile) => format!("profile:{}", profile.id),
+            None => info
+                .types
+                .iter()
+                .find(|entry| entry.terminalType == terminalType)
+                .ok_or_else(|| HostError::new("Terminal interpreter is not registered"))?
+                .terminal
+                .clone(),
+        };
+        let scopedName = match &profile {
+            Some(profile) => format!("{name}_profile_{}", profile.id),
+            None => name.to_string(),
+        };
+        let prefix = format!("{scopedName}_generation_");
+        let sessions = host.listSessions()?;
+        let candidates = sessions
+            .iter()
+            .filter(|session| session.terminalType == terminalType)
+            .filter_map(|session| {
+                let generation = if session.sessionName == scopedName {
+                    0
+                } else {
+                    session
+                        .sessionName
+                        .strip_prefix(&prefix)?
+                        .parse::<u64>()
+                        .ok()?
+                };
+                Some((
+                    generation,
+                    session.commandRunning || reserved.contains(&session.sessionId),
+                ))
+            });
+        let generation = match candidates
+            .clone()
+            .filter(|(_, busy)| !busy)
+            .max_by_key(|(generation, _)| *generation)
+        {
+            Some((generation, _)) => generation,
+            None => match candidates.max_by_key(|(generation, _)| *generation) {
+                Some((generation, _)) => generation
+                    .checked_add(1)
+                    .ok_or_else(|| HostError::new("Terminal session generation exhausted"))?,
+                None => 0,
+            },
+        };
+        let sessionName = if generation == 0 {
+            scopedName
+        } else {
+            format!("{prefix}{generation}")
+        };
+        let directory = self
+            .fileDirectory()?
+            .map(|workspace| self.resolveFileDirectory(host, &terminal, terminalType, &workspace))
+            .transpose()?;
+        let session = match &profile {
+            Some(profile) => host.createOrGetProfileSession(&sessionName, &profile.id)?,
+            None => host.createOrGetTypedSession(&sessionName, terminalType)?,
+        };
         if let Some(directory) = directory {
-            if let Err(error) = enterTerminalDirectory(host, &session.sessionId, terminalType, &directory) {
-                if session.isNewSession { let _ = host.closeSession(&session.sessionId); }
+            if let Err(error) =
+                enterTerminalDirectory(host, &session.sessionId, terminalType, &directory)
+            {
+                if session.isNewSession {
+                    let _ = host.closeSession(&session.sessionId);
+                }
                 return Err(error);
             }
         }
@@ -114,9 +219,12 @@ impl StandardTerminalTools {
         Ok(directory)
     }
 
+    /// Resolves the workspace on the executing CoreNode before applying the terminal profile.
     fn resolveFileDirectory(
         &self, host: &dyn TerminalHost, terminal: &str, terminalType: &str, path: &str,
     ) -> HostResult<String> {
+        let path = CoreNodeIdentityStore::localVfsPath(path, self.storage.clone())
+            .map_err(HostError::new)?;
         host.resolveWorkingDirectory(terminal, terminalType, path, &|path| {
             self.filesystem.as_ref()
                 .ok_or_else(|| HostError::new("Workspace VFS is not configured for terminal tools"))?
@@ -131,7 +239,19 @@ impl StandardTerminalTools {
         match self
             .host()
             .and_then(|host| host.terminalInfo())
-            .and_then(|data| terminalInfoResultData(&data))
+            .and_then(|data| {
+                let mut result = terminalInfoResultData(&data)?;
+                let settings = self.host()?.terminalProfileSettings()?;
+                result.defaultProfileId = settings.defaultProfileId;
+                result.profiles = settings.profiles.into_iter().map(|profile| {
+                    Ok(TerminalProfileInfoData {
+                        available: !profile.options.is_empty() || data.types.iter().any(|entry| entry.terminal == profile.terminal && entry.terminalType == profile.terminalType && entry.available),
+                        terminal: terminalImplementation(&profile.terminal)?, terminalType: terminalType(&profile.terminalType)?,
+                        id: profile.id, name: profile.name,
+                    })
+                }).collect::<HostResult<Vec<_>>>()?;
+                Ok(result)
+            })
         {
             Ok(data) => toolSuccessData(tool, ToolResultData::TerminalInfoResultData(data)),
             Err(error) => toolError(
@@ -146,11 +266,9 @@ impl StandardTerminalTools {
     pub fn createOrGetSession(&self, tool: &AITool) -> ToolResult {
         let sessionName = parameterValue(tool, "session_name");
         let requestedType = optionalParameterValue(tool, "type");
-        let result = self.host().and_then(|host| {
-            let terminalType = match requestedType { Some(value) => value, None => host.terminalInfo()?.terminalType };
-            self.availableSession(&sessionName, &terminalType, &Default::default())
-                .and_then(|session| terminalSessionCreationResultData(&session))
-        });
+        let requestedProfile = optionalParameterValue(tool, "profile_id");
+        let result = self.availableSelectedSession(&sessionName, requestedType.as_deref(), requestedProfile.as_deref(), &Default::default())
+            .and_then(|session| terminalSessionCreationResultData(&session));
         match result
         {
             Ok(data) => toolSuccessData(
@@ -252,7 +370,12 @@ impl StandardTerminalTools {
     /// Closes an interactive terminal session.
     pub fn closeSession(&self, tool: &AITool) -> ToolResult {
         let sessionId = parameterValue(tool, "session_id");
-        match self.host().and_then(|host| host.closeSession(&sessionId)) {
+        let idleOnly = optionalParameterValue(tool, "if_idle").as_deref() == Some("true");
+        let sessionName = parameterValue(tool, "session_name");
+        match self.host().and_then(|host| {
+            if idleOnly { host.closeSessionIfIdle(&sessionId, &sessionName) }
+            else { host.closeSession(&sessionId) }
+        }) {
             Ok(data) => toolSuccessData(
                 tool,
                 ToolResultData::TerminalSessionCloseResultData(terminalSessionCloseResultData(
@@ -295,7 +418,7 @@ impl StandardTerminalTools {
     }
 }
 
-impl ToolExecutor for TerminalToolExecutor {
+impl AsyncToolExecutor for TerminalToolExecutor {
     fn validateParameters(&self, tool: &AITool) -> ToolValidationResult {
         validateTerminalTool(self.operation, tool)
     }
@@ -316,8 +439,28 @@ impl ToolExecutor for TerminalToolExecutor {
         })
     }
 
-    /// Executes an independent request through the owning resource services.
-    fn invokeAndStream(&self, tool: &AITool) -> Vec<ToolResult> {
+    /// Runs native terminal work on Host workers while the calling executor yields.
+    fn invokeAndStreamAsync<'a>(&'a self, tool: &'a AITool, context: &'a ToolInvocationContext) -> ToolInvocationFuture<'a> {
+        Box::pin(async move {
+            let Some(scheduler) = context.host().getContext().hostRuntimeTaskSchedulerHost else {
+                return vec![toolError(tool, "Runtime task scheduler host is unavailable".into())];
+            };
+            let executor = self.clone();
+            let request = tool.clone();
+            let context = context.clone();
+            match operit_host_api::TerminalCommand::runTerminalBlocking(scheduler, "terminal-tool", move || {
+                Ok(context.scopeSync(|| executor.invoke(&request)))
+            }).await {
+                Ok(results) => results,
+                Err(error) => vec![toolError(tool, error.message)],
+            }
+        })
+    }
+}
+
+impl TerminalToolExecutor {
+    /// Runs a validated operation on its native terminal worker.
+    fn invoke(&self, tool: &AITool) -> Vec<ToolResult> {
         match self.operation {
             TerminalToolOperation::GetTerminalInfo => vec![self.tools.getTerminalInfo(tool)],
             TerminalToolOperation::CreateSession => vec![self.tools.createOrGetSession(tool)],
@@ -355,6 +498,13 @@ fn validateTerminalTool(operation: TerminalToolOperation, tool: &AITool) -> Tool
         TerminalToolOperation::CloseSession | TerminalToolOperation::GetSessionScreen => {
             if parameterValue(tool, "session_id").is_empty() {
                 return invalid("session_id is required.");
+            }
+            if matches!(operation, TerminalToolOperation::CloseSession) {
+                match optionalParameterValue(tool, "if_idle").as_deref() {
+                    Some("true") if parameterValue(tool, "session_name").is_empty() => return invalid("session_name is required for idle close."),
+                    Some(value) if value != "true" && value != "false" => return invalid("if_idle must be true or false."),
+                    _ => {}
+                }
             }
         }
         TerminalToolOperation::GetTerminalInfo => {}
@@ -421,7 +571,7 @@ fn hiddenTerminalCommandResultData(
 }
 
 #[allow(non_snake_case)]
-fn terminalSessionCreationResultData(
+pub(crate) fn terminalSessionCreationResultData(
     data: &TerminalSessionInfo,
 ) -> HostResult<TerminalSessionCreationResultData> {
     Ok(TerminalSessionCreationResultData {
@@ -474,6 +624,7 @@ fn terminalInfoResultData(data: &TerminalInfo) -> HostResult<TerminalInfoResultD
         })
         .collect::<HostResult<Vec<_>>>()?;
     Ok(TerminalInfoResultData {
+        defaultProfileId: String::new(), profiles: Vec::new(),
         platform: data.platform.clone(),
         terminal: terminalImplementation(&data.terminal)?,
         terminalType: terminalType(&data.terminalType)?,
@@ -580,6 +731,7 @@ mod tests {
             terminal: "native".into(),
             terminalType: "zsh".into(),
             types: vec![TerminalTypeInfo {
+                nameKey: None,
                 terminal: "native".into(),
                 terminalType: "zsh".into(),
                 available: true,
@@ -725,15 +877,14 @@ mod tests {
         );
     }
 
-    /// Real interactive and hidden shells share the file-tool base, and a
-    /// missing directory must fail before a user command can execute.
+    /// Runs local directory variants through real shells and rejects unusable directories before launch.
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     #[tokio::test(flavor = "current_thread")]
     async fn shells_enter_workspace_or_persistent_outputs_and_reject_missing_directories() {
         use operit_host_api::RuntimeStorageHost;
         use operit_host_native_storage::NativeRuntimeStorageHost;
         use operit_host_native_terminal::NativePtyTerminalHost;
-        use operit_tools::ToolExecutionManager::{ToolExposureMode, ToolParameter, ToolRuntimeContext};
+        use operit_tools::ToolExecutionManager::{ToolParameter, ToolRuntimeContext};
         let root = std::env::temp_dir().join(format!(
             "operit-terminal-directory-{}",
             uuid::Uuid::new_v4()
@@ -744,7 +895,7 @@ mod tests {
             root.join("runtime"),
             root.join("workspaces"),
         ));
-        operit_store::CoreNodeIdentityStore::CoreNodeIdentityStore::new(storage.clone())
+        CoreNodeIdentityStore::new(storage.clone())
             .writeNodeId("shell-test".into())
             .unwrap();
         let output = operit_store::ChatOutputStore::ChatOutputStore::new(storage.clone())
@@ -753,7 +904,8 @@ mod tests {
         let filesystem = VisualFileSystem::fromStorage(
             Arc::new(operit_host_native_filesystem::PosixFileSystemHost::new()), storage.clone(),
         ).unwrap();
-        let host = Arc::new(NativePtyTerminalHost::loginShell("/bin/bash", "bash", "/").unwrap());
+        let shell = Arc::new(NativePtyTerminalHost::loginShell("/bin/bash", "bash", "/").unwrap());
+        let host = Arc::new(operit_host_api::ProfileTerminalHost::ProfileTerminalHost::new(shell, storage.clone()));
         let tools = StandardTerminalTools::new(Some(host.clone()))
             .withVfs(filesystem.clone())
             .withStorage(storage.clone());
@@ -769,22 +921,23 @@ mod tests {
         };
         for workspace in [
             None,
-            Some("/operitapp/workspaces/project"),
+            Some("shell-test://operitapp/workspaces/project"),
             Some("/operitapp/workspaces/missing"),
         ] {
             let context = ToolRuntimeContext {
+                callerName: None,
                 callerChatId: Some("chat".into()),
                 callerParticipantId: None,
                 workspacePath: workspace.map(str::to_string),
                 workspaceFolders: Vec::new(),
-                toolExposureMode: ToolExposureMode::FULL,
+
                 extensionOwner: "test".into(),
                 executionData: Default::default(),
             };
             ToolExecutionManager::scopeToolRuntimeContext(context, async {
                 let created = tools.createOrGetSession(&tool(
                     "terminal_create",
-                    &[("session_name", "directory-test"), ("type", "bash")],
+                    &[("session_name", "directory-test")],
                 ));
                 if workspace == Some("/operitapp/workspaces/missing") {
                     assert!(!created.success);
@@ -799,18 +952,20 @@ mod tests {
                 let ToolResultData::TerminalSessionCreationResultData(session) = created.result else {
                     panic!("Expected session");
                 };
-                let base = workspace.unwrap_or(&output);
+                let base = operit_vfs::VfsPath::localPath(workspace.unwrap_or(&output), Some("shell-test")).unwrap();
                 let pwd_command = "printf '__operit_pwd__%s__operit_pwd_end__\\n' \"$PWD\"";
                 let expected = operit_host_api::FileSource::nativePath(&filesystem.file(base).unwrap()).unwrap();
+                let marker = format!("__operit_pwd__{expected}__operit_pwd_end__");
+                let process = tools.openSelectedSession("current-directory", None, Some("builtin_0"), Some(pwd_command.into())).unwrap();
+                let mut output = Vec::new();
+                while let Some(chunk) = host.nextPtySessionOutput(&process.sessionId).await.unwrap() {
+                    output.extend_from_slice(&chunk);
+                }
+                host.closePtySession(&process.sessionId).unwrap();
+                assert!(String::from_utf8_lossy(&output).contains(&marker));
                 let command = host.executeInSession(&session.sessionId, pwd_command, 5000).unwrap();
                 assert_eq!(command.exitCode, 0);
-                assert!(
-                    command
-                        .output
-                        .contains(&format!("__operit_pwd__{expected}__operit_pwd_end__")),
-                    "{}",
-                    command.output
-                );
+                assert!(command.output.contains(&marker), "{}", command.output);
                 let hidden =
                     tools.executeHiddenCommand(&tool("terminal_execute", &[("command", pwd_command)]));
                 assert!(hidden.success, "{:?}", hidden.error);
@@ -818,13 +973,7 @@ mod tests {
                     panic!("Expected hidden command");
                 };
                 assert_eq!(command.exitCode, 0);
-                assert!(
-                    command
-                        .output
-                        .contains(&format!("__operit_pwd__{expected}__operit_pwd_end__")),
-                    "{}",
-                    command.output
-                );
+                assert!(command.output.contains(&marker), "{}", command.output);
                 // Reuse must cd back after the user changes the live session.
                 host.executeInSession(&session.sessionId, "cd /", 5000)
                     .unwrap();
@@ -837,12 +986,7 @@ mod tests {
                     .executeInSession(&session.sessionId, pwd_command, 5000)
                     .unwrap();
                 assert_eq!(pwd.exitCode, 0);
-                assert!(
-                    pwd.output
-                        .contains(&format!("__operit_pwd__{expected}__operit_pwd_end__")),
-                    "{}",
-                    pwd.output
-                );
+                assert!(pwd.output.contains(&marker), "{}", pwd.output);
                 host.closeSession(&session.sessionId).unwrap();
             })
             .await;

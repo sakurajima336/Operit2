@@ -4,10 +4,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import 'file_preview/syntax/WorkspaceSyntaxLanguage.dart';
-import 'file_preview/syntax/WorkspaceSyntaxLexer.dart';
-import 'file_preview/syntax/WorkspaceSyntaxPalette.dart';
-import 'file_preview/syntax/WorkspaceSyntaxToken.dart';
+import 'package:operit2/ui/common/code_editor/syntax/CodeSyntaxLanguage.dart';
+import 'package:operit2/ui/common/code_editor/syntax/CodeSyntaxLexer.dart';
+import 'package:operit2/ui/common/code_editor/syntax/CodeSyntaxPalette.dart';
+import 'package:operit2/ui/common/code_editor/syntax/CodeSyntaxToken.dart';
+import 'package:operit2/ui/common/markdown/MarkdownCodeTypeface.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 enum InlineDiffKind { context, add, remove }
 
@@ -69,8 +71,7 @@ class WorkspaceDiffDocument {
   int get additions => hunks.fold(
     0,
     (total, hunk) =>
-        total +
-        hunk.rows.where((row) => row.kind == InlineDiffKind.add).length,
+        total + hunk.rows.where((row) => row.kind == InlineDiffKind.add).length,
   );
 
   int get deletions => hunks.fold(
@@ -369,7 +370,7 @@ class _WorkspaceInlineDiffState extends State<WorkspaceInlineDiff> {
     widget.diff,
     allowImplicitHunks: widget.allowImplicitHunks,
   );
-  late WorkspaceSyntaxLexer? _lexer = _resolveLexer(widget.filePath);
+  late CodeSyntaxLexer? _lexer = _resolveLexer(widget.filePath);
   final ScrollController _embeddedScrollController = ScrollController();
 
   @override
@@ -382,14 +383,14 @@ class _WorkspaceInlineDiffState extends State<WorkspaceInlineDiff> {
   /// the choice survives a rebuild.
   final Set<int> _expandedGaps = <int>{};
 
-  static WorkspaceSyntaxLexer? _resolveLexer(String? filePath) {
+  static CodeSyntaxLexer? _resolveLexer(String? filePath) {
     if (filePath == null || filePath.isEmpty) return null;
-    final language = WorkspaceSyntaxLanguage.forPath(filePath);
-    if (language == WorkspaceSyntaxLanguage.plainText ||
-        language == WorkspaceSyntaxLanguage.diff) {
+    final language = CodeSyntaxLanguage.forPath(filePath);
+    if (language == CodeSyntaxLanguage.plainText ||
+        language == CodeSyntaxLanguage.diff) {
       return null;
     }
-    return WorkspaceSyntaxLexer(language);
+    return CodeSyntaxLexer(language);
   }
 
   @override
@@ -415,7 +416,7 @@ class _WorkspaceInlineDiffState extends State<WorkspaceInlineDiff> {
         compact: widget.embedded,
       );
     }
-    final palette = WorkspaceSyntaxPalette(Theme.of(context).brightness);
+    final palette = CodeSyntaxPalette(Theme.of(context).brightness);
     final items = _unifiedItems(
       _document,
       fileLines: widget.fileLines,
@@ -440,9 +441,10 @@ class _WorkspaceInlineDiffState extends State<WorkspaceInlineDiff> {
                   ? null
                   : () => setState(() => _expandedGaps.add(newStartLine)),
             ),
-          _HunkItem(:final header) => widget.embedded
-              ? const SizedBox.shrink()
-              : _HunkHeaderBar(header: header),
+          _HunkItem(:final header) =>
+            widget.embedded
+                ? const SizedBox.shrink()
+                : _HunkHeaderBar(header: header),
           _LineItem(:final row) => _UnifiedDiffLine(
             row: row,
             lexer: _lexer,
@@ -457,10 +459,7 @@ class _WorkspaceInlineDiffState extends State<WorkspaceInlineDiff> {
     if (widget.embedded) {
       list = ConstrainedBox(
         constraints: BoxConstraints(maxHeight: widget.embeddedMaxHeight),
-        child: Scrollbar(
-          controller: _embeddedScrollController,
-          child: list,
-        ),
+        child: Scrollbar(controller: _embeddedScrollController, child: list),
       );
     }
     return _DiffScrollSurface(
@@ -503,18 +502,18 @@ class _WorkspaceSplitDiffState extends State<WorkspaceSplitDiff> {
   late WorkspaceDiffDocument _document = WorkspaceDiffDocument.parse(
     widget.diff,
   );
-  late WorkspaceSyntaxLexer? _lexer = _resolveLexer(widget.filePath);
+  late CodeSyntaxLexer? _lexer = _resolveLexer(widget.filePath);
 
   final Set<int> _expandedGaps = <int>{};
 
-  static WorkspaceSyntaxLexer? _resolveLexer(String? filePath) {
+  static CodeSyntaxLexer? _resolveLexer(String? filePath) {
     if (filePath == null || filePath.isEmpty) return null;
-    final language = WorkspaceSyntaxLanguage.forPath(filePath);
-    if (language == WorkspaceSyntaxLanguage.plainText ||
-        language == WorkspaceSyntaxLanguage.diff) {
+    final language = CodeSyntaxLanguage.forPath(filePath);
+    if (language == CodeSyntaxLanguage.plainText ||
+        language == CodeSyntaxLanguage.diff) {
       return null;
     }
-    return WorkspaceSyntaxLexer(language);
+    return CodeSyntaxLexer(language);
   }
 
   @override
@@ -534,7 +533,7 @@ class _WorkspaceSplitDiffState extends State<WorkspaceSplitDiff> {
     if (_document.hunks.isEmpty) {
       return const WorkspaceDiffEmptyState(message: '没有可显示的行级变更');
     }
-    final palette = WorkspaceSyntaxPalette(Theme.of(context).brightness);
+    final palette = CodeSyntaxPalette(Theme.of(context).brightness);
     final items = _splitItems(
       _document,
       fileLines: widget.fileLines,
@@ -560,12 +559,12 @@ class _WorkspaceSplitDiffState extends State<WorkspaceSplitDiff> {
                     : () => setState(() => _expandedGaps.add(newStartLine)),
               ),
             _PairItem(:final left, :final right) => _SplitDiffRow(
-                left: left,
-                right: right,
-                lexer: _lexer,
-                palette: palette,
-                wrapLines: widget.wrapLines,
-              ),
+              left: left,
+              right: right,
+              lexer: _lexer,
+              palette: palette,
+              wrapLines: widget.wrapLines,
+            ),
             _HunkItem() => throw StateError('unreachable'),
             _LineItem() => throw StateError('unreachable'),
           };
@@ -635,7 +634,8 @@ List<_DiffItem> _unifiedItems(
     final oldStartLine = first ? 1 : previousOldEnd;
     final newStartLine = first ? 1 : previousNewEnd;
     if (gap > 0) {
-      final expanded = fileLines != null &&
+      final expanded =
+          fileLines != null &&
           (expandedGaps == null || expandedGaps.contains(newStartLine));
       final resolved = expanded
           ? _resolveGapRows(fileLines, oldStartLine, newStartLine, gap)
@@ -712,7 +712,8 @@ List<_DiffItem> _splitItems(
     final oldStartLine = first ? 1 : previousOldEnd;
     final newStartLine = first ? 1 : previousNewEnd;
     if (gap > 0) {
-      final expanded = fileLines != null &&
+      final expanded =
+          fileLines != null &&
           (expandedGaps == null || expandedGaps.contains(newStartLine));
       final resolved = expanded
           ? _resolveGapRows(fileLines, oldStartLine, newStartLine, gap)
@@ -813,7 +814,10 @@ class _DiffScrollSurfaceState extends State<_DiffScrollSurface> {
       builder: (context, constraints) {
         final textWidth = widget.maxLineLength * charWidth + 48;
         final contentWidth = widget.split
-            ? math.max(constraints.maxWidth, 2 * (widget.gutterWidth + textWidth))
+            ? math.max(
+                constraints.maxWidth,
+                2 * (widget.gutterWidth + textWidth),
+              )
             : math.max(constraints.maxWidth, widget.gutterWidth + textWidth);
         // No overflow means no scrollbar: an always-painted track would show
         // as a dark strip under short diffs.
@@ -911,10 +915,7 @@ class _UnchangedGapBar extends StatelessWidget {
     if (!_tappable) return content;
     return InkWell(
       onTap: onExpand,
-      child: Tooltip(
-        message: '展开这 $count 行未更改内容',
-        child: content,
-      ),
+      child: Tooltip(message: '展开这 $count 行未更改内容', child: content),
     );
   }
 }
@@ -929,8 +930,8 @@ class _UnifiedDiffLine extends StatelessWidget {
   });
 
   final InlineDiffRow row;
-  final WorkspaceSyntaxLexer? lexer;
-  final WorkspaceSyntaxPalette? palette;
+  final CodeSyntaxLexer? lexer;
+  final CodeSyntaxPalette? palette;
   final bool wrapLines;
   final bool embedded;
 
@@ -1004,7 +1005,9 @@ class _UnifiedDiffLine extends StatelessWidget {
                   InlineDiffKind.context => row.newLineNumber,
                 },
                 color: colors.lineNumber,
-                background: embedded ? Colors.transparent : colors.lineNumberBackground,
+                background: embedded
+                    ? Colors.transparent
+                    : colors.lineNumberBackground,
                 embedded: embedded,
               ),
               const SizedBox(width: 8),
@@ -1036,8 +1039,8 @@ class _SplitDiffRow extends StatelessWidget {
 
   final InlineDiffRow? left;
   final InlineDiffRow? right;
-  final WorkspaceSyntaxLexer? lexer;
-  final WorkspaceSyntaxPalette? palette;
+  final CodeSyntaxLexer? lexer;
+  final CodeSyntaxPalette? palette;
   final bool wrapLines;
 
   @override
@@ -1119,8 +1122,8 @@ class _SplitDiffCell extends StatelessWidget {
 
   final InlineDiffRow? row;
   final bool added;
-  final WorkspaceSyntaxLexer? lexer;
-  final WorkspaceSyntaxPalette? palette;
+  final CodeSyntaxLexer? lexer;
+  final CodeSyntaxPalette? palette;
   final bool wrapLines;
 
   @override
@@ -1142,10 +1145,7 @@ class _SplitDiffCell extends StatelessWidget {
       }
       return SizedBox(
         height: _kDiffLineHeight,
-        child: ColoredBox(
-          color: emptyBg,
-          child: const SizedBox.expand(),
-        ),
+        child: ColoredBox(color: emptyBg, child: const SizedBox.expand()),
       );
     }
     final colors = _diffColors(context, row.kind);
@@ -1237,16 +1237,16 @@ class _DiffLineText extends StatelessWidget {
 
   final InlineDiffRow row;
   final _DiffColorSet colors;
-  final WorkspaceSyntaxLexer? lexer;
-  final WorkspaceSyntaxPalette? palette;
+  final CodeSyntaxLexer? lexer;
+  final CodeSyntaxPalette? palette;
   final bool wrapLines;
 
   @override
   Widget build(BuildContext context) {
     final baseStyle = TextStyle(
       color: colors.foreground,
-      fontFamily: 'Consolas',
-      fontFamilyFallback: const <String>['Cascadia Mono', 'monospace'],
+      fontFamily: operitCodeFontFamilyOf(context),
+      fontFamilyFallback: operitCodeFontFamilyFallbackOf(context),
       fontSize: 12,
       height: 1.0,
     );
@@ -1257,8 +1257,8 @@ class _DiffLineText extends StatelessWidget {
 
     final segments = row.segments;
     final tokens =
-        lexer?.scan(text, WorkspaceSyntaxState.empty, tokens: true).tokens ??
-        const <WorkspaceSyntaxToken>[];
+        lexer?.scan(text, CodeSyntaxState.empty, tokens: true).tokens ??
+        const <CodeSyntaxToken>[];
 
     if (tokens.isEmpty && segments.isEmpty) {
       return Align(
@@ -1294,7 +1294,7 @@ class _DiffLineText extends StatelessWidget {
         tokenIndex++;
       }
 
-      WorkspaceSyntaxTokenKind? tokenKind;
+      CodeSyntaxTokenKind? tokenKind;
       if (tokenIndex < tokens.length) {
         final tok = tokens[tokenIndex];
         if (tok.start <= start && end <= tok.end) {
@@ -1310,7 +1310,7 @@ class _DiffLineText extends StatelessWidget {
       final spanStyle = baseStyle.copyWith(
         color: tokenColor,
         backgroundColor: inSegment ? colors.highlight : null,
-        fontWeight: inSegment ? FontWeight.w700 : null,
+        fontWeight: inSegment ? OperitFontWeight.bold : null,
       );
 
       spans.add(TextSpan(text: text.substring(start, end), style: spanStyle));
@@ -1348,8 +1348,8 @@ class _HunkHeaderBar extends StatelessWidget {
         overflow: TextOverflow.clip,
         style: TextStyle(
           color: scheme.outline.withValues(alpha: 0.9),
-          fontFamily: 'Consolas',
-          fontFamilyFallback: const <String>['Cascadia Mono', 'monospace'],
+          fontFamily: operitCodeFontFamilyOf(context),
+          fontFamilyFallback: operitCodeFontFamilyFallbackOf(context),
           fontSize: 11,
           height: 1.0,
         ),
@@ -1384,10 +1384,11 @@ class _LineNumber extends StatelessWidget {
             value?.toString() ?? '',
             textAlign: TextAlign.right,
             style: TextStyle(
-              color: color ??
+              color:
+                  color ??
                   Theme.of(context).colorScheme.outline.withValues(alpha: 0.75),
-              fontFamily: 'Consolas',
-              fontFamilyFallback: const <String>['Cascadia Mono', 'monospace'],
+              fontFamily: operitCodeFontFamilyOf(context),
+              fontFamilyFallback: operitCodeFontFamilyFallbackOf(context),
               fontSize: 11,
               height: 1.0,
             ),
@@ -1414,10 +1415,7 @@ _DiffColorSet _diffColors(BuildContext context, InlineDiffKind kind) {
   );
   return switch (kind) {
     InlineDiffKind.add => (
-      background: Color.alphaBlend(
-        add.withValues(alpha: lineWash),
-        surface,
-      ),
+      background: Color.alphaBlend(add.withValues(alpha: lineWash), surface),
       accent: add,
       foreground: scheme.onSurface,
       highlight: add.withValues(alpha: dark ? 0.40 : 0.32),
@@ -1428,10 +1426,7 @@ _DiffColorSet _diffColors(BuildContext context, InlineDiffKind kind) {
       ),
     ),
     InlineDiffKind.remove => (
-      background: Color.alphaBlend(
-        remove.withValues(alpha: lineWash),
-        surface,
-      ),
+      background: Color.alphaBlend(remove.withValues(alpha: lineWash), surface),
       accent: remove,
       foreground: scheme.onSurface,
       highlight: remove.withValues(alpha: dark ? 0.40 : 0.32),
@@ -1512,7 +1507,7 @@ class WorkspaceDiffEmptyState extends StatelessWidget {
             title,
             style: TextStyle(
               fontSize: 13,
-              fontWeight: FontWeight.w600,
+              fontWeight: OperitFontWeight.bold,
               color: theme.colorScheme.onSurface.withValues(
                 alpha: isDark ? 0.88 : 0.92,
               ),

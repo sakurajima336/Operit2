@@ -20,7 +20,7 @@ function catalog(chats) { return { view: 'characters', sections: [
 ] }; }
 /** Real SDK serialization, callbacks and persistent screen state; only IPC/file/chat transports are labelled test adapters. */
 function mount(current, data, adapters = {}) {
-  const calls = [], globals = { ToolPkg: {
+  const calls = [], globals = { getLang: () => 'zh-CN', ToolPkg: {
     ipc: { call: async (name, request, options) => { calls.push({ name, request, options }); if (name === 'character-sidebar.catalog') return adapters.catalog ? adapters.catalog(request) : data;
       assert.equal(name, 'character-memory.domain');
       if (adapters.domain) return adapters.domain(request);
@@ -59,32 +59,33 @@ test('native role sidebar restores rounded nested legacy layout without timestam
   const screen = mount(context(chats, { activeStreamingChatIds: ['c2'] }), catalog(chats));
   const { tree } = await screen.load();
   if (process.env.OPERIT_NATIVE_SIDEBAR_FIXTURE) await writeFile(process.env.OPERIT_NATIVE_SIDEBAR_FIXTURE, JSON.stringify(tree, null, 2) + '\n');
-  assert.equal(tree.type, 'Column');
+  assert.equal(tree.type, 'LazyColumn');
   assert.equal(tree.props.fillMaxWidth, true);
   assert.equal(tree.props.fillMaxSize, undefined);
   assert.equal(tree.props.height, undefined);
   assert.equal(tree.props.paddingBottom, 16);
   assert.equal(tree.props.weight, undefined);
-  assert.equal(composeNodes(tree, node => node.type === 'LazyColumn').length, 0);
-  assert.equal(tree.props.viewport, undefined);
-  assert.ok(tree.children.some(node => node.props.key === 'sidebar-chat-drop-c1'), 'Chat rows share the host scroll through a Column');
+  assert.equal(composeNodes(tree, node => node.type === 'LazyColumn').length, 1);
+  assert.equal(tree.props.viewport.variableExtent, true);
+  assert.equal(tree.props.viewport.staticItemCount, 2);
+  assert.ok(tree.children.some(node => node.props.key === 'sidebar-chat-drop-c1'), 'Chat rows share the host viewport as independent lazy items');
   assert.equal(composeNodes(tree, node => node.type === 'WebView').length, 0);
   assert.equal(composeNodes(tree, node => node.type === 'Text' && node.props.text === '1791059541109').length, 0);
   assert.equal(keyedNode(tree, 'sidebar-create-bar').props.height, 34);
-  assert.equal(keyedNode(tree, 'sidebar-create-bar').props.shape.type, 'pill');
+  assert.equal(keyedNode(tree, 'sidebar-create-bar').props.shape.cornerRadius, 17);
   assert.equal(keyedNode(tree, 'sidebar-avatar-card:travel').props.width, 22);
   assert.equal(keyedNode(tree, 'sidebar-avatar-card:travel').props.uri, '/operitapp/data/cache/toolpkg_resource_exports/operit-avatar.png');
   assert.equal(keyedNode(tree, 'sidebar-section-card:travel').props.paddingStart, 20);
   assert.equal(composeNodes(tree, node => node.props.key === 'sidebar-section-card:empty').length, 0);
   const group = keyedNode(tree, 'sidebar-group-1');
   assert.equal(group.props.paddingStart, 46);
-  assert.equal(composeNodes(group, node => node.props.backgroundShape?.cornerRadius === 12).length, 1);
+  assert.equal(keyedNode(group, 'sidebar-group-surface-1').props.shape.cornerRadius, 12);
   const chat = keyedNode(tree, 'sidebar-chat-c1');
   assert.equal(chat.type, 'Row');
   assert.equal(chat.props.height, 34); assert.equal(chat.props.paddingStart, 56);
   assert.equal(keyedNode(tree, 'sidebar-chat-rail-c1').props.width, 20);
   const selected = keyedNode(tree, 'sidebar-chat-hit-c1');
-  assert.equal(selected.props.modifier.__modifierOps.find(op => op.name === 'background').args[1].cornerRadius, 8);
+  assert.equal(keyedNode(tree, 'sidebar-chat-surface-c1').props.shape.cornerRadius, 8);
   const combined = selected.props.modifier.__modifierOps.find(op => op.name === 'combinedClickable').args[0];
   assert.ok(combined.onLongClick.__actionId);
   assert.equal(keyedNode(tree, 'sidebar-status-c2').props.running, true);
@@ -156,8 +157,7 @@ test('leaving the chat page clears row highlighting without reloading the catalo
   const away = await screen.update(context(chats, { currentChatId: null }));
   for (const chat of chats) {
     assert.equal(keyedNode(away.tree, 'sidebar-chat-rail-indicator-' + chat.id).props.height, 0);
-    const ops = keyedNode(away.tree, 'sidebar-chat-hit-' + chat.id).props.modifier.__modifierOps;
-    assert.equal(ops.find(op => op.name === 'background').args[0].alpha, 0);
+    assert.equal(keyedNode(away.tree, 'sidebar-chat-surface-' + chat.id).props.containerColor.alpha, 0);
   }
   const back = await screen.update(context(chats));
   assert.equal(keyedNode(back.tree, 'sidebar-chat-rail-indicator-c1').props.height, 16);
@@ -191,16 +191,17 @@ test('chat selection changes decoration values without replacing the ripple modi
   const before = await screen.load();
   const after = await screen.update(context(chats, { currentChatId: 'c2' }));
   const ops = (tree, id) => keyedNode(tree, 'sidebar-chat-hit-' + id).props.modifier.__modifierOps;
-  const expected = ['clip', 'background', 'border', 'combinedClickable'];
+  const expected = ['clip', 'combinedClickable'];
   for (const id of ['c1', 'c2']) {
     assert.deepEqual(Array.from(ops(before.tree, id), op => op.name), expected);
     assert.deepEqual(Array.from(ops(after.tree, id), op => op.name), expected);
-    const background = values => values.find(op => op.name === 'background').args[0].alpha;
-    const border = values => values.find(op => op.name === 'border').args[1].alpha;
-    assert.equal(background(ops(before.tree, id)), id === 'c1' ? 0.78 : 0);
-    assert.equal(background(ops(after.tree, id)), id === 'c2' ? 0.78 : 0);
-    assert.equal(border(ops(before.tree, id)), id === 'c1' ? 0.08 : 0);
-    assert.equal(border(ops(after.tree, id)), id === 'c2' ? 0.08 : 0);
+    const surface = tree => keyedNode(tree, 'sidebar-chat-surface-' + id).props;
+    assert.equal(surface(before.tree).themeSurface, 'sidebarButton');
+    assert.equal(surface(after.tree).themeSurface, 'sidebarButton');
+    assert.equal(surface(before.tree).containerColor.alpha, id === 'c1' ? 0.78 : 0);
+    assert.equal(surface(after.tree).containerColor.alpha, id === 'c2' ? 0.78 : 0);
+    assert.equal(surface(before.tree).border.color.alpha, id === 'c1' ? 0.08 : 0);
+    assert.equal(surface(after.tree).border.color.alpha, id === 'c2' ? 0.08 : 0);
   }
 });
 
@@ -243,7 +244,8 @@ test('search matches workspace animation and input decoration and retains an act
   if (process.env.OPERIT_NATIVE_SIDEBAR_SEARCH_FIXTURE) await writeFile(process.env.OPERIT_NATIVE_SIDEBAR_SEARCH_FIXTURE, JSON.stringify(keyedNode(opened.tree, 'sidebar-search-container'), null, 2) + '\n');
   const field = keyedNode(opened.tree, 'sidebar-search');
   assert.equal(field.props.decoration.isDense, true);
-  assert.equal(field.props.decoration.filled, true);
+  assert.equal(field.props.decoration.filled, false);
+  assert.equal(keyedNode(opened.tree, 'sidebar-search-surface').props.themeSurface, 'sidebarButton');
   assert.equal(field.props.decoration.cornerRadius, 14);
   assert.equal(field.props.decoration.contentPadding.horizontal, 12);
   assert.equal(field.props.decoration.contentPadding.vertical, 10);
@@ -261,8 +263,8 @@ test('search matches workspace animation and input decoration and retains an act
 });
 
 /** Checks transport growth and backend isolation through the actual compiled sidebar and SDK. */
-test('expanded conversations are complete Column content without viewport callbacks or catalog IO', async () => {
-  const chats = Array.from({ length: 200 }, (_, i) => summary('c' + i, { group: null }));
+test('expanded conversations recycle bounded windows without catalog IO and refill immediately after collapse', async () => {
+  const chats = Array.from({ length: 2000 }, (_, i) => summary('c' + i, { group: null }));
   const data = catalog(chats);
   data.sections[0].conversationGroups = []; data.sections[0].ungroupedChats = chats;
   const screen = mount(context(chats), data);
@@ -271,11 +273,12 @@ test('expanded conversations are complete Column content without viewport callba
   const expanded = await screen.click(loaded.tree, 'sidebar-preview-ungrouped:card:travel');
   const targets = composeNodes(expanded.tree, node => node.type === 'DragTarget');
   const visibleChats = composeNodes(expanded.tree, node => /^sidebar-chat-c\d+$/.test(node.props.key ?? '')).length;
-  assert.equal(visibleChats, chats.length);
-  assert.equal(expanded.tree.type, 'Column');
-  assert.equal(expanded.tree.props.viewport, undefined);
+  assert.equal(visibleChats, 22);
+  assert.equal(expanded.tree.type, 'LazyColumn');
+  assert.equal(expanded.tree.props.viewport.itemCount, chats.length + 3);
+  assert.equal(expanded.tree.props.viewport.variableExtent, true);
   assert.ok(keyedNode(expanded.tree, 'sidebar-chat-c0'));
-  assert.ok(keyedNode(expanded.tree, 'sidebar-chat-c199'));
+  assert.equal(composeNodes(expanded.tree, node => node.props.key === 'sidebar-chat-c1999').length, 0);
   assert.ok(targets.every(node => node.props.acceptedData === undefined));
   assert.equal(targets.reduce((count, node) => count + (node.props.excludedData?.length ?? 0), 0), visibleChats);
   assert.ok(targets.every(node => node.props.acceptedTypes.length === 1));
@@ -283,17 +286,44 @@ test('expanded conversations are complete Column content without viewport callba
   assert.equal(screen.events.length - before, 1, 'A synchronous toggle must render only its final commit');
   const update = screen.events[before].response.update;
   assert.ok(update.instances.every(node => node.id.length < 12), 'Transport handles must not carry ancestor paths');
-  assert.ok(JSON.stringify(update).length < chats.length * 6500, 'Expanded updates must stay within a linear per-chat transport budget');
-  const collapsed = await screen.click(expanded.tree, 'sidebar-preview-ungrouped:card:travel');
+  assert.ok(JSON.stringify(update).length < 24 * 8000, 'Expansion transport is bounded by the live window');
+  const originalAction = keyedNode(expanded.tree, 'sidebar-chat-menu-c0').props.onSelected;
+  const toolbar = keyedNode(expanded.tree, 'sidebar-search-toggle');
+  const middle = await screen.dispatch(expanded.tree.props.viewport.onRangeChanged, { firstIndex: 998, lastIndex: 1022 });
+  assert.equal(middle.tree.props.viewport.firstIndex, 998);
+  assert.equal(composeNodes(middle.tree, node => /^sidebar-chat-c\d+$/.test(node.props.key ?? '')).length, 24);
+  assert.ok(keyedNode(middle.tree, 'sidebar-chat-c1000'));
+  assert.equal(keyedNode(middle.tree, 'sidebar-search-toggle').props.onClick.__actionId, toolbar.props.onClick.__actionId);
+  await assert.rejects(async () => screen.dispatch(originalAction, 0), /not found/);
+  const end = await screen.dispatch(middle.tree.props.viewport.onRangeChanged,
+    { firstIndex: chats.length - 21, lastIndex: chats.length + 3 });
+  assert.ok(keyedNode(end.tree, 'sidebar-chat-c1999'));
+  const collapsed = await screen.click(end.tree, 'sidebar-preview-ungrouped:card:travel');
   assert.equal(composeNodes(collapsed.tree, node => /^sidebar-chat-c\d+$/.test(node.props.key ?? '')).length, 4);
   assert.equal(screen.calls.length, calls);
-  assert.ok(JSON.stringify(screen.events.at(-1).response.update).length < chats.length * 250, 'Collapse must transmit compact removal handles');
+  assert.equal(collapsed.tree.props.viewport.firstIndex, 0);
+  assert.equal(collapsed.tree.props.viewport.itemCount, 7);
   const again = await screen.click(collapsed.tree, 'sidebar-preview-ungrouped:card:travel');
-  assert.equal(again.tree.props.viewport, undefined);
-  assert.equal(composeNodes(again.tree, node => /^sidebar-chat-c\d+$/.test(node.props.key ?? '')).length, chats.length);
+  assert.equal(again.tree.props.viewport.firstIndex, 0);
+  assert.equal(composeNodes(again.tree, node => /^sidebar-chat-c\d+$/.test(node.props.key ?? '')).length, 22);
   assert.ok(keyedNode(again.tree, 'sidebar-chat-c0'), 'Top rows must arrive in the expansion commit');
   assert.equal(screen.calls.length, calls);
 });
+
+/** Collects avatar metadata through real window actions without materializing the full tree. */
+async function windowedAvatars(screen, initial) {
+  const avatars = new Map();
+  let tree = initial;
+  for (let first = 0; first < initial.props.viewport.itemCount; first += 24) {
+    if (first > 0) {
+      ({ tree } = await screen.dispatch(tree.props.viewport.onRangeChanged,
+        { firstIndex: first, lastIndex: Math.min(first + 24, initial.props.viewport.itemCount) }));
+    }
+    for (const node of composeNodes(tree, node => node.type === 'Image')) avatars.set(node.props.key, node.props.uri);
+    assert.ok(tree.children.length <= 26, 'Only a window and its static toolbar may be delivered');
+  }
+  return avatars;
+}
 
 test('obsolete sidebar browser files, registration and archive builder are removed', async () => {
   for (const path of ['web/sidebar.ts', 'web/features/sidebar/controller.ts', 'resources/character-sidebar.html']) {
@@ -591,7 +621,7 @@ test('concurrent input refresh joins the real pending promise instead of leaving
   const loading = screen.load(), refresh = screen.update(context(chats));
   const updated = screen.render();
   assert.equal(calls, 1);
-  assert.equal(keyedNode(updated.tree, 'native-character-sidebar').type, 'Column');
+  assert.equal(keyedNode(updated.tree, 'native-character-sidebar').type, 'LazyColumn');
   assert.equal(composeNodes(updated.tree, node => node.type === 'LoadingIndicator').length, 1);
   finish(); await Promise.all([loading, refresh]);
   assert.equal(screen.render().state['native-sidebar-state'].loading, false);
@@ -621,14 +651,15 @@ test('live metadata refresh retains rows, menus, search and collapse without a l
   release(); await refreshing;
 });
 
-// The shared toolbar is a generic Material Surface, not a hand-painted business widget.
-test('new-chat toolbar uses native Material surface shape with explicit centered spacing', async () => {
+// The toolbar and history controls use the same independently themed sidebar material.
+test('new-chat toolbar uses the sidebar material with explicit centered spacing', async () => {
   const chats = [summary('c1')], screen = mount(context(chats), catalog(chats));
   const { tree } = await screen.load();
   const surface = keyedNode(tree, 'sidebar-create-bar');
-  assert.equal(surface.type, 'Surface');
+  assert.equal(surface.type, 'Card');
+  assert.equal(surface.props.themeSurface, 'sidebarButton');
   assert.equal(surface.props.height, 34);
-  assert.equal(surface.props.shape.type, 'pill');
+  assert.equal(surface.props.shape.cornerRadius, 17);
   assert.equal(surface.props.background, undefined);
   const create = keyedNode(tree, 'sidebar-new-chat');
   assert.equal(create.props.horizontalArrangement, 'center');
@@ -662,9 +693,7 @@ test('native custom avatars carry paths without reading their contents', async (
   } });
   const { tree } = await screen.load();
   assert.equal(reads, 0);
-  const avatars = new Map();
-  assert.equal(tree.props.viewport, undefined);
-  for (const node of composeNodes(tree, node => node.type === 'Image')) avatars.set(node.props.key, node.props.uri);
+  const avatars = await windowedAvatars(screen, tree);
   assert.equal(avatars.size, 17);
   assert.equal(reads, 0);
   for (let i = 0; i < 17; i++) assert.equal(avatars.get('sidebar-avatar-card:avatar-' + i), '/test/avatar-' + i + '.png');
@@ -710,9 +739,7 @@ test('twenty default avatars serialize resource paths without any binary reads',
     reads++; throw new Error('Unexpected binary read');
   } });
   const { tree } = await screen.load();
-  const avatars = new Map();
-  assert.equal(tree.props.viewport, undefined);
-  for (const node of composeNodes(tree, node => node.type === 'Image')) avatars.set(node.props.key, node.props.uri);
+  const avatars = await windowedAvatars(screen, tree);
   assert.equal(avatars.size, 20);
   assert.equal(reads, 0);
   assert.equal(screen.calls.filter(call => call.resource).length, 1);

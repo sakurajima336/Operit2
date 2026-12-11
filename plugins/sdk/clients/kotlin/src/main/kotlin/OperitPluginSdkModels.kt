@@ -152,6 +152,7 @@ fun PackageToolParameter.toMessagePackValue(): Map<String, Any?> = mapOf(
 
 data class ToolPackage(
     val name: String,
+    val api_version: String,
     val description: LocalizedText,
     val tools: List<PackageTool>,
     val states: List<ToolPackageState>,
@@ -167,6 +168,7 @@ fun decodeToolPackage(value: Any?): ToolPackage {
     val input = value as Map<*, *>
     return ToolPackage(
         name = input["name"] as String as String,
+        api_version = input["api_version"] as String as String,
         description = decodeLocalizedText(input["description"]) as LocalizedText,
         tools = (input["tools"] as List<*>).map { item -> decodePackageTool(item) } as List<PackageTool>,
         states = (input["states"] as List<*>).map { item -> decodeToolPackageState(item) } as List<ToolPackageState>,
@@ -182,6 +184,7 @@ fun decodeToolPackage(value: Any?): ToolPackage {
 /** Encodes a typed SDK model into its Link argument representation. */
 fun ToolPackage.toMessagePackValue(): Map<String, Any?> = mapOf(
     "name" to this.name,
+    "api_version" to this.api_version,
     "description" to this.description.toMessagePackValue(),
     "tools" to this.tools.map { item -> item.toMessagePackValue() },
     "states" to this.states.map { item -> item.toMessagePackValue() },
@@ -415,6 +418,59 @@ fun ToolPkgWorkspaceTemplate.toMessagePackValue(): Map<String, Any?> = mapOf(
     "projectType" to this.projectType,
 )
 
+data class ToolPkgAiProviderAuthMethod(
+    val id: String,
+    val kind: String,
+    val label: String,
+    val labels: Map<String, String>,
+    val start: ToolPkgAiProviderHandlerRuntime?,
+    val complete: ToolPkgAiProviderHandlerRuntime?,
+    val refresh: ToolPkgAiProviderHandlerRuntime?
+)
+
+fun decodeToolPkgAiProviderAuthMethod(value: Any?): ToolPkgAiProviderAuthMethod {
+    val input = value as Map<*, *>
+    return ToolPkgAiProviderAuthMethod(
+        id = input["id"] as String as String,
+        kind = input["kind"] as String as String,
+        label = input["label"] as String as String,
+        labels = (input["labels"] as Map<*, *>).entries.associate { entry -> entry.key as String to entry.value as String } as Map<String, String>,
+        start = input["start"]?.let { decodeToolPkgAiProviderHandlerRuntime(it) } as ToolPkgAiProviderHandlerRuntime?,
+        complete = input["complete"]?.let { decodeToolPkgAiProviderHandlerRuntime(it) } as ToolPkgAiProviderHandlerRuntime?,
+        refresh = input["refresh"]?.let { decodeToolPkgAiProviderHandlerRuntime(it) } as ToolPkgAiProviderHandlerRuntime?,
+    )
+}
+
+/** Encodes a typed SDK model into its Link argument representation. */
+fun ToolPkgAiProviderAuthMethod.toMessagePackValue(): Map<String, Any?> = mapOf(
+    "id" to this.id,
+    "kind" to this.kind,
+    "label" to this.label,
+    "labels" to this.labels.entries.associate { entry -> entry.key to entry.value },
+    "start" to this.start?.let { it.toMessagePackValue() },
+    "complete" to this.complete?.let { it.toMessagePackValue() },
+    "refresh" to this.refresh?.let { it.toMessagePackValue() },
+)
+
+data class ToolPkgAiProviderEndpointOption(
+    val endpoint: String,
+    val label: String
+)
+
+fun decodeToolPkgAiProviderEndpointOption(value: Any?): ToolPkgAiProviderEndpointOption {
+    val input = value as Map<*, *>
+    return ToolPkgAiProviderEndpointOption(
+        endpoint = input["endpoint"] as String as String,
+        label = input["label"] as String as String,
+    )
+}
+
+/** Encodes a typed SDK model into its Link argument representation. */
+fun ToolPkgAiProviderEndpointOption.toMessagePackValue(): Map<String, Any?> = mapOf(
+    "endpoint" to this.endpoint,
+    "label" to this.label,
+)
+
 data class ToolPkgAiProviderHandlerRuntime(
     val function: String,
     val functionSource: String?
@@ -438,10 +494,17 @@ data class ToolPkgAiProviderRuntime(
     val id: String,
     val displayName: String,
     val description: String,
+    val category: String,
+    val displayNames: Map<String, String>,
+    val defaultEndpoint: String,
+    val endpointOptions: List<ToolPkgAiProviderEndpointOption>,
+    val authMethods: List<ToolPkgAiProviderAuthMethod>,
     val listModelsHandler: ToolPkgAiProviderHandlerRuntime,
     val sendMessageHandler: ToolPkgAiProviderHandlerRuntime,
     val testConnectionHandler: ToolPkgAiProviderHandlerRuntime,
-    val calculateInputTokensHandler: ToolPkgAiProviderHandlerRuntime
+    val calculateInputTokensHandler: ToolPkgAiProviderHandlerRuntime,
+    val usageHandler: ToolPkgAiProviderHandlerRuntime?,
+    val checkinHandler: ToolPkgAiProviderHandlerRuntime?
 )
 
 fun decodeToolPkgAiProviderRuntime(value: Any?): ToolPkgAiProviderRuntime {
@@ -450,10 +513,17 @@ fun decodeToolPkgAiProviderRuntime(value: Any?): ToolPkgAiProviderRuntime {
         id = input["id"] as String as String,
         displayName = input["displayName"] as String as String,
         description = input["description"] as String as String,
+        category = input["category"] as String as String,
+        displayNames = (input["displayNames"] as Map<*, *>).entries.associate { entry -> entry.key as String to entry.value as String } as Map<String, String>,
+        defaultEndpoint = input["defaultEndpoint"] as String as String,
+        endpointOptions = (input["endpointOptions"] as List<*>).map { item -> decodeToolPkgAiProviderEndpointOption(item) } as List<ToolPkgAiProviderEndpointOption>,
+        authMethods = (input["authMethods"] as List<*>).map { item -> decodeToolPkgAiProviderAuthMethod(item) } as List<ToolPkgAiProviderAuthMethod>,
         listModelsHandler = decodeToolPkgAiProviderHandlerRuntime(input["listModelsHandler"]) as ToolPkgAiProviderHandlerRuntime,
         sendMessageHandler = decodeToolPkgAiProviderHandlerRuntime(input["sendMessageHandler"]) as ToolPkgAiProviderHandlerRuntime,
         testConnectionHandler = decodeToolPkgAiProviderHandlerRuntime(input["testConnectionHandler"]) as ToolPkgAiProviderHandlerRuntime,
         calculateInputTokensHandler = decodeToolPkgAiProviderHandlerRuntime(input["calculateInputTokensHandler"]) as ToolPkgAiProviderHandlerRuntime,
+        usageHandler = input["usageHandler"]?.let { decodeToolPkgAiProviderHandlerRuntime(it) } as ToolPkgAiProviderHandlerRuntime?,
+        checkinHandler = input["checkinHandler"]?.let { decodeToolPkgAiProviderHandlerRuntime(it) } as ToolPkgAiProviderHandlerRuntime?,
     )
 }
 
@@ -462,10 +532,17 @@ fun ToolPkgAiProviderRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
     "id" to this.id,
     "displayName" to this.displayName,
     "description" to this.description,
+    "category" to this.category,
+    "displayNames" to this.displayNames.entries.associate { entry -> entry.key to entry.value },
+    "defaultEndpoint" to this.defaultEndpoint,
+    "endpointOptions" to this.endpointOptions.map { item -> item.toMessagePackValue() },
+    "authMethods" to this.authMethods.map { item -> item.toMessagePackValue() },
     "listModelsHandler" to this.listModelsHandler.toMessagePackValue(),
     "sendMessageHandler" to this.sendMessageHandler.toMessagePackValue(),
     "testConnectionHandler" to this.testConnectionHandler.toMessagePackValue(),
     "calculateInputTokensHandler" to this.calculateInputTokensHandler.toMessagePackValue(),
+    "usageHandler" to this.usageHandler?.let { it.toMessagePackValue() },
+    "checkinHandler" to this.checkinHandler?.let { it.toMessagePackValue() },
 )
 
 data class ToolPkgAppLifecycleHookRuntime(
@@ -583,6 +660,28 @@ fun ToolPkgChatMessageMenuItemRuntime.toMessagePackValue(): Map<String, Any?> = 
     "dialog" to this.dialog?.let { it.toMessagePackValue() },
 )
 
+data class ToolPkgCommandArgRuntime(
+    val name: String,
+    val required: Boolean,
+    val options: List<String>
+)
+
+fun decodeToolPkgCommandArgRuntime(value: Any?): ToolPkgCommandArgRuntime {
+    val input = value as Map<*, *>
+    return ToolPkgCommandArgRuntime(
+        name = input["name"] as String as String,
+        required = input["required"] as Boolean as Boolean,
+        options = (input["options"] as List<*>).map { item -> item as String } as List<String>,
+    )
+}
+
+/** Encodes a typed SDK model into its Link argument representation. */
+fun ToolPkgCommandArgRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
+    "name" to this.name,
+    "required" to this.required,
+    "options" to this.options.map { item -> item },
+)
+
 data class ToolPkgContainerRuntime(
     val packageName: String,
     val displayName: LocalizedText,
@@ -592,6 +691,8 @@ data class ToolPkgContainerRuntime(
     val publicApi: String?,
     val publicApis: List<ToolPkgRegisteredFunctionHook>,
     val requires: List<ToolPkgManifestRequirement>,
+    val suspends: List<String>,
+    val optionalRequires: List<ToolPkgManifestRequirement>,
     val dependencyIssues: List<ToolPkgDependencyIssue>,
     val manifestExtensions: Map<String, Any?>,
     val author: List<String>,
@@ -625,6 +726,8 @@ data class ToolPkgContainerRuntime(
     val chatResponseHooks: List<ToolPkgFunctionHookRuntime>,
     val hostEventHooks: List<ToolPkgHostEventHookRuntime>,
     val toolLifecycleHooks: List<ToolPkgFunctionHookRuntime>,
+    val toolPermissionHooks: List<ToolPkgFunctionHookRuntime>,
+    val networkTlsProfiles: Boolean,
     val promptInputHooks: List<ToolPkgFunctionHookRuntime>,
     val promptHistoryHooks: List<ToolPkgFunctionHookRuntime>,
     val promptEstimateHistoryHooks: List<ToolPkgFunctionHookRuntime>,
@@ -651,6 +754,8 @@ fun decodeToolPkgContainerRuntime(value: Any?): ToolPkgContainerRuntime {
         publicApi = input["publicApi"]?.let { it as String } as String?,
         publicApis = (input["publicApis"] as List<*>).map { item -> decodeToolPkgRegisteredFunctionHook(item) } as List<ToolPkgRegisteredFunctionHook>,
         requires = (input["requires"] as List<*>).map { item -> decodeToolPkgManifestRequirement(item) } as List<ToolPkgManifestRequirement>,
+        suspends = (input["suspends"] as List<*>).map { item -> item as String } as List<String>,
+        optionalRequires = (input["optional_requires"] as List<*>).map { item -> decodeToolPkgManifestRequirement(item) } as List<ToolPkgManifestRequirement>,
         dependencyIssues = (input["dependencyIssues"] as List<*>).map { item -> decodeToolPkgDependencyIssue(item) } as List<ToolPkgDependencyIssue>,
         manifestExtensions = (input["manifestExtensions"] as Map<*, *>).entries.associate { entry -> entry.key as String to entry.value } as Map<String, Any?>,
         author = (input["author"] as List<*>).map { item -> item as String } as List<String>,
@@ -684,6 +789,8 @@ fun decodeToolPkgContainerRuntime(value: Any?): ToolPkgContainerRuntime {
         chatResponseHooks = (input["chatResponseHooks"] as List<*>).map { item -> decodeToolPkgFunctionHookRuntime(item) } as List<ToolPkgFunctionHookRuntime>,
         hostEventHooks = (input["hostEventHooks"] as List<*>).map { item -> decodeToolPkgHostEventHookRuntime(item) } as List<ToolPkgHostEventHookRuntime>,
         toolLifecycleHooks = (input["toolLifecycleHooks"] as List<*>).map { item -> decodeToolPkgFunctionHookRuntime(item) } as List<ToolPkgFunctionHookRuntime>,
+        toolPermissionHooks = (input["toolPermissionHooks"] as List<*>).map { item -> decodeToolPkgFunctionHookRuntime(item) } as List<ToolPkgFunctionHookRuntime>,
+        networkTlsProfiles = input["networkTlsProfiles"] as Boolean as Boolean,
         promptInputHooks = (input["promptInputHooks"] as List<*>).map { item -> decodeToolPkgFunctionHookRuntime(item) } as List<ToolPkgFunctionHookRuntime>,
         promptHistoryHooks = (input["promptHistoryHooks"] as List<*>).map { item -> decodeToolPkgFunctionHookRuntime(item) } as List<ToolPkgFunctionHookRuntime>,
         promptEstimateHistoryHooks = (input["promptEstimateHistoryHooks"] as List<*>).map { item -> decodeToolPkgFunctionHookRuntime(item) } as List<ToolPkgFunctionHookRuntime>,
@@ -710,6 +817,8 @@ fun ToolPkgContainerRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
     "publicApi" to this.publicApi?.let { it },
     "publicApis" to this.publicApis.map { item -> item.toMessagePackValue() },
     "requires" to this.requires.map { item -> item.toMessagePackValue() },
+    "suspends" to this.suspends.map { item -> item },
+    "optional_requires" to this.optionalRequires.map { item -> item.toMessagePackValue() },
     "dependencyIssues" to this.dependencyIssues.map { item -> item.toMessagePackValue() },
     "manifestExtensions" to this.manifestExtensions.entries.associate { entry -> entry.key to entry.value },
     "author" to this.author.map { item -> item },
@@ -743,6 +852,8 @@ fun ToolPkgContainerRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
     "chatResponseHooks" to this.chatResponseHooks.map { item -> item.toMessagePackValue() },
     "hostEventHooks" to this.hostEventHooks.map { item -> item.toMessagePackValue() },
     "toolLifecycleHooks" to this.toolLifecycleHooks.map { item -> item.toMessagePackValue() },
+    "toolPermissionHooks" to this.toolPermissionHooks.map { item -> item.toMessagePackValue() },
+    "networkTlsProfiles" to this.networkTlsProfiles,
     "promptInputHooks" to this.promptInputHooks.map { item -> item.toMessagePackValue() },
     "promptHistoryHooks" to this.promptHistoryHooks.map { item -> item.toMessagePackValue() },
     "promptEstimateHistoryHooks" to this.promptEstimateHistoryHooks.map { item -> item.toMessagePackValue() },
@@ -764,6 +875,7 @@ data class ToolPkgCoreCommandRuntime(
     val title: LocalizedText,
     val description: LocalizedText,
     val usage: String,
+    val args: List<ToolPkgCommandArgRuntime>,
     val function: String,
     val functionSource: String?
 )
@@ -776,6 +888,7 @@ fun decodeToolPkgCoreCommandRuntime(value: Any?): ToolPkgCoreCommandRuntime {
         title = decodeLocalizedText(input["title"]) as LocalizedText,
         description = decodeLocalizedText(input["description"]) as LocalizedText,
         usage = input["usage"] as String as String,
+        args = (input["args"] as List<*>).map { item -> decodeToolPkgCommandArgRuntime(item) } as List<ToolPkgCommandArgRuntime>,
         function = input["function"] as String as String,
         functionSource = input["functionSource"]?.let { it as String } as String?,
     )
@@ -788,6 +901,7 @@ fun ToolPkgCoreCommandRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
     "title" to this.title.toMessagePackValue(),
     "description" to this.description.toMessagePackValue(),
     "usage" to this.usage,
+    "args" to this.args.map { item -> item.toMessagePackValue() },
     "function" to this.function,
     "functionSource" to this.functionSource?.let { it },
 )

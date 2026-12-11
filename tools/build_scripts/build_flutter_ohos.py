@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
+from app_build_options import add_app_build_options, apply_app_build_options, flutter_build_options
+
 import argparse
+import copy
+import hashlib
 import io
 import json
 import os
@@ -10,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -39,10 +44,11 @@ OHOS_BUILD_PROFILE = OHOS_PROJECT_DIR / "build-profile.json5"
 OHOS_ROOT_PACKAGE = OHOS_PROJECT_DIR / "oh-package.json5"
 OHOS_ENTRY_PACKAGE = OHOS_PROJECT_DIR / "entry" / "oh-package.json5"
 OHOS_HAR_DIR = OHOS_PROJECT_DIR / "har"
-OHOS_STAGED_PLUGINS_DIR = OHOS_PROJECT_DIR / ".flutter_ohos_plugins"
+OHOS_STAGED_PLUGINS_DIR = OHOS_PROJECT_DIR / ".flutter_ohos_plugins_staging"
 FLUTTER_PLUGINS_DEPENDENCIES = FLUTTER_APP_DIR / ".flutter-plugins-dependencies"
 OHOS_HAP_PATH = OHOS_PROJECT_DIR / "entry" / "build" / "default" / "outputs" / "default" / "entry-default-signed.hap"
 OHOS_UNSIGNED_HAP_PATH = OHOS_PROJECT_DIR / "entry" / "build" / "default" / "outputs" / "default" / "entry-default-unsigned.hap"
+OHOS_DEBUG_PRODUCT = "operitDebug"
 OHOS_BRIDGE_CRATE_DIR = FLUTTER_APP_DIR.parent / "native" / "operit-flutter-bridge"
 OHOS_OHPM_ADAPTER = REPO_ROOT / "tools" / "build_scripts" / "ohpm_hvigor_adapter.cmd"
 OHOS_SIGNING_DIR = OHOS_PROJECT_DIR / "signing" / "openharmony"
@@ -55,12 +61,16 @@ OHOS_SIGNING_SECRET_OPTIONS = {"-keyPwd", "-keystorePwd"}
 
 
 @dataclass(frozen=True)
-class OhosSigningConfig:
+class OhosAppSigningConfig:
     app_store_file: Path
     app_store_password: str
     app_key_alias: str
     app_key_password: str
     app_cert_file: Path
+
+
+@dataclass(frozen=True)
+class OhosSigningConfig(OhosAppSigningConfig):
     profile_store_file: Path
     profile_store_password: str
     profile_key_alias: str
@@ -109,9 +119,8 @@ class OhosTargetPlatform(ValueEnum):
         return f"flutter_native_{self.abi.replace('-', '_')}"
 
     # Returns the native Flutter engine archive filename.
-    @property
-    def native_har(self) -> str:
-        return f"{self.abi.replace('-', '_')}_release.har"
+    def native_har(self, mode: str) -> str:
+        return f"{self.abi.replace('-', '_')}_{mode}.har"
 
     # Returns the architecture label used in release filenames.
     @property
@@ -127,70 +136,169 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--build-name")
     parser.add_argument("--build-number")
     parser.add_argument("--enforce-lockfile", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--debug-variant", action="store_true", help="Build the side-by-side Operit2 Debug HAP")
+    parser.add_argument("--debug-signing-properties", type=Path, help="Developer signing properties and provision profile for Operit2 Debug")
+    parser.add_argument("--release-signing-properties", type=Path, help="Huawei release signing properties including OHOS_PROFILE_FILE")
+    parser.add_argument("--app-output", type=Path, help="Package the signed release HAP as an AppGallery APP bundle")
+    add_app_build_options(parser)
+    args = parser.parse_args()
+    if args.debug_signing_properties is not None and not args.debug_variant:
+        parser.error("--debug-signing-properties requires --debug-variant")
+    if args.debug_variant and (args.release_signing_properties or args.app_output):
+        parser.error("Release signing and APP packaging require a release build")
+    if args.app_output and not args.release_signing_properties:
+        parser.error("--app-output requires --release-signing-properties")
+    return args
 
 
 # Builds the signed OpenHarmony HAP through the FVM-selected Flutter SDK.
 def main() -> int:
     args = parse_args()
+    apply_app_build_options(args)
     if not OHOS_PROJECT_DIR.is_dir():
         raise RuntimeError(
             "OpenHarmony Flutter project not found at "
             f"{OHOS_PROJECT_DIR}. Generate it with the OpenHarmony Flutter SDK."
         )
     target = args.target_platform
+    mode = "debug" if args.debug_variant else "release"
+    if args.debug_variant:
+        output_dir = OHOS_PROJECT_DIR / "entry" / "build" / OHOS_DEBUG_PRODUCT / "outputs" / OHOS_DEBUG_PRODUCT
+        unsigned_hap = output_dir / f"entry-{OHOS_DEBUG_PRODUCT}-unsigned.hap"
+        signed_hap = output_dir / f"entry-{OHOS_DEBUG_PRODUCT}-signed.hap"
+        if args.output is None:
+            signing_suffix = "" if args.debug_signing_properties is not None else "-unsigned"
+            args.output = DIST_DIR / f"operit2-debug-ohos-{target.artifact_arch}{signing_suffix}.hap"
+    else:
+        unsigned_hap, signed_hap = OHOS_UNSIGNED_HAP_PATH, OHOS_HAP_PATH
     if args.output is None:
         args.output = DIST_DIR / release_asset_name("app", "ohos", target.artifact_arch, "hap")
     verify_ohos_sdk_preflight(target)
-    prepare_plugin_assets()
+    prepare_plugin_assets(flutter_assets=True)
     build_ohos_rust_bridge(target)
     env = ohos_hvigor_env()
     flutter_pub_get(enforce_lockfile=args.enforce_lockfile, env=env)
-    prepare_ohos_package_dependencies(target)
-    build_unsigned_ohos_hap(args, env)
-    verify_ohos_hap_native_libraries(target)
-    package_ohos_terminal_hnp(target)
-    sign_ohos_hap()
-    copy_required_file(OHOS_HAP_PATH, args.output)
+    prepare_ohos_package_dependencies(target, mode)
+    build_unsigned_ohos_hap(args, env, unsigned_hap)
+    verify_ohos_hap_native_libraries(target, unsigned_hap, mode)
+    package_ohos_terminal_hnp(target, unsigned_hap, mode)
+    properties = args.debug_signing_properties or args.release_signing_properties
+    if properties is not None:
+        properties = properties.resolve(strict=True)
+        signing = read_properties(properties)
+        sign_ohos_app(
+            ohos_sdk_toolchains_lib_dir() / "hap-sign-tool.jar",
+            OhosAppSigningConfig(**ohos_app_signing_options(signing, properties)),
+            ohos_required_signing_path(signing, "OHOS_PROFILE_FILE", properties),
+            unsigned_hap,
+            signed_hap,
+        )
+        artifact = signed_hap
+    elif not args.debug_variant:
+        sign_ohos_hap()
+        artifact = signed_hap
+    else:
+        artifact = unsigned_hap
+    copy_required_file(artifact, args.output)
+    if args.app_output:
+        args.app_output.resolve().parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="operit-ohos-sign-app-") as temporary:
+            unsigned_app = Path(temporary) / "unsigned.app"
+            package_ohos_app(signed_hap, unsigned_app)
+            sign_ohos_app(
+                ohos_sdk_toolchains_lib_dir() / "hap-sign-tool.jar",
+                OhosAppSigningConfig(**ohos_app_signing_options(signing, properties)),
+                ohos_required_signing_path(signing, "OHOS_PROFILE_FILE", properties),
+                unsigned_app,
+                args.app_output.resolve(),
+            )
     print(f"OpenHarmony HAP: {args.output}", flush=True)
     return 0
 
 
+def package_ohos_app(signed_hap: Path, output: Path) -> None:
+    """Packages the signed HAP and its generated metadata into an AppGallery APP."""
+    output = output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(signed_hap) as hap:
+        pack_info = hap.read("pack.info")
+    packages = json.loads(pack_info)["packages"]
+    if len(packages) != 1:
+        raise RuntimeError("The OHOS app packager requires exactly one entry HAP")
+    module_name = packages[0]["name"]
+    if Path(module_name).name != module_name:
+        raise RuntimeError(f"Invalid OHOS package name: {module_name}")
+    with tempfile.TemporaryDirectory(prefix="operit-ohos-app-") as temporary:
+        directory = Path(temporary)
+        profile = directory / "pack.info"
+        profile.write_bytes(pack_info)
+        canonical_hap = directory / f"{module_name}.hap"
+        shutil.copyfile(signed_hap, canonical_hap)
+        packed_app = directory / "packed.app"
+        run([
+            "java", "-jar", ohos_sdk_toolchains_lib_dir() / "app_packing_tool.jar",
+            "--mode", "app", "--pack-info-path", profile,
+            "--hap-path", canonical_hap, "--out-path", packed_app, "--force", "true",
+        ])
+        # The SDK packer can rewrite the HAP and discard its signing block.
+        # Preserve its validated APP layout while restoring the signed bytes.
+        entry = f"{module_name}.hap"
+        with zipfile.ZipFile(packed_app) as packed, zipfile.ZipFile(output, "w", allowZip64=True) as app:
+            if packed.namelist().count(entry) != 1:
+                raise RuntimeError(f"The APP bundle must contain exactly one entry HAP: {output}")
+            for info in packed.infolist():
+                with (signed_hap.open("rb") if info.filename == entry else packed.open(info)) as source:
+                    with app.open(copy.copy(info), "w", force_zip64=True) as destination:
+                        shutil.copyfileobj(source, destination, length=4 * 1024 * 1024)
+        with signed_hap.open("rb") as source, zipfile.ZipFile(output) as app, app.open(entry) as embedded:
+            if hashlib.file_digest(source, "sha256").digest() != hashlib.file_digest(embedded, "sha256").digest():
+                raise RuntimeError(f"The APP bundle did not preserve the signed HAP: {output}")
+    print(f"HarmonyOS APP: {output}", flush=True)
+
+
 # Builds the unsigned OpenHarmony HAP with Flutter and Hvigor.
-def build_unsigned_ohos_hap(args: argparse.Namespace, env: dict[str, str]) -> None:
-    if OHOS_UNSIGNED_HAP_PATH.exists():
-        OHOS_UNSIGNED_HAP_PATH.unlink()
+def build_unsigned_ohos_hap(args: argparse.Namespace, env: dict[str, str], unsigned_hap: Path) -> None:
+    unsigned_hap.unlink(missing_ok=True)
     command = (
         [
             "build",
             "hap",
-            "--release",
+            "--debug" if args.debug_variant else "--release",
             "--no-pub",
             "--no-codesign",
             "--target-platform",
             args.target_platform.value,
         ]
+        + (["--flavor", OHOS_DEBUG_PRODUCT] if args.debug_variant else [])
         + (["--build-name", args.build_name] if args.build_name else [])
         + (["--build-number", args.build_number] if args.build_number else [])
     )
+    command.extend(flutter_build_options(args))
     run([require_command("fvm"), "flutter", *command], cwd=FLUTTER_APP_DIR, env=env)
-    if not OHOS_UNSIGNED_HAP_PATH.is_file():
-        raise RuntimeError(f"OpenHarmony unsigned HAP was not produced: {OHOS_UNSIGNED_HAP_PATH}")
+    if not unsigned_hap.is_file():
+        raise RuntimeError(f"OpenHarmony unsigned HAP was not produced: {unsigned_hap}")
+    if args.debug_variant:
+        with zipfile.ZipFile(unsigned_hap) as hap:
+            bundle_name = json.loads(hap.read("module.json"))["app"]["bundleName"]
+        if bundle_name != "app.operit.mobile.debug":
+            raise RuntimeError(f"Unexpected OpenHarmony Debug HAP bundle name: {bundle_name}")
 
 
 # Rejects mixed or incomplete native payloads before the HAP can be signed.
-def verify_ohos_hap_native_libraries(target: OhosTargetPlatform) -> None:
+def verify_ohos_hap_native_libraries(target: OhosTargetPlatform, unsigned_hap: Path, mode: str) -> None:
     required = {
-        "libapp.so", "libflutter.so", "libc++_shared.so",
+        "libflutter.so", "libc++_shared.so",
         "liboperit_runtime_ohos.so", OHOS_BRIDGE_LIBRARY_NAME, OHOS_ENGINE_LIBRARY_NAME,
     }
-    with zipfile.ZipFile(OHOS_UNSIGNED_HAP_PATH) as hap:
+    if mode == "release":
+        required.add("libapp.so")
+    with zipfile.ZipFile(unsigned_hap) as hap:
         libraries = [name for name in hap.namelist() if name.startswith("libs/") and name.endswith(".so")]
         for name in libraries:
             parts = name.split("/")
             if len(parts) != 3 or parts[1] != target.abi:
                 raise RuntimeError(f"Unexpected native ABI in {target.value} HAP: {name}")
-            ohos_elf_needed_libraries(hap.read(name), f"{OHOS_UNSIGNED_HAP_PATH}:{name}", target)
+            ohos_elf_needed_libraries(hap.read(name), f"{unsigned_hap}:{name}", target)
         missing = required - {Path(name).name for name in libraries}
         if missing:
             raise RuntimeError(f"Required {target.abi} HAP libraries are missing: {', '.join(sorted(missing))}")
@@ -255,10 +363,10 @@ def ohos_terminal_hnp_payload(path: Path, target: OhosTargetPlatform = OhosTarge
 
 
 # Packages mandatory terminal HNPs with only the executable and libraries used by the host.
-def package_ohos_terminal_hnp(target: OhosTargetPlatform = OhosTargetPlatform.ARM64) -> None:
-    """Validates both terminal packages against the selected ABI before signing."""
+def package_ohos_terminal_hnp(target: OhosTargetPlatform, unsigned_hap: Path, mode: str) -> None:
+    """Validates and packs the terminal packages declared by this application variant."""
     directory = OHOS_PROJECT_DIR / "entry" / "hnp" / target.abi
-    names = ("harmonix-public.hnp", "harmonix-private.hnp")
+    names = ("harmonix-private.hnp",)
     payloads: dict[str, bytes] = {}
     for name in names:
         path = directory / name
@@ -266,18 +374,17 @@ def package_ohos_terminal_hnp(target: OhosTargetPlatform = OhosTargetPlatform.AR
             raise RuntimeError(f"Required OHOS terminal HNP is missing: {path}")
         payloads[name] = ohos_terminal_hnp_payload(path, target)
         print(f"OpenHarmony terminal HNP {name}: {path.stat().st_size} -> {len(payloads[name])} bytes", flush=True)
-    with zipfile.ZipFile(OHOS_UNSIGNED_HAP_PATH, "a") as hap:
+    with zipfile.ZipFile(unsigned_hap, "a") as hap:
+        declared = json.loads(hap.read("module.json"))["module"]["hnpPackages"]
+        if {entry["package"] for entry in declared} != set(names):
+            raise RuntimeError(f"Unexpected OpenHarmony {mode} HNP declarations: {declared}")
+        if any(entry["type"] != "private" for entry in declared):
+            raise RuntimeError("OpenHarmony HNPs must be private to the application")
         for name, payload in payloads.items():
             destination = f"hnp/{target.abi}/{name}"
             if destination in hap.namelist():
                 raise RuntimeError(f"OHOS HNP is already packaged by another build step: {destination}")
             hap.writestr(destination, payload, compress_type=zipfile.ZIP_STORED)
-    with zipfile.ZipFile(OHOS_UNSIGNED_HAP_PATH) as hap:
-        declared = json.loads(hap.read("module.json"))["module"]["hnpPackages"]
-        for entry in declared:
-            destination = f"hnp/{target.abi}/{entry['package']}"
-            if destination not in hap.namelist():
-                raise RuntimeError(f"Declared OHOS terminal runtime was not packaged: {destination}")
 
 
 # Signs the unsigned OpenHarmony HAP with project release signing material.
@@ -316,8 +423,12 @@ def sign_ohos_hap() -> None:
             signed_profile_file,
         ]
     )
-    if OHOS_HAP_PATH.exists():
-        OHOS_HAP_PATH.unlink()
+    sign_ohos_app(sign_tool, signing, signed_profile_file, OHOS_UNSIGNED_HAP_PATH, OHOS_HAP_PATH)
+
+
+def sign_ohos_app(sign_tool: Path, signing: OhosAppSigningConfig, profile: Path, unsigned_hap: Path, signed_hap: Path) -> None:
+    """Signs one HAP with the provision profile for its bundle identity."""
+    signed_hap.unlink(missing_ok=True)
     run_ohos_signing_command(
         [
             "java",
@@ -333,9 +444,9 @@ def sign_ohos_hap() -> None:
             "-appCertFile",
             signing.app_cert_file,
             "-profileFile",
-            signed_profile_file,
+            profile,
             "-inFile",
-            OHOS_UNSIGNED_HAP_PATH,
+            unsigned_hap,
             "-signAlg",
             "SHA256withECDSA",
             "-keystoreFile",
@@ -343,7 +454,7 @@ def sign_ohos_hap() -> None:
             "-keystorePwd",
             signing.app_store_password,
             "-outFile",
-            OHOS_HAP_PATH,
+            signed_hap,
             "-compatibleVersion",
             ohos_project_api_version(),
             "-signCode",
@@ -375,38 +486,46 @@ def mask_ohos_signing_command(command: list[str | Path]) -> list[str]:
 
 # Reads the project OpenHarmony release signing configuration.
 def ohos_release_signing_config() -> OhosSigningConfig:
-    if not OHOS_RELEASE_SIGNING_PROPERTIES.is_file():
-        raise RuntimeError(f"OpenHarmony release signing properties not found: {OHOS_RELEASE_SIGNING_PROPERTIES}")
-    signing = read_properties(OHOS_RELEASE_SIGNING_PROPERTIES)
+    properties = OHOS_RELEASE_SIGNING_PROPERTIES
+    if not properties.is_file():
+        raise RuntimeError(f"OpenHarmony release signing properties not found: {properties}")
+    signing = read_properties(properties)
     return OhosSigningConfig(
-        app_store_file=ohos_required_signing_path(signing, "OHOS_APP_STORE_FILE"),
-        app_store_password=ohos_required_signing_value(signing, "OHOS_APP_STORE_PASSWORD"),
-        app_key_alias=ohos_required_signing_value(signing, "OHOS_APP_KEY_ALIAS"),
-        app_key_password=ohos_required_signing_value(signing, "OHOS_APP_KEY_PASSWORD"),
-        app_cert_file=ohos_required_signing_path(signing, "OHOS_APP_CERT_FILE"),
-        profile_store_file=ohos_required_signing_path(signing, "OHOS_PROFILE_STORE_FILE"),
-        profile_store_password=ohos_required_signing_value(signing, "OHOS_PROFILE_STORE_PASSWORD"),
-        profile_key_alias=ohos_required_signing_value(signing, "OHOS_PROFILE_KEY_ALIAS"),
-        profile_key_password=ohos_required_signing_value(signing, "OHOS_PROFILE_KEY_PASSWORD"),
-        profile_cert_file=ohos_required_signing_path(signing, "OHOS_PROFILE_CERT_FILE"),
+        **ohos_app_signing_options(signing, properties),
+        profile_store_file=ohos_required_signing_path(signing, "OHOS_PROFILE_STORE_FILE", properties),
+        profile_store_password=ohos_required_signing_value(signing, "OHOS_PROFILE_STORE_PASSWORD", properties),
+        profile_key_alias=ohos_required_signing_value(signing, "OHOS_PROFILE_KEY_ALIAS", properties),
+        profile_key_password=ohos_required_signing_value(signing, "OHOS_PROFILE_KEY_PASSWORD", properties),
+        profile_cert_file=ohos_required_signing_path(signing, "OHOS_PROFILE_CERT_FILE", properties),
+    )
+
+
+def ohos_app_signing_options(signing: dict[str, str], properties: Path) -> dict:
+    """Reads the application signer shared by developer and distribution profiles."""
+    return dict(
+        app_store_file=ohos_required_signing_path(signing, "OHOS_APP_STORE_FILE", properties),
+        app_store_password=ohos_required_signing_value(signing, "OHOS_APP_STORE_PASSWORD", properties),
+        app_key_alias=ohos_required_signing_value(signing, "OHOS_APP_KEY_ALIAS", properties),
+        app_key_password=ohos_required_signing_value(signing, "OHOS_APP_KEY_PASSWORD", properties),
+        app_cert_file=ohos_required_signing_path(signing, "OHOS_APP_CERT_FILE", properties),
     )
 
 
 # Reads one required OpenHarmony signing property.
-def ohos_required_signing_value(signing: dict[str, str], key: str) -> str:
+def ohos_required_signing_value(signing: dict[str, str], key: str, properties: Path) -> str:
     value = signing.get(key)
     if not value:
-        raise RuntimeError(f"OpenHarmony release signing property missing from {OHOS_RELEASE_SIGNING_PROPERTIES}: {key}")
+        raise RuntimeError(f"OpenHarmony signing property missing from {properties}: {key}")
     return value
 
 
 # Reads one required OpenHarmony signing path and verifies that it exists.
-def ohos_required_signing_path(signing: dict[str, str], key: str) -> Path:
-    path = Path(ohos_required_signing_value(signing, key))
+def ohos_required_signing_path(signing: dict[str, str], key: str, properties: Path) -> Path:
+    path = Path(ohos_required_signing_value(signing, key, properties))
     if not path.is_absolute():
-        path = OHOS_RELEASE_SIGNING_PROPERTIES.parent / path
+        path = properties.parent / path
     if not path.is_file():
-        raise RuntimeError(f"OpenHarmony release signing file missing for {key}: {path}")
+        raise RuntimeError(f"OpenHarmony signing file missing for {key}: {path}")
     return path
 
 
@@ -444,37 +563,37 @@ def ohos_bundle_name() -> str:
 
 
 # Prepares Flutter HAR files and OHOS package links consumed by Hvigor.
-def prepare_ohos_package_dependencies(target: OhosTargetPlatform = OhosTargetPlatform.ARM64) -> None:
-    copy_ohos_flutter_hars(target)
-    clear_ohos_flutter_embedding_package_cache()
+def prepare_ohos_package_dependencies(target: OhosTargetPlatform, mode: str) -> None:
+    copy_ohos_flutter_hars(target, mode)
+    clear_ohos_flutter_embedding_package_cache(mode)
     plugin_names = stage_ohos_flutter_plugins()
-    write_ohos_package_dependencies(plugin_names)
+    write_ohos_package_dependencies(plugin_names, mode)
 
 
-# Stages both engine ABIs while selecting one shared embedding for this release build.
-def copy_ohos_flutter_hars(target: OhosTargetPlatform = OhosTargetPlatform.ARM64) -> None:
-    engine_dir = (
+# Stages both engine ABIs while selecting one shared embedding for this build mode.
+def copy_ohos_flutter_hars(target: OhosTargetPlatform, mode: str) -> None:
+    engine_root = (
         Path(flutter_command()).parent.parent
         / "bin"
         / "cache"
         / "artifacts"
         / "engine"
-        / f"{target.value}-release"
     )
+    directory_suffix = {"debug": "", "release": "-release"}[mode]
+    embedding = f"flutter_embedding_{mode}.har"
     OHOS_HAR_DIR.mkdir(parents=True, exist_ok=True)
-    copy_required_file(engine_dir / "flutter_embedding_release.har", OHOS_HAR_DIR / "flutter_embedding_release.har")
-    engine_root = engine_dir.parent
+    copy_required_file(engine_root / f"{target.value}{directory_suffix}" / embedding, OHOS_HAR_DIR / embedding)
     for platform in OhosTargetPlatform:
         copy_required_file(
-            engine_root / f"{platform.value}-release" / platform.native_har,
-            OHOS_HAR_DIR / platform.native_har,
+            engine_root / f"{platform.value}{directory_suffix}" / platform.native_har(mode),
+            OHOS_HAR_DIR / platform.native_har(mode),
         )
-    patch_ohos_flutter_embedding_har(OHOS_HAR_DIR / "flutter_embedding_release.har")
+    patch_ohos_flutter_embedding_har(OHOS_HAR_DIR / embedding)
 
 
 # Clears the unpacked Flutter embedding package so ohpm expands the patched HAR.
-def clear_ohos_flutter_embedding_package_cache() -> None:
-    package_cache = OHOS_PROJECT_DIR / "oh_modules" / ".ohpm" / "@ohos+flutter_ohos@file+har+flutter_embedding_release.har"
+def clear_ohos_flutter_embedding_package_cache(mode: str) -> None:
+    package_cache = OHOS_PROJECT_DIR / "oh_modules" / ".ohpm" / f"@ohos+flutter_ohos@file+har+flutter_embedding_{mode}.har"
     package_link = OHOS_PROJECT_DIR / "oh_modules" / "@ohos" / "flutter_ohos"
     if package_link.exists() or package_link.is_symlink():
         attributes = package_link.lstat().st_file_attributes
@@ -575,9 +694,7 @@ def stage_ohos_flutter_plugins() -> list[str]:
         name = plugin["name"]
         source = Path(plugin["path"])
         destination = OHOS_STAGED_PLUGINS_DIR / name
-        if destination.exists():
-            shutil.rmtree(destination)
-        shutil.copytree(source, destination)
+        shutil.copytree(source, destination, dirs_exist_ok=True)
         patch_staged_ohos_plugin_hvigorfile(destination / "ohos")
         patch_staged_ohos_plugin_package(destination / "ohos")
         plugin_names.append(name)
@@ -635,41 +752,43 @@ def patch_staged_ohos_plugin_package(plugin_dir: Path) -> None:
 
 
 # Writes OHOS package dependencies and overrides for Flutter and staged plugins.
-def write_ohos_package_dependencies(plugin_names: list[str]) -> None:
+def write_ohos_package_dependencies(plugin_names: list[str], mode: str) -> None:
     root_config = read_json_package(OHOS_ROOT_PACKAGE)
     root_dependencies = clean_generated_ohos_dependencies(root_config.get("dependencies", {}), "./")
+    staged_plugins = OHOS_STAGED_PLUGINS_DIR.name
     root_dependencies.update(
         {
-            "@ohos/flutter_ohos": "file:./har/flutter_embedding_release.har",
-            **{platform.native_package: f"file:./har/{platform.native_har}" for platform in OhosTargetPlatform},
+            "@ohos/flutter_ohos": f"file:./har/flutter_embedding_{mode}.har",
+            **{platform.native_package: f"file:./har/{platform.native_har(mode)}" for platform in OhosTargetPlatform},
         }
     )
     for name in plugin_names:
-        root_dependencies[name] = f"file:./.flutter_ohos_plugins/{name}/ohos"
+        root_dependencies[name] = f"file:./{staged_plugins}/{name}/ohos"
     root_config["dependencies"] = root_dependencies
 
     root_overrides = clean_generated_ohos_dependencies(root_config.get("overrides", {}), "./")
     root_overrides.update(
         {
-            "@ohos/flutter_ohos": "file:./har/flutter_embedding_release.har",
-            **{platform.native_package: f"file:./har/{platform.native_har}" for platform in OhosTargetPlatform},
+            "@ohos/flutter_ohos": f"file:./har/flutter_embedding_{mode}.har",
+            **{platform.native_package: f"file:./har/{platform.native_har(mode)}" for platform in OhosTargetPlatform},
         }
     )
     for name in plugin_names:
-        root_overrides[name] = f"file:./.flutter_ohos_plugins/{name}/ohos"
+        root_overrides[name] = f"file:./{staged_plugins}/{name}/ohos"
     root_config["overrides"] = root_overrides
     write_json_package(OHOS_ROOT_PACKAGE, root_config)
 
     entry_config = read_json_package(OHOS_ENTRY_PACKAGE)
     entry_dependencies = clean_generated_ohos_dependencies(entry_config.get("dependencies", {}), "../")
+    staged_plugins = OHOS_STAGED_PLUGINS_DIR.name
     entry_dependencies.update(
         {
-            "@ohos/flutter_ohos": "file:../har/flutter_embedding_release.har",
-            **{platform.native_package: f"file:../har/{platform.native_har}" for platform in OhosTargetPlatform},
+            "@ohos/flutter_ohos": f"file:../har/flutter_embedding_{mode}.har",
+            **{platform.native_package: f"file:../har/{platform.native_har(mode)}" for platform in OhosTargetPlatform},
         }
     )
     for name in plugin_names:
-        entry_dependencies[name] = f"file:../.flutter_ohos_plugins/{name}/ohos"
+        entry_dependencies[name] = f"file:../{staged_plugins}/{name}/ohos"
     entry_config["dependencies"] = entry_dependencies
     write_json_package(OHOS_ENTRY_PACKAGE, entry_config)
 
@@ -677,10 +796,11 @@ def write_ohos_package_dependencies(plugin_names: list[str]) -> None:
 # Removes generated Flutter OHOS package links before writing the current plugin graph.
 def clean_generated_ohos_dependencies(dependencies: dict, relative_prefix: str) -> dict:
     generated_values = {
-        f"file:{relative_prefix}har/flutter_embedding_release.har",
-        *(f"file:{relative_prefix}har/{target.native_har}" for target in OhosTargetPlatform),
+        f"file:{relative_prefix}har/{name}"
+        for mode in ("debug", "release")
+        for name in (f"flutter_embedding_{mode}.har", *(target.native_har(mode) for target in OhosTargetPlatform))
     }
-    generated_plugin_prefix = f"file:{relative_prefix}.flutter_ohos_plugins/"
+    generated_plugin_prefix = f"file:{relative_prefix}{OHOS_STAGED_PLUGINS_DIR.name}/"
     return {
         key: value
         for key, value in dependencies.items()
@@ -731,6 +851,8 @@ def ohos_hvigor_env() -> dict[str, str]:
 
 # Builds and stages the Rust OpenHarmony runtime bridge.
 def build_ohos_rust_bridge(target: OhosTargetPlatform = OhosTargetPlatform.ARM64) -> None:
+    from prepare_ohos_v8 import prepare as prepare_ohos_v8
+
     sdk_dir = ohos_sdk_dir()
     sdk_version = select_ohos_sdk_version(sdk_dir, target)
     native_dir = sdk_dir / sdk_version / "native"
@@ -742,13 +864,28 @@ def build_ohos_rust_bridge(target: OhosTargetPlatform = OhosTargetPlatform.ARM64
     libclang_dir = ensure_bindgen_libclang()
     clang_resource_dir = ohos_clang_resource_dir(native_dir)
     compiler_runtime = clang_resource_dir / "lib" / target.clang_target / "libclang_rt.builtins.a"
-    required_paths = [native_dir, sysroot, clang, llvm_ar, libclang_dir, clang_resource_dir, compiler_runtime]
+    cxx_runtime_dir = native_dir / "llvm" / "lib" / target.clang_target
+    # The SDK's libc++.a/libc++.so are linker scripts, not archives.  Pass the
+    # runtime through the normal -L/-l interface so lld expands those scripts
+    # and selects the SDK's C++ ABI and unwind libraries in the right order.
+    cxx_runtime = [
+        cxx_runtime_dir / "libc++_static.a",
+        cxx_runtime_dir / "libc++abi.a",
+        cxx_runtime_dir / "libunwind.a",
+    ]
+    required_paths = [native_dir, sysroot, clang, llvm_ar, libclang_dir, clang_resource_dir, compiler_runtime, *cxx_runtime]
     missing = [path for path in required_paths if not path.exists()]
     if missing:
         raise RuntimeError("OpenHarmony native SDK is incomplete: " + ", ".join(str(path) for path in missing))
     verify_ohos_rust_link_libraries(sysroot, target)
 
     env = os.environ.copy()
+    env["OPERIT_OHOS_V8_BUILD"] = str(
+        prepare_ohos_v8(
+            target.artifact_arch,
+            from_source=os.environ.get("OPERIT_OHOS_V8_FROM_SOURCE") == "1",
+        )
+    )
     sysroot_arg = sysroot.as_posix()
     clang_resource_arg = clang_resource_dir.as_posix()
     bindgen_args = (
@@ -791,6 +928,14 @@ def build_ohos_rust_bridge(target: OhosTargetPlatform = OhosTargetPlatform.ARM64
             "--",
             "-C",
             f"link-arg={compiler_runtime}",
+            "-C",
+            f"link-arg=-L{cxx_runtime_dir}",
+            "-C",
+            "link-arg=-lc++",
+            "-C",
+            "link-arg=-lc++abi",
+            "-C",
+            "link-arg=-lunwind",
             "-C",
             f"link-arg=--ld-path={linker}",
             "-C",

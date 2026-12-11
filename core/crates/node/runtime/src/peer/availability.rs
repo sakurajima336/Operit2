@@ -18,6 +18,30 @@ pub(super) struct AvailabilityWorker {
 }
 
 impl HostRuntimePeerService {
+    /// Reuses a known protocol rejection without opening another transport connection.
+    pub(super) fn requirePeerProtocolAllowed(&self, node: &str) -> Result<(), CoreLinkError> {
+        match self.state.protocolFailures.lock().unwrap_or_else(|p| p.into_inner()).get(node) {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Retains only outbound negotiation failures; live authenticated channels remain authoritative.
+    pub(super) fn recordPeerProtocolFailure(&self, node: &str, failure: &CoreLinkError) {
+        if !crate::PeerProtocol::PeerProtocol::rejectsConnection(failure) { return; }
+        let mut failures = self.state.protocolFailures.lock().unwrap_or_else(|p| p.into_inner());
+        if self.hasLiveChannel(node) { return; }
+        failures.insert(node.to_owned(), failure.clone());
+        drop(failures);
+        self.changed();
+    }
+
+    /// Allows a new negotiation after an explicit retry or a successful incoming handshake.
+    pub(super) fn clearPeerProtocolFailure(&self, node: &str) {
+        let removed = self.state.protocolFailures.lock().unwrap_or_else(|p| p.into_inner()).remove(node);
+        if removed.is_some() { self.changed(); }
+    }
+
     /// Rejects transport use forbidden by the current shared Space policy.
     pub(super) fn requirePeerConnectionAllowed(&self, node: &str) -> Result<(), CoreLinkError> {
         let storage = self.state.host.runtimeStorageHost.clone()
@@ -47,7 +71,8 @@ impl HostRuntimePeerService {
             // The subscription shares the Host browser with manual scans and lives only as long as this worker.
             let mut discovery = state.upgrade().and_then(|state| HostRuntimePeerService { state }.subscribeDiscovery());
             let mut pending = FuturesUnordered::<LocalBoxFuture<'static, (String, Result<(), CoreLinkError>)>>::new();
-            let mut discoveryRefresh = FuturesUnordered::<LocalBoxFuture<'static, Result<discovery::DiscoveryRefresh, CoreLinkError>>>::new();
+            let mut discoveryRefresh = FuturesUnordered::<LocalBoxFuture<'static, discovery::DiscoveryRefresh>>::new();
+            let mut topology = FuturesUnordered::<LocalBoxFuture<'static, Result<(), CoreLinkError>>>::new();
             let mut nextDiscoveryRefresh = 0;
             let mut connecting = BTreeSet::new();
             let mut policyRevokedUntil = BTreeMap::<String, u64>::new();
@@ -59,16 +84,21 @@ impl HostRuntimePeerService {
                     _ = &mut stopped => break,
                     result = discoveryRefresh.next(), if !discoveryRefresh.is_empty() => {
                         let failure = match result {
-                            Some(Ok(refresh)) => {
+                            Some(refresh) => {
                                 if let Some(subscription) = refresh.subscription { discovery = Some(subscription); }
                                 refresh.scan.err()
                             }
-                            Some(Err(failure)) => Some(failure),
                             None => None,
                         };
                         if let Some(failure) = failure {
                             operit_util::AppLogger::AppLogger::w("RuntimePeerService", &format!(
-                                "Background LAN discovery refresh failed: {failure}"));
+                                "Background device discovery refresh failed: {failure}"));
+                        }
+                    }
+                    Some(result) = topology.next(), if !topology.is_empty() => {
+                        if let Err(failure) = result {
+                            operit_util::AppLogger::AppLogger::v_with_level("RuntimePeerService", &format!(
+                                "Connection topology exchange failed: {failure}"), operit_util::AppLogger::VERBOSE_LEVEL_3);
                         }
                     }
                     result = pending.next(), if !pending.is_empty() => {
@@ -89,6 +119,15 @@ impl HostRuntimePeerService {
                         tick = tasks.waitForHostRuntimeDelay(DISCOVERY_INTERVAL_MS);
                         let Some(state) = state.upgrade() else { break; };
                         let service = HostRuntimePeerService { state };
+                        match service.publishConnectionTopology() {
+                            Ok(true) if topology.is_empty() => {
+                                let publisher = service.clone();
+                                topology.push(Box::pin(async move { publisher.synchronizeConnectionTopology().await }));
+                            },
+                            Ok(_) => {},
+                            Err(failure) => { operit_util::AppLogger::AppLogger::w("RuntimePeerService", &format!(
+                                "Connection topology publication failed: {failure}")); },
+                        }
                         let peers = match service.pairedPeers() {
                             Ok(peers) => peers,
                             Err(error) => {
@@ -103,7 +142,7 @@ impl HostRuntimePeerService {
                         peers.sort_by(|left, right| left.nodeId.cmp(&right.nodeId));
                         let split = peers.partition_point(|peer| lastPeer.as_ref().is_some_and(|last| &peer.nodeId <= last));
                         peers.rotate_left(split);
-                        let mut needsDiscovery = false;
+                        let mut needsDiscovery = service.needsRemoteDiscoveryRefresh();
                         for peer in peers {
                             if policyRevokedUntil.contains_key(&peer.nodeId) { continue; }
                             if service.requirePeerConnectionAllowed(&peer.nodeId).is_err() {
@@ -111,8 +150,9 @@ impl HostRuntimePeerService {
                                 continue;
                             }
                             if !peer.outbound || service.hasLiveChannel(&peer.nodeId) { continue; }
+                            if service.requirePeerProtocolAllowed(&peer.nodeId).is_err() { continue; }
                             if service.outbound(&peer.nodeId).ok().and_then(|record| parseTransport(&record.transport).ok())
-                                .is_some_and(isNetworkTransport) { needsDiscovery = true; }
+                                .is_some_and(isDiscoverableTransport) { needsDiscovery = true; }
                             if connecting.contains(&peer.nodeId) { continue; }
                             if connecting.len() >= MAX_CONNECTING_PEERS.min(service.state.limits.concurrentProbes) { continue; }
                             let node = peer.nodeId;
@@ -127,14 +167,28 @@ impl HostRuntimePeerService {
                                 (node, result)
                             }));
                         }
+                        let capacity = MAX_CONNECTING_PEERS.min(service.state.limits.concurrentProbes).saturating_sub(connecting.len());
+                        match service.spaceDialCandidates(capacity).await {
+                            Ok(candidates) => for node in candidates {
+                                if !connecting.insert(node.clone()) { continue; }
+                                let mesh = service.clone();
+                                pending.push(Box::pin(async move {
+                                    let result = crate::fault_isolation::link(
+                                        &format!("connect Space member={node}"), mesh.connectSpacePeer(&node)).await;
+                                    (node, result)
+                                }));
+                            },
+                            Err(failure) => { operit_util::AppLogger::AppLogger::w("RuntimePeerService", &format!(
+                                "Space topology maintenance failed: {failure}")); },
+                        }
                         // Manual direct-link scans already restart this same browser. Do that
                         // automatically for offline network pairings, with one bounded scan for all peers.
-                        if needsDiscovery && service.state.host.serviceDiscoveryHost.is_some()
+                        if needsDiscovery && (service.state.host.serviceDiscoveryHost.is_some() || service.needsRemoteDiscoveryRefresh())
                             && discoveryRefresh.is_empty() && now >= nextDiscoveryRefresh {
                             nextDiscoveryRefresh = now.saturating_add(DISCOVERY_REFRESH_INTERVAL_MS);
                             let retrySubscription = discovery.is_none();
                             discoveryRefresh.push(Box::pin(async move {
-                                service.refreshReconnectionDiscovery(retrySubscription).await
+                                service.refreshDiscovery(3_000, retrySubscription).await
                             }));
                         }
                     }

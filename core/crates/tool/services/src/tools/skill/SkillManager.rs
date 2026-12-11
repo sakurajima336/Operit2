@@ -1,5 +1,5 @@
 use operit_vfs::VisualFileSystem::VisualFileSystem;
-use operit_store::ExtensionStore::ExtensionStore;
+use operit_store::ExtensionStore::{ExtensionStore, SKILL_IMPORT_TEMP_PREFIX};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ const QUICK_PLUGIN_CREATOR_SKILL_NAME: &str = "PackageBuilder";
 pub struct SkillManager {
     paths: RuntimeStorePaths,
     filesystem: Arc<VisualFileSystem>,
+    storageHost: Arc<dyn operit_host_api::RuntimeStorageHost>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,17 +28,30 @@ pub struct BundledExternalSkillCandidate {
 }
 
 impl SkillManager {
+    /// Opens the skill extension store through this manager's own runtime storage host.
+    fn extensionStore(&self) -> ExtensionStore {
+        ExtensionStore::new(self.storageHost.clone())
+    }
+
     /// Creates a skill manager using the default runtime store paths.
     #[allow(non_snake_case)]
-    pub fn fromDefaultPaths(filesystem: Arc<VisualFileSystem>) -> Self {
-        Self::new(RuntimeStorePaths::default(), filesystem)
+    pub fn fromDefaultPaths(
+        filesystem: Arc<VisualFileSystem>,
+        storageHost: Arc<dyn operit_host_api::RuntimeStorageHost>,
+    ) -> Self {
+        Self::new(RuntimeStorePaths::default(), filesystem, storageHost)
     }
 
     /// Creates a skill manager rooted at explicit runtime store paths.
-    pub fn new(paths: RuntimeStorePaths, filesystem: Arc<VisualFileSystem>) -> Self {
+    pub fn new(
+        paths: RuntimeStorePaths,
+        filesystem: Arc<VisualFileSystem>,
+        storageHost: Arc<dyn operit_host_api::RuntimeStorageHost>,
+    ) -> Self {
         Self {
             paths,
             filesystem,
+            storageHost,
         }
     }
 
@@ -48,184 +62,107 @@ impl SkillManager {
         skillsDir.to_string_lossy().replace('\\', "/")
     }
 
-    /// Scans both locations using the same skill parser and rejects conflicting names explicitly.
+    /// Loads effective installations through the same source selection used by plugins.
     #[allow(non_snake_case)]
-    pub fn refreshAvailableSkills(
-        &self,
-    ) -> (BTreeMap<String, SkillPackage>, BTreeMap<String, String>) {
-        let mut skills = BTreeMap::new();
+    pub fn refreshAvailableSkills(&self) -> (BTreeMap<String, SkillPackage>, BTreeMap<String, String>) {
+        let mut skills = BTreeMap::<String, SkillPackage>::new();
         let mut errors = BTreeMap::new();
-        let mut conflicts = BTreeSet::new();
-        for scope in ["device", "space"] {
-            let root =
-                ExtensionStore::root("skill", scope).expect("Skill scope constants are valid");
-            let directory = self.paths.runtime_storage_path(&root);
-            let (scanned, scanErrors) = self.scanSkillsDirectory(directory);
-            errors.extend(scanErrors);
-            for (name, skill) in scanned {
-                if skills.contains_key(&name) || conflicts.contains(&name) {
-                    skills.remove(&name);
-                    conflicts.insert(name.clone());
-                    errors.insert(
-                        name.clone(),
-                        format!("Skill ownership conflict: {name} exists in both locations"),
-                    );
-                    continue;
-                }
-                let registration = (|| -> Result<(), String> {
-                    let source = skill
-                        .directory
-                        .file_name()
-                        .ok_or("Skill directory has no name")?
-                        .to_string_lossy();
-                    if scope == "device" {
-                        ExtensionStore::default().registerDevice(
-                            "skill",
-                            &name,
-                            &source,
-                            serde_json::json!({"visible": true}),
-                        )?;
-                    }
-                    let record = ExtensionStore::default().record("skill", &name)?;
-                    if record.scope != scope || record.sourceName != source {
-                        return Err(
-                            "Skill content does not match its registered location".to_string()
-                        );
-                    }
-                    Ok(())
-                })();
-                match registration {
-                    Ok(()) => {
-                        skills.insert(name, skill);
-                    }
-                    Err(error) => {
-                        errors.insert(name, error);
+        let store = self.extensionStore();
+        let scanned = (|| -> Result<(), String> {
+            store.recoverFailedSkillImports()?;
+            let selection = store.selection("skill")?;
+            let owners = selection
+                .records
+                .iter()
+                .map(|record| (record.id.as_str(), record))
+                .collect::<BTreeMap<_, _>>();
+            for scope in operit_store::ExtensionStore::EXTENSION_LOAD_SCOPES {
+                let directory = self.paths.runtime_storage_path(&ExtensionStore::root("skill", scope)?);
+                let path = hostPath(&directory);
+                self.filesystem.makeDirectory(&path, true)?;
+                let acceptsSource = selection.sourceFilter(scope);
+                for child in self
+                    .filesystem
+                    .listFiles(&path)?
+                    .into_iter()
+                    .filter(|child| {
+                        child.isDirectory
+                            && !child.name.starts_with(SKILL_IMPORT_TEMP_PREFIX)
+                            && acceptsSource(&child.name)
+                    })
+                {
+                    let parsed = (|| -> Result<Option<SkillPackage>, String> {
+                        let skill = self.readSkillDirectory(&directory.join(&child.name))?;
+                        if let Some(owner) = owners.get(skill.name.as_str()) {
+                            if owner.scope != scope {
+                                return Ok(None);
+                            }
+                            if owner.sourceName != child.name {
+                                return Err("Skill content does not match its registered location".into());
+                            }
+                        } else {
+                            store.registerDevice(
+                                "skill",
+                                &skill.name,
+                                &child.name,
+                                serde_json::json!({"visible": true}),
+                            )?;
+                        }
+                        if let Some(existing) = skills.get(&skill.name) {
+                            return Err(format!(
+                                "Duplicate scanned skill name: {} already loaded from {}",
+                                skill.name,
+                                existing.directory.display()
+                            ));
+                        }
+                        Ok(Some(skill))
+                    })();
+                    match parsed {
+                        Ok(Some(skill)) => {
+                            skills.insert(skill.name.clone(), skill);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            errors.insert(child.name, error);
+                        }
                     }
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = scanned {
+            errors.insert("skills".into(), error);
         }
         (skills, errors)
     }
 
-    /// Scans the skills directory and returns loaded packages plus load errors.
-    #[allow(non_snake_case)]
-    fn scanSkillsDirectory(
-        &self,
-        skillsDir: PathBuf,
-    ) -> (BTreeMap<String, SkillPackage>, BTreeMap<String, String>) {
-        let mut availableSkills = BTreeMap::new();
-        let mut skillLoadErrors = BTreeMap::new();
-        // Files and the installation descriptor can arrive in different sync batches.
-        // Only published shared installations are visible; leftover empty directories are not skills.
-        let sharedSources = if skillsDir == self.paths.runtime_storage_path(
-            &ExtensionStore::root("skill", "space").expect("valid skill scope"),
-        ) {
-            match ExtensionStore::default().records("skill") {
-                Ok(records) => Some(records.into_iter().filter(|record| record.scope == "space")
-                    .map(|record| record.sourceName).collect::<BTreeSet<_>>()),
-                Err(error) => { skillLoadErrors.insert("skills".to_string(), error); return (availableSkills, skillLoadErrors); }
-            }
-        } else { None };
-        let skillsPath = hostPath(&skillsDir);
-
-        if let Err(error) = self.filesystem.makeDirectory(&skillsPath, true) {
-            skillLoadErrors.insert(
-                "skills".to_string(),
-                format!("Cannot access skills directory: {}", error),
-            );
-            return (availableSkills, skillLoadErrors);
+    /// Reads one skill directory without registering or executing its contents.
+    fn readSkillDirectory(&self, directory: &Path) -> Result<SkillPackage, String> {
+        let mut skillFile = directory.join("SKILL.md");
+        let primary = self.filesystem.fileExists(&hostPath(&skillFile))?;
+        if !primary.exists || primary.isDirectory {
+            skillFile = directory.join("skill.md");
         }
-
-        let children = match self.filesystem.listFiles(&skillsPath) {
-            Ok(children) => children,
-            Err(error) => {
-                skillLoadErrors.insert(
-                    "skills".to_string(),
-                    format!("Cannot read skills directory: {}", error),
-                );
-                return (availableSkills, skillLoadErrors);
-            }
+        let info = self.filesystem.fileExists(&hostPath(&skillFile))?;
+        if !info.exists || info.isDirectory {
+            return Err(format!("Missing SKILL.md in {}", directory.display()));
+        }
+        let (name, description) = parseSkillMetadata(self.filesystem.as_ref(), &skillFile)?;
+        let name = if name.trim().is_empty() {
+            directory
+                .file_name()
+                .ok_or("Skill directory has no name")?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            name
         };
-
-        for child in children {
-            if !child.isDirectory {
-                continue;
-            }
-            let childName = child.name;
-            if sharedSources.as_ref().is_some_and(|sources| !sources.contains(&childName)) { continue; }
-            let childPath = skillsDir.join(&childName);
-            let primarySkillFile = childPath.join("SKILL.md");
-            let lowerSkillFile = childPath.join("skill.md");
-            let primaryInfo = match self.filesystem.fileExists(&hostPath(&primarySkillFile)) {
-                Ok(info) => info,
-                Err(error) => {
-                    skillLoadErrors.insert(childName.clone(), error.to_string());
-                    continue;
-                }
-            };
-            let skillFile = if primaryInfo.exists && !primaryInfo.isDirectory {
-                primarySkillFile
-            } else {
-                lowerSkillFile
-            };
-
-            let skillInfo = match self.filesystem.fileExists(&hostPath(&skillFile)) {
-                Ok(info) => info,
-                Err(error) => {
-                    skillLoadErrors.insert(childName.clone(), error.to_string());
-                    continue;
-                }
-            };
-            if !skillInfo.exists || skillInfo.isDirectory {
-                skillLoadErrors.insert(
-                    childName.clone(),
-                    format!("Missing SKILL.md in {}", childPath.to_string_lossy()),
-                );
-                continue;
-            }
-
-            match parseSkillMetadata(self.filesystem.as_ref(), &skillFile) {
-                Ok((name, description)) => {
-                    let skillName = if name.trim().is_empty() {
-                        childName.clone()
-                    } else {
-                        name
-                    };
-                    if availableSkills.contains_key(&skillName) {
-                        let existingDirName = match availableSkills.get(&skillName) {
-                            Some(skill) => match skill.directory.file_name() {
-                                Some(name) => name.to_string_lossy().replace('\\', "/"),
-                                None => skillName.clone(),
-                            },
-                            None => skillName.clone(),
-                        };
-                        skillLoadErrors.insert(
-                            childName.clone(),
-                            format!(
-                                "Duplicate scanned skill name: {} already loaded from {}",
-                                skillName, existingDirName
-                            ),
-                        );
-                        continue;
-                    }
-
-                    availableSkills.insert(
-                        skillName.clone(),
-                        SkillPackage {
-                            name: skillName,
-                            description,
-                            directory: childPath,
-                            skillFile,
-                        },
-                    );
-                }
-                Err(error) => {
-                    skillLoadErrors.insert(childName, format!("Failed to scan skill: {}", error));
-                }
-            }
-        }
-
-        (availableSkills, skillLoadErrors)
+        Ok(SkillPackage {
+            name,
+            description,
+            directory: directory.into(),
+            skillFile,
+        })
     }
 
     /// Reads the optional display label while preserving the skill's stable identity.
@@ -381,7 +318,7 @@ impl SkillManager {
             return Err(error.clone());
         }
         let existing = installed.get(skillName);
-        let store = ExtensionStore::default();
+        let store = self.extensionStore();
         let record = existing
             .map(|_| store.record("skill", skillName))
             .transpose()?;
@@ -467,7 +404,7 @@ impl SkillManager {
             .is_some_and(|record| record.scope == "space")
         {
             operit_store::RuntimeFileSyncStore::RuntimeFileSyncStore::new(
-                operit_store::RuntimeStorageHost::defaultRuntimeStorageHost(),
+                self.storageHost.clone(),
                 operit_util::RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH,
             )
             .trackChanges(&[self.paths.runtime_storage_key(&skillRoot)?], install)
@@ -544,13 +481,13 @@ impl SkillManager {
 
     /// Deletes one installed skill directory.
     #[allow(non_snake_case)]
-    pub fn deleteSkill(&self, skillName: &str) -> bool {
+    pub fn deleteSkill(&self, skillName: &str, sqlite: Arc<dyn operit_host_api::RuntimeSqliteHost>) -> bool {
         let skills = self.getAvailableSkills();
         let Some(skill) = skills.get(skillName) else {
             return false;
         };
-        ExtensionStore::default()
-            .delete("skill", &skill.name)
+        self.extensionStore()
+            .delete("skill", &skill.name, sqlite)
             .is_ok()
     }
 
@@ -568,7 +505,11 @@ impl SkillManager {
             return format!("Cannot access skills directory: {}", error);
         }
 
-        let tmpDir = skillsRoot.join(format!(".import_tmp_{}", currentTimeMillis()));
+        // Keep incomplete packages outside the installed skills tree, even during catalog refreshes.
+        let Some(stagingRoot) = skillsRoot.parent() else {
+            return "Invalid skills directory".to_string();
+        };
+        let tmpDir = stagingRoot.join(format!("{SKILL_IMPORT_TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
         if let Err(error) = self.filesystem.makeDirectory(&hostPath(&tmpDir), true) {
             return format!(
                 "Failed to create temporary import directory {}: {}",
@@ -632,7 +573,12 @@ impl SkillManager {
             };
         }
 
-        let installedNames = self.getAvailableSkills().into_keys().collect::<BTreeSet<_>>();
+        let mut installedNames = self.getAvailableSkills().into_keys().collect::<BTreeSet<_>>();
+        // A registered but unloadable installation still owns its identity.
+        match self.extensionStore().activeRecords("skill") {
+            Ok(records) => installedNames.extend(records.into_iter().map(|record| record.id)),
+            Err(error) => return format!("Failed to import skill: {error}"),
+        }
         let mut imported = Vec::new();
         let mut failed = Vec::new();
         let singleSkill = skillMdCandidates.len() == 1;
@@ -709,7 +655,10 @@ impl SkillManager {
                 "Skill already exists in an installation location: {finalDirName}"
             ));
         }
-        if finalDirName.contains(['/', '\\']) || Path::new(&finalDirName).components().count() != 1 {
+        if finalDirName.starts_with(SKILL_IMPORT_TEMP_PREFIX)
+            || finalDirName.contains(['/', '\\'])
+            || Path::new(&finalDirName).components().count() != 1
+        {
             return Err(format!("Invalid skill name: {finalDirName}"));
         }
         let finalDir = safeChildPath(skillsRoot, &finalDirName)?;
@@ -721,13 +670,22 @@ impl SkillManager {
         if finalDirInfo.exists {
             return Err(format!("Skill '{}' already exists", finalDirName));
         }
-        if let Err(error) =
-            self.filesystem
-                .copyFile(&hostPath(selectedSkillDir), &finalDirPath, true)
-        {
-            return Err(format!("Failed to import skill: {}", error));
+        self.filesystem
+            .moveFile(&hostPath(selectedSkillDir), &finalDirPath)
+            .map_err(|error| format!("Failed to import skill: {error}"))?;
+        if let Err(error) = self.extensionStore().registerDevice(
+            "skill",
+            &finalDirName,
+            &finalDirName,
+            serde_json::json!({"visible": true}),
+        ) {
+            self.filesystem.deleteFile(&finalDirPath, true).map_err(|rollback| {
+                format!("Failed to import skill: {error}; failed to remove incomplete installation: {rollback}")
+            })?;
+            return Err(format!("Failed to import skill: {error}"));
         }
 
+        operit_store::ExtensionStore::notifyCatalogChanged();
         Ok(if metaDesc.trim().is_empty() {
             format!("Imported skill: {}", finalDirName)
         } else {
@@ -864,11 +822,6 @@ fn walkDirectory(
             output.push('\n');
         }
     }
-}
-
-#[allow(non_snake_case)]
-fn currentTimeMillis() -> u128 {
-    operit_host_api::TimeUtils::currentTimeMillisU128()
 }
 
 #[allow(non_snake_case)]

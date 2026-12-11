@@ -1,5 +1,6 @@
 /* METADATA
 {
+    "api_version": "2.0.0",
     "name": "operit_editor",
     "display_name": {
         "zh": "Operit 平台编辑器",
@@ -34,7 +35,7 @@
     ]
 }*/
 
-/// <reference path="../../types/index.d.ts" />
+/// <reference path="../../types/v200/index.d.ts" />
 
 type OperitEditorParams = {
     args: string[] | string;

@@ -1,7 +1,7 @@
 use crate::BridgeExports::*;
 use crate::BridgeExports::{last_create_error, panic_payload_message, set_last_create_error};
 use crate::OperitFlutterBridge;
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JClass, JObject, JObjectArray, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use std::ffi::CStr;
@@ -11,7 +11,93 @@ use std::sync::Arc;
 #[path = "AndroidJniTaskScheduler.rs"]
 mod task_scheduler;
 
-/// Runs process primitives in the privileged service without creating a Core runtime.
+/// Enters the mounted guest and replaces the bootstrap with an app-owned shell.
+#[no_mangle]
+pub unsafe extern "system" fn Java_app_operit_AndroidChrootProcess_enter(
+    mut env: JNIEnv,
+    _class: JClass,
+    rootfs: JString,
+    request: JString,
+) {
+    let result = (|| -> Result<(), String> {
+        let rootfs = String::from(env.get_string(&rootfs).map_err(|error| error.to_string())?);
+        let request = String::from(env.get_string(&request).map_err(|error| error.to_string())?);
+        operit_host_android_native::androidEnterChroot(&rootfs, &request).map_err(|error| error.to_string())
+    })();
+    if let Err(error) = result {
+        let _ = env.throw_new("java/lang/SecurityException", error);
+    }
+}
+
+/// Executes the fixed terminal storage protocol in the Root helper without starting Core.
+#[no_mangle]
+pub unsafe extern "system" fn Java_app_operit_AndroidTerminalStorage_operation(
+    mut env: JNIEnv,
+    _class: JClass,
+    internal_root: JString,
+    request: JString,
+) -> jstring {
+    let response = (|| -> Result<String, String> {
+        let internal_root = String::from(
+            env.get_string(&internal_root).map_err(|error| error.to_string())?,
+        );
+        let request = String::from(env.get_string(&request).map_err(|error| error.to_string())?);
+        let result = operit_host_android_native::androidTerminalStorageOperation(&internal_root, &request)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({"result": result}).to_string())
+    })();
+    let text = match response {
+        Ok(text) => text,
+        Err(error) => serde_json::json!({"error": error}).to_string(),
+    };
+    match env.new_string(text) {
+        Ok(value) => value.into_raw(),
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Runs a direct Shizuku command through the existing shell identity boundary without a UserService.
+#[no_mangle]
+pub unsafe extern "system" fn Java_app_operit_AndroidShellCommand_execAsShell(
+    env: JNIEnv,
+    class: JClass,
+    arguments: JObjectArray,
+) {
+    Java_app_operit_uiserver_UiServerMain_restartAsShell(env, class, arguments);
+}
+
+/// Reuses the terminal identity boundary and replaces the Root VM with a shell-owned VM.
+#[no_mangle]
+pub unsafe extern "system" fn Java_app_operit_uiserver_UiServerMain_restartAsShell(
+    mut env: JNIEnv,
+    _class: JClass,
+    arguments: JObjectArray,
+) {
+    let result = (|| -> Result<(), String> {
+        let count = env
+            .get_array_length(&arguments)
+            .map_err(|error| error.to_string())?;
+        let mut decoded = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let argument = JString::from(
+                env.get_object_array_element(&arguments, index)
+                    .map_err(|error| error.to_string())?,
+            );
+            decoded.push(String::from(
+                env.get_string(&argument).map_err(|error| error.to_string())?,
+            ));
+        }
+        operit_host_android_native::androidExecShellProcess(&decoded).map_err(|error| error.to_string())
+    })();
+    if let Err(error) = result {
+        let _ = env.throw_new("java/lang/SecurityException", error.to_string());
+    }
+}
+
+/// Runs process primitives in the directly launched terminal process without creating a Core runtime.
 #[no_mangle]
 pub unsafe extern "system" fn Java_app_operit_OperitRuntimeNative_privilegedPtyOperation(
     mut env: JNIEnv,
@@ -438,7 +524,12 @@ pub unsafe extern "system" fn Java_app_operit_OperitRuntimeNative_stopBackground
             env.get_string(&work_id)
                 .map_err(|error| error.to_string())?,
         );
-        let context = bridge.localCore.hostManager().clone();
+        let context = bridge
+            .localCoreProxy
+            .as_ref()
+            .ok_or_else(|| "Background work requires the in-process Core owner".to_string())?
+            .hostManager()
+            .clone();
         bridge.runHostRuntimeAsyncTask("stop-background-work", move || async move {
             operit_runtime::services::WorkActivityService::WorkActivityService::getInstance(
                 &context,

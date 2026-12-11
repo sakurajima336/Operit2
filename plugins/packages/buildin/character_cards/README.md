@@ -9,6 +9,13 @@ mean the application is connected or the original feature has been fully extract
 
 ## First installation
 
+Version 0.2.14 publishes the `before_history_truncate` lifecycle handler used by
+rollback and edit/resend. It waits for retained group work to stop before Core
+changes history; ordinary conversations require no group work or storage access.
+Installations using an imported copy of 0.2.13 need the bundled plugin update:
+that version also shipped before this handler existed, and equal versions are
+not offered as updates.
+
 Before writing business records, initialization saves its versioned payload in
 `meta.preferences.json` under `initialization`. The plan fixes the card UUID,
 template content and initial memory settings; interrupted attempts reuse those
@@ -22,6 +29,23 @@ partial installs; they require explicit data recovery, not automatic adoption.
 This is a recoverable multi-owner operation, not a transaction spanning JSON,
 SQLite and files. Concurrent edits fail explicitly. The space-owned plan declares
 its card references for normal identity remapping during space merges.
+
+## Avatar storage
+
+Selected image bytes are stored under `ToolPkg.getSpaceDataDir()/avatars`, alongside
+the shared character records. The generic Files write/copy path publishes their
+Space file snapshots. Avatar ownership is independent of whether the plugin itself
+is installed in device or Space scope; picker temporary paths are never saved.
+
+On repository startup, avatars referencing the current installation's old
+`getConfigDir()/avatars` directory are copied to shared data before their character
+references are updated. Original files remain intact. An existing target must have
+identical bytes, and concurrent avatar changes reject the migration. Interrupted
+reference publication reuses the verified shared copy on the next initialization.
+Missing originals retain their saved reference and emit an explicit diagnostic;
+their image bytes must be recovered on the device that still has them, restored
+from a backup containing the image, or selected again. A diagnostic log cannot
+recover missing image bytes.
 
 For an old interrupted installation without a plan, open character management in
 the plugin and select **检查初始化数据**. Inspection shows the actual saved card
@@ -128,8 +152,9 @@ Management lists, shared-library controls, USER.md, memory editors, imports,
 exports, attachment selection and owner settings are ordinary Compose DSL in
 `src/ui-management.ts` and `src/ui-memory-*.ts`. The original sections, separate
 owner graph/profile/settings entries, modal forms and graph inspector are retained.
-The character toolbar combines creation and import in the compact “添加” native
-menu beside “绑定对话”. Management reuses the same native entity editor and refreshes
+The character and group toolbars each combine creation and import in a compact “添加”
+native menu. A shared “绑定对话” action above both sections opens the picker for either
+characters or groups. Management reuses the same native entity editor and refreshes
 canonical records when a local transaction completes.
 
 Only the memory graph canvas uses an offline WebView. Its display-only bridge has
@@ -158,6 +183,21 @@ The main registration does **not** yet mount `GroupExecutionController` in a cha
 input-submit hook. Installed production archives also remain different from
 current source until packaging is explicitly performed. Neither gap is described
 as completed integration.
+
+## Composer model selection
+
+The host-only `chat.model.selection` API accepts `{ chatId, defaultModelBinding }`
+and returns `{ participants: [{ id, name, binding: { providerId, modelId }, followsGlobal }] }`.
+It reads the same persisted conversation selection and character model-binding rule
+as execution. A null chat ID projects the active draft selection. Conversations
+without a role association use the existing ordinary model mode. Invalid stored
+bindings remain errors; presentation does not select another model.
+
+Flutter shows the actual bound model and marks fixed roles. Fixed or mixed groups
+list every sender's model and direct edits to character settings. The global picker
+is available when all senders follow global selection, and checks that rule again
+before saving. Thinking controls use the actual single model and are omitted for
+groups with different models. Presentation reads no voice, memory or tool catalogs.
 
 ## Plugin-owned group prompts and configuration deletion
 
@@ -260,6 +300,32 @@ copy that file into their own source tree, import it locally and declare
 `com.operit.character_cards >= 0.2.0` in `requires`, following
 `plugins/docs/PUBLIC_API.md`. Public calls use `ToolPkg.callDependency`.
 
+`characterCards.defaultAvatar()` requires `com.operit.character_cards >= 0.2.8`.
+It returns the shared VFS path of the default Operit avatar for dependency UIs.
+
+`characterCards.chat.identity({ chatId })` requires version 0.2.9 and returns
+`{ title, avatarUri }` for a role or role group. Pass `null` to preview the active
+selection, or an existing chat ID to read its persisted binding. It uses the same
+display resolver as chat creation without reading model, speech or memory
+configuration. Model-only mode returns `null`; an unset portrait stays `null`.
+Deleted references and storage errors propagate to the caller.
+
+`characterCards.chat.presentation({ chatId })` requires version 0.2.12 and returns
+`{ kind, identity, participants }`. `kind` is `model`, `card` or `group`;
+`participants` contains every saved member in presentation order, including
+members who have not spoken. Each entry has its actual `id`, `name` and nullable
+`avatarUri`. The same `null`/existing-chat binding rules apply as for `identity`.
+Model-only mode returns a null identity and an empty roster. This read does not
+resolve execution settings or select a group speaker.
+
+`characterCards.chat.groupTurn(request)` requires version 0.2.11. Start with
+`{ action: "start", chatId, requestId, text, attachments }`, then query the same
+`chatId` and `requestId` with `action: "status"` or stop it with `action: "cancel"`.
+The provider reuses the existing group planner and native turn transport. It
+returns completed member replies in speaking order, including names, portraits
+and configured TTS IDs. Non-group chats return `not_group` without submitting
+input. Status and cancellation require the original authenticated caller.
+
 `characterCards.memory.query({ participantId, query, limit, snapshotId })`
 resolves the explicit participant's actual memory binding and reuses the
 plugin's existing query implementation. Results contain complete typed
@@ -343,6 +409,14 @@ or native Rust-engine acceptance test and does not require external credentials.
 Remaining memory/editor entry points use the same real main IPC rather than disabled
 placeholder controls:
 
+- Chat execution retains the first resolved USER.md bytes in memory for each
+  conversation ID, participant and primary memory owner. Later profile writes do
+  not rewrite that conversation's system prefix during the same plugin runtime;
+  new conversations read the current document. Empty profiles are retained too.
+  Restarting the app or reloading the plugin discards these snapshots. Reads
+  without a conversation ID stay current, and disabling user descriptions still
+  suppresses the profile immediately. Role prompts, model choices and permissions
+  continue to resolve from their current records.
 - Global `memoryPreferences` live in the existing v3 metadata transaction. New live
   execution profiles omit USER.md when disabled. Historical re-execution also
   suppresses the runtime profile text, without modifying its saved opaque marker. Disabling automatic updates stops automatic candidate enqueueing
@@ -355,9 +429,8 @@ placeholder controls:
 - Retrieval debugging reuses the production database search and real provider embeddings.
   Draft weights are not saved. Each candidate reports actual lexical/tag/vector/edge
   contributions and its threshold decision; normal retrieval filters the same results.
-- Graph export/import invokes the full owner backup codec, including records, document
-  chunks, relationships, settings and USER.md. Relationship tools read one owner-scoped
-  graph snapshot containing the actual record and link identities and descriptions.
+- Backup export/import includes full records, chunks, relationships, settings and USER.md.
+  Relationship tools query exact IDs or endpoint titles directly in SQLite.
 - Character imports select Operit or Tavern JSON; exports invoke the corresponding
   production serializer. Preview avatars use the existing host-loaded image resources.
   Export dialogs only report success after the real host file operation acknowledges it.
@@ -368,17 +441,46 @@ mutations use the same domain operations as dependency clients. Extraction follo
 Kotlin query budgets, duplicate-title prompt and new-identity merge behavior; the
 scheduler orders candidates by source timestamp before applying its twenty-record cap.
 
+Before retrieval or extraction, the shared memory-job source projection removes
+attachment bodies (including recalled memories and pasted files), workspace
+attachments, legacy memory blocks, media locators, `meta`, `think` and `thinking`
+blocks. Nested internal blocks are removed together, and an unfinished internal
+block suppresses its remaining body. Cleanup runs before retrieval
+length limits and before assembling the MEMORY request; automatic candidates,
+manual updates and history rebuilds use the same projection. The saved conversation
+is retained. A window with no authored user text after cleanup completes without
+retrieval, model calls or profile updates; an orphan assistant source remains invalid.
+
 Kotlin remains the behavior reference, with explicit implementation differences:
 lexical expansion uses bounded Unicode terms and Han unigrams/bigrams rather than
 Jieba; imported document chunks also participate in node recall; vectors use the
-configured HTTP provider and exact database-side dot products over normalized source
-vectors. Source text and its vector occupy one synchronized, versioned row; query
-vectors are ephemeral. SQL applies owner/folder/time scope, scoring, graph expansion,
-snapshot exclusions and result limits before returning records. There is no retained
-TypeScript corpus or query-time construction of historical vectors. HTTP batches
-contain at most 64 inputs and use at most four concurrent workers. Failed jobs stay
+configured HTTP provider and a derived USearch vector index. Source text and its vector
+occupy one synchronized, versioned row; query vectors are ephemeral. SQLite matches
+text and tags and returns only matching identities and term bitsets. Ranking retains
+metadata and vectors, hydrates only the selected results, and reads relationships only
+for its ten seeds. Full bodies and character postings are never retained in the search
+index. HTTP batches
+use the owner's saved input batch size (20 by default) and at most four concurrent workers.
+The history rebuild window size is also saved per owner (32 by default, range 8–48). Failed jobs stay
 terminal without automatic retry. Merge removes source
 chunks and internal links that would become self-links under this domain's invariant.
+
+Ordinary reads have explicit bounds: `memory.list` and `memory.graph` default to at most
+200 memories, accept `offset`, `after`, `limit`, exact `folderPath`, `ids` and `titles`,
+and return `total`. Graphs include at most 1000 relationships within that page. The CLI
+accepts `item list [offset]` and `graph [offset]`; native browsing filters before reading
+and loads each page from SQLite. Memory attachments attach the displayed page (up to
+200 records). Mutation responses acknowledge the write without returning a full graph.
+The old `listMemories`, `listMemoryLinks` and `readMemoryGraph` repository methods are
+removed. Full owner snapshots are reserved for backup/import operations; classification
+and folder moves advance by record key through bounded batches. Document selectors
+read the requested chunk offset and at most five displayed chunks; wildcard counts
+do not initialize search indexes or hydrate the document corpus.
+
+`node --test --test-name-pattern="50000" tests/management-native.test.mjs` exercises
+real SQLite, production IPC, native paging/filtering, cold/warm search and canvas
+serialization with 50,000 memories and 49,999 relationships. It reports elapsed time
+and process heap use. This desktop fixture does not establish device performance.
 
 The browser/main-IPC suite covers these flows, failed writes, runtime reopening,
 owner isolation and a real local HTTP vector provider. `cargo check -p operit-runtime
@@ -388,6 +490,8 @@ requires running the updated application.
 ### 原生实体弹窗
 
 从头像或角色侧栏打开的角色卡/群组预览和编辑由 `src/ui-entity-native.ts` 使用普通 Compose DSL 控件生成，不加载 WebView/HTML，也不复用宿主的角色业务控件。预览、编辑、删除确认和标签草稿在同一个原生 Dialog 中切换；保存使用原有主运行时请求，完成/取消仍使用真实的 PresentationV1 接收方。全屏/还原使用通用 `Dialog.properties.fullscreen`，全屏时移除平台弹窗边距并铺满可用窗口，而非扩大 WebView 内部元素。管理页列表、批量绑定、导入导出、共享记忆库、USER.md、记忆编辑与设置、记忆附件全部使用 DSL；角色页顶部“添加”菜单保留新建和导入两个入口。记忆页仍按全局设置、共享库、角色库排列，每个库保留图谱、用户资料、设置独立入口。只有图谱画布使用网页，其桥仅提供加载展示数据和节点/关系选择；所有按钮、表单与数据写入由 DSL 和主运行时负责。打开编辑或设置弹窗时移除画布 WebView，避免平台视图与原生表单叠加。
+
+删除角色卡或群组时，直接绑定它的聊天和待创建草稿会解除绑定；删除角色卡也会从群组中移除该成员，仍有成员的群组聊天保持绑定，变为空群组时解除绑定。如果删除的是当前选择，或当前群组因此变空，当前选择切换为普通聊天。删除确认按应用语言显示中文或英文。
 
 ### 可选角色插件与普通模型聊天
 
@@ -438,7 +542,38 @@ ANN 是近似检索，文件夹、时间和排除条件传入 WASM 过滤器；�
 ## Runtime diagnostics
 
 `[character_cards]` prints short send checks/decisions, group takeover, native
-send starts and group completion. Normal storage, role validation and UI reads
-are silent. Completed operations taking at least one second report their duration.
+send starts and group completion. Completed send operations taking at least one
+second report their duration.
 Failures include the await stage, short chat ID and task ID; the same error is
 printed once, without JSON payloads, message text or full stacks.
+
+Startup loading also records paired `load` events through the existing plugin
+console. V1 covers the retained repository opener, each preference store, memory
+database opening, metadata migration, import completion, initialization and
+handle cleanup after a failure. V3
+covers UI domain/sidebar IPC submission and main-runtime request handling. Each
+boundary records `id`, `operation`, `phase=start|complete|error` and elapsed time
+on settlement. These events contain no card, chat or storage payloads. They
+observe the original await; they do not introduce deadlines, retries or change
+the retained initializer after a failure. File logs retain verbose events even
+when the default console only shows Info and above.
+
+When a startup hangs, preserve both `/operitapp/data/logs/toolpkg.log` and
+`/operitapp/data/logs/operit.log` (current runtime VFS paths) before restarting,
+together with app/package versions,
+platform and the exact loading surface. Compare starts with settlements for the
+same operation and ID. A pending `storage.open.*` or `storage.initialize` locates
+the initialization dependency. A client `ipc.*` start with no main handler start
+points to an earlier IPC/runtime boundary. A completed main handler with a
+pending client call points to return delivery; a completed client call with a
+loading UI requires the Compose/render logs. An outstanding boundary narrows
+the wait; it does not by itself establish a deadlock. Also distinguish reopening
+only the page from restarting the process: reopening a page normally reuses the
+main-runtime repository Promise, whereas a process restart recreates it.
+
+`node --test tests/startup-loading.test.mjs` pauses every actual storage-open
+boundary while lifecycle, domain and sidebar calls overlap. It checks one opener,
+pending-phase visibility, completion after release, and propagation of the same
+failure without an implicit reopen. The file/SQLite harness does not exercise
+native Rust thread scheduling, host locks or device IPC; passing it does not
+reproduce or rule out the reported device hang.

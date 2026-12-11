@@ -44,6 +44,68 @@ void main() {
 
   for (final desktop in [false, true]) {
     testWidgets(
+      'expanded workspace and recent lists recycle 2000 chats / desktop:$desktop',
+      (tester) async {
+        final bridge = _DrawerBridge();
+        await _pumpDrawer(
+          tester,
+          bridge,
+          _histories('A', 2000),
+          conversationsOnly: desktop,
+          viewportSize: const Size(320, 800),
+        );
+        final first = find.byKey(const ValueKey('workspace-chat:A-0'));
+        final original = tester.state(first);
+        await tester.ensureVisible(_limitButton('A'));
+        await tester.tap(_limitButton('A'));
+        await _pumpSidebar(tester);
+        expect(tester.state(first), same(original));
+        expect(
+          find.byType(ConversationDrawerItem).evaluate().length,
+          lessThan(80),
+        );
+        expect(
+          find.byKey(const ValueKey('workspace-chat:A-1999')),
+          findsNothing,
+        );
+        final controller = tester
+            .widget<CustomScrollView>(find.byType(CustomScrollView))
+            .controller!;
+        for (var pass = 0; pass < 3; pass++) {
+          controller.jumpTo(controller.position.maxScrollExtent);
+          await _pumpSidebar(tester);
+          expect(
+            find.byType(ConversationDrawerItem).evaluate().length,
+            lessThan(80),
+          );
+        }
+        expect(
+          find.byKey(const ValueKey('workspace-chat:A-1999')),
+          findsOneWidget,
+        );
+        expect(original.mounted, isFalse);
+        controller.jumpTo(0);
+        await _pumpSidebar(tester);
+        expect(first, findsOneWidget);
+        expect(tester.state(first), isNot(same(original)));
+        if (desktop) {
+          await tester.tap(find.byKey(const ValueKey('recent-history-limit')));
+          await _pumpSidebar(tester);
+          expect(_recentIds(tester).length, lessThan(40));
+          controller.jumpTo(12000);
+          await _pumpSidebar(tester);
+          expect(_recentIds(tester), isNotEmpty);
+          expect(_recentIds(tester), isNot(contains('A-0')));
+          expect(
+            find.byType(ConversationDrawerItem).evaluate().length,
+            lessThan(80),
+          );
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'workspace branches collapse independently and search reveals ancestors / desktop:$desktop',
       (tester) async {
         final bridge = _DrawerBridge();
@@ -80,6 +142,40 @@ void main() {
       },
     );
   }
+
+  testWidgets('workspace and group headers share the recycling viewport', (
+    tester,
+  ) async {
+    final bridge = _DrawerBridge();
+    await _pumpDrawer(tester, bridge, [
+      for (var project = 0; project < 200; project++)
+        for (var group = 0; group < 3; group++)
+          _history('P$project', group, groupName: 'G$group'),
+    ], viewportSize: const Size(320, 800));
+
+    /// Counts directory controls, including the viewport's nearby cache.
+    int headers(String prefix) => find
+        .byWidgetPredicate((widget) {
+          final key = widget.key;
+          return key is ValueKey<String> && key.value.startsWith(prefix);
+        })
+        .evaluate()
+        .length;
+
+    expect(headers('workspace-header:'), lessThan(10));
+    expect(headers('workspace-group:'), lessThan(30));
+    final controller = tester
+        .widget<CustomScrollView>(find.byType(CustomScrollView))
+        .controller!;
+    for (var pass = 0; pass < 3; pass++) {
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await _pumpSidebar(tester);
+    }
+    expect(find.byKey(const ValueKey('workspace-chat:P199-2')), findsOneWidget);
+    expect(headers('workspace-header:'), lessThan(10));
+    expect(headers('workspace-group:'), lessThan(30));
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'workspace preview retains parents of active descendants and counts roots',
@@ -1281,51 +1377,94 @@ void main() {
     },
   );
 
-  testWidgets(
-    'workspace deletion confirms before deleting the whole workspace',
-    (tester) async {
-      final bridge = _DrawerBridge();
-      await _pumpDrawer(tester, bridge, [_history('A', 0), _history('A', 1)]);
-      final header = find.byKey(const ValueKey('workspace-header:workspace:A'));
-      final l10n = AppLocalizations.of(
-        tester.element(find.byType(DrawerContent)),
-      )!;
-      Future<void> openDelete() async {
-        await tester.tap(
-          find.descendant(of: header, matching: find.byTooltip('项目操作')),
-        );
-        await _pumpSidebar(tester);
-        await tester.tap(find.text('删除工作区'));
-        await _pumpSidebar(tester);
-      }
+  for (final desktop in [false, true]) {
+    for (final missing in [false, true]) {
+      testWidgets(
+        'workspace deletion confirms and clears pins / desktop:$desktop / missing:$missing',
+        (tester) async {
+          final bridge = _DrawerBridge();
+          const directory = SidebarDirectory.workspace('A');
+          bridge.directoryPreferences[directory.preferenceKey] = true;
+          final histories = [
+            for (var index = 0; index < 2; index++)
+              core.ChatHistoryListItem.fromJson({
+                ..._history('A', index).toJson(),
+                if (missing) 'workspaceName': null,
+              }),
+          ];
+          await _pumpDrawer(
+            tester,
+            bridge,
+            histories,
+            conversationsOnly: desktop,
+          );
+          final header = find.byKey(
+            const ValueKey('workspace-header:workspace:A'),
+          );
+          final l10n = AppLocalizations.of(
+            tester.element(find.byType(DrawerContent)),
+          )!;
+          Future<void> openDelete() async {
+            await tester.tap(
+              find.descendant(of: header, matching: find.byTooltip('项目操作')),
+            );
+            await _pumpSidebar(tester);
+            await tester.tap(find.text('删除工作区'));
+            await _pumpSidebar(tester);
+          }
 
-      await openDelete();
-      expect(find.textContaining('共享默认区域及其中的文件将被删除'), findsOneWidget);
-      expect(
-        bridge.calls.where((call) => call.methodName == 'deleteWorkspace'),
-        isEmpty,
+          await openDelete();
+          expect(
+            find.textContaining(missing ? '会话和文件会保留' : '共享默认区域及其中的文件将被删除'),
+            findsOneWidget,
+          );
+          expect(
+            bridge.calls.where((call) => call.methodName == 'deleteWorkspace'),
+            isEmpty,
+          );
+          await tester.tap(find.widgetWithText(TextButton, l10n.cancel));
+          await _pumpSidebar(tester);
+          expect(
+            bridge.calls.where((call) => call.methodName == 'deleteWorkspace'),
+            isEmpty,
+          );
+          expect(bridge.directoryPreferences[directory.preferenceKey], isTrue);
+          await openDelete();
+          await tester.tap(find.widgetWithText(TextButton, l10n.delete));
+          await _pumpSidebar(tester);
+          final calls = bridge.calls.where(
+            (call) => call.methodName == 'deleteWorkspace',
+          );
+          expect(calls, hasLength(1));
+          expect((calls.single.args as Map)['workspaceId'], 'A');
+          expect(
+            bridge.calls.where(
+              (call) => call.methodName == 'deleteChatHistory',
+            ),
+            isEmpty,
+          );
+          expect(
+            bridge.directoryPreferences.containsKey(directory.preferenceKey),
+            isFalse,
+          );
+          if (missing) {
+            await _pumpDrawer(tester, bridge, [
+              for (final history in histories)
+                core.ChatHistoryListItem.fromJson({
+                  ...history.toJson(),
+                  'workspaceId': null,
+                }),
+            ], conversationsOnly: desktop);
+            expect(header, findsNothing);
+            expect(find.text('项目记录缺失'), findsNothing);
+            expect(find.text('未关联项目'), findsOneWidget);
+            expect(_workspaceIds(tester), ['A-0', 'A-1']);
+          }
+          expect(tester.takeException(), isNull);
+        },
       );
-      await tester.tap(find.widgetWithText(TextButton, l10n.cancel));
-      await _pumpSidebar(tester);
-      expect(
-        bridge.calls.where((call) => call.methodName == 'deleteWorkspace'),
-        isEmpty,
-      );
-      await openDelete();
-      await tester.tap(find.widgetWithText(TextButton, l10n.delete));
-      await _pumpSidebar(tester);
-      final calls = bridge.calls.where(
-        (call) => call.methodName == 'deleteWorkspace',
-      );
-      expect(calls, hasLength(1));
-      expect((calls.single.args as Map)['workspaceId'], 'A');
-      expect(
-        bridge.calls.where((call) => call.methodName == 'deleteChatHistory'),
-        isEmpty,
-      );
-      expect(tester.takeException(), isNull);
-    },
-  );
+    }
+  }
 
   testWidgets(
     'workspace cleanup errors keep the workspace available for retry',
@@ -1634,11 +1773,12 @@ Future<void> _pumpDrawer(
   String? currentChatId,
   bool conversationsOnly = false,
   Set<String> streamingIds = const <String>{},
+  Size? viewportSize,
 }) async {
   bridge.updateHistories(histories);
-  tester.view.physicalSize = conversationsOnly
-      ? const Size(280, 800)
-      : const Size(500, 2400);
+  tester.view.physicalSize =
+      viewportSize ??
+      (conversationsOnly ? const Size(280, 800) : const Size(500, 2400));
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -1708,12 +1848,8 @@ List<String> _workspaceIds(WidgetTester tester) => tester
     .toList();
 
 List<String> _recentIds(WidgetTester tester) => tester
-    .widgetList<ConversationDrawerItem>(
-      find.descendant(
-        of: find.byKey(const ValueKey('recent-history-section')),
-        matching: find.byType(ConversationDrawerItem),
-      ),
-    )
+    .widgetList<ConversationDrawerItem>(find.byType(ConversationDrawerItem))
+    .where((item) => item.key == ValueKey('recent-chat:${item.history.id}'))
     .map((item) => item.history.id)
     .toList();
 
@@ -1739,6 +1875,7 @@ core.ChatHistoryListItem _history(
   updatedAt: updatedAt,
 
   displayOrder: index,
+  messageCount: 0,
   workspaceId: group,
   workspaceName: group,
 
@@ -1827,48 +1964,39 @@ class _DrawerBridge extends OperitRuntimeBridge {
           },
         ]);
       case 'getPreference':
-        return encodeCoreLink(<Object?>[
-          0,
-          _preferencesFor(args['fileName'] as String)[args['key']],
-        ]);
+        return encodeCoreLink({'Ok': _preferencesFor(args['fileName'] as String)[args['key']]});
       case 'setPreference':
         final fileName = args['fileName'] as String;
         _preferencesFor(fileName)[args['key'] as String] = args['value'];
         _emitPreferences(fileName);
-        return encodeCoreLink(<Object?>[0, null]);
+        return encodeCoreLink({'Ok': null});
       case 'setPreferences':
         final fileName = args['fileName'] as String;
         _preferencesFor(
           fileName,
         ).addAll((args['values'] as Map).cast<String, Object?>());
         _emitPreferences(fileName);
-        return encodeCoreLink(<Object?>[0, null]);
+        return encodeCoreLink({'Ok': null});
       case 'removePreference':
         final fileName = args['fileName'] as String;
         _preferencesFor(fileName).remove(args['key']);
         _emitPreferences(fileName);
-        return encodeCoreLink(<Object?>[0, null]);
+        return encodeCoreLink({'Ok': null});
       case 'removePreferences':
         final fileName = args['fileName'] as String;
         for (final key in (args['keys'] as List).cast<String>()) {
           _preferencesFor(fileName).remove(key);
         }
         _emitPreferences(fileName);
-        return encodeCoreLink(<Object?>[0, null]);
+        return encodeCoreLink({'Ok': null});
       case 'listWorkspaces':
-        return encodeCoreLink(<Object?>[
-          0,
-          _workspaces.map((workspace) => workspace.toJson()).toList(),
-        ]);
+        return encodeCoreLink({'Ok': _workspaces.map((workspace) => workspace.toJson()).toList()});
       case 'getToolPkgNavigationEntries' || 'getToolPkgUiRoutes':
-        return encodeCoreLink(<Object?>[0, <Object?>[]]);
+        return encodeCoreLink({'Ok': <Object?>[]});
       case 'createNewChat':
-        return encodeCoreLink(<Object?>[
-          0,
-          'created-chat-${_createdChatCount++}',
-        ]);
+        return encodeCoreLink({'Ok': 'created-chat-${_createdChatCount++}'});
       case 'createAndBindWorkspace':
-        return encodeCoreLink(<Object?>[0, 'created-workspace']);
+        return encodeCoreLink({'Ok': 'created-workspace'});
       case 'updateChatOrderAndGroup' ||
           'updateChatOrder' ||
           'updateChatGroups' ||
@@ -1879,14 +2007,14 @@ class _DrawerBridge extends OperitRuntimeBridge {
           'moveChatToWorkspace' ||
           'bindChatToWorkspace' ||
           'unbindChatFromWorkspace':
-        return encodeCoreLink(<Object?>[0, null]);
+        return encodeCoreLink({'Ok': null});
       case 'deleteWorkspace':
         if (!workspaceDeleteAllowed) {
           throw StateError('Workspace cleanup failed');
         }
-        return encodeCoreLink(<Object?>[0, null]);
+        return encodeCoreLink({'Ok': null});
       case 'deleteChatHistory':
-        return encodeCoreLink(<Object?>[0, deleteAllowed]);
+        return encodeCoreLink({'Ok': deleteAllowed});
     }
     throw StateError('Unexpected Core call: ${request.methodName}');
   }

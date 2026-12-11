@@ -28,8 +28,9 @@ fn testPaths(name: &str) -> RuntimeStorePaths {
 pub(crate) fn openTestStore(name: &str) -> (RuntimeStorePaths, Arc<AppDatabase>, SqlChatSyncStore) {
     AppDatabase::closeDatabase();
     let paths = testPaths(name);
-    let database = AppDatabase::getDatabase(paths.clone()).unwrap();
-    let syncStore = SqlChatSyncStore::new(paths.clone(), &database).unwrap();
+    crate::CoreNodeIdentityStore::CoreNodeIdentityStore::new(crate::RuntimeStorageHost::defaultRuntimeStorageHost()).initialize().unwrap();
+    let database = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths.clone()).unwrap();
+    let syncStore = SqlChatSyncStore::newWithStorage(crate::RuntimeStorageHost::defaultRuntimeStorageHost(), paths.clone(), &database).unwrap();
     (paths, database, syncStore)
 }
 
@@ -76,6 +77,32 @@ fn messagePart(chatId: &str, timestamp: i64, content: &str) -> MessagePartEntity
     )
 }
 
+/// A conflict beyond the first SQL batch rolls back the complete message replacement.
+#[test]
+fn batched_parts_preserve_content_and_roll_back_late_conflicts() {
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    let (_paths, database, _store) = openTestStore("batched-parts");
+    insertChatMessage(&database, "batched-chat", 100, "original");
+    let parts = (0..130).map(|index| {
+        let mut part = messagePart("batched-chat", 100, &format!("中文\n\"part {index}"));
+        part.partId = format!("part-{index}");
+        part.sequence = index;
+        part
+    }).collect::<Vec<_>>();
+    database.store().transaction(|tx| replacePartRows(tx, &parts)).unwrap();
+    let before = database.store().queryRows("SELECT * FROM message_parts ORDER BY sequence", vec![]).unwrap();
+    assert_eq!(before.len(), 130);
+    for (row, part) in before.iter().zip(&parts) {
+        assert_eq!(row.get::<_, String>("content").unwrap(), part.content);
+        assert_eq!(row.get::<_, String>("partId").unwrap(), part.partId);
+    }
+    let mut invalid = parts.clone();
+    invalid.push(parts[0].clone());
+    assert!(database.store().transaction(|tx| replacePartRows(tx, &invalid)).is_err());
+    let after = database.store().queryRows("SELECT * FROM message_parts ORDER BY sequence", vec![]).unwrap();
+    assert_eq!(before, after);
+}
+
 /// Inserts a fixture message and its canonical markdown part without replacing its parent chat.
 fn insertChatMessage(database: &AppDatabase, chatId: &str, timestamp: i64, content: &str) -> i64 {
     if database.chatDao().getChatById(chatId).unwrap().is_none() {
@@ -95,6 +122,38 @@ fn insertChatMessage(database: &AppDatabase, chatId: &str, timestamp: i64, conte
         )
         .unwrap();
     messageId
+}
+
+/// Canonical in-memory payloads must match the historical SQL outbox fingerprint exactly.
+#[test]
+fn canonical_payload_matches_persisted_outbox_for_shuffled_rows_and_local_ids() {
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|error|error.into_inner());
+    let (_paths,database,_) = openTestStore("canonical-outbox");
+    let mut payload = ChatSyncPayload::default();
+    for id in ["z-chat","a-chat"] {
+        payload.chatRows.push(chat(id));
+        for time in [200,100] {
+            let mut row = message(id,time,"content");
+            row.messageId = 123;
+            payload.messageRows.push(row);
+            for (index,part_id) in ["z-part","a-part"].into_iter().enumerate() {
+                let mut part = messagePart(id,time,"content");
+                part.partId = part_id.into();
+                part.sequence = index as i32;
+                payload.partRows.push(part);
+            }
+        }
+    }
+    let operation = upsertOperation(1,"unused");
+    database.store().transaction(|tx| {
+        insertOperation(tx,&operation,&payload)?;
+        let stored = readPayload(&mut |sql,params|tx.queryRows(sql,params),&operation.opId)?;
+        assert_eq!(payload.clone().canonical(),stored);
+        let row = tx.queryOne("SELECT fingerprint FROM _operit_compacted WHERE id=?1",sqliteParams![operation.opId])?.unwrap();
+        assert_eq!(row.get::<_,String>(0)?,crate::Transaction::operation_digest(&operation.with_payload(serde_json::to_value(stored).unwrap())).unwrap());
+        Ok(())
+    }).unwrap();
+    AppDatabase::closeDatabase();
 }
 
 /// Replaces the markdown part used by one sync fixture message.
@@ -219,7 +278,7 @@ fn chat_deletion_survives_rejoin_and_late_writes_on_three_replicas() {
     }
     for database in [&aDatabase, &bDatabase, &cDatabase] {
         assert!(database.chatDao().getChatById("deleted-chat").unwrap().is_none());
-        assert!(database.messageDao().getMessagesForChat("deleted-chat").unwrap().is_empty());
+        assert!(database.messageDao().getMessagesForChatAsc("deleted-chat", 80).unwrap().is_empty());
         assert_eq!(database.store().queryScalar::<i64>("SELECT COUNT(*) FROM message_parts WHERE chatId='deleted-chat'", Vec::new()).unwrap(), 0);
     }
     assert!(cDatabase.chatDao().getChatById("independent-branch").unwrap().is_some());
@@ -231,7 +290,7 @@ fn chat_deletion_survives_rejoin_and_late_writes_on_three_replicas() {
     mixed.payload = serde_json::to_value(mixedPayload).unwrap();
     c.applyOperation(&mixed).unwrap();
     assert!(cDatabase.chatDao().getChatById("deleted-chat").unwrap().is_none());
-    assert_eq!(cDatabase.messageDao().getMessagesForChat("chat-remote").unwrap().len(), 1);
+    assert_eq!(cDatabase.messageDao().getMessagesForChatAsc("chat-remote", 80).unwrap().len(), 1);
     assert!(c.receipt().unwrap().containsSequence(&mixed.originDeviceId, mixed.sequence));
     let draft = chat("deleted-chat").toChatHistory(Vec::new());
     assert!(c.commitChatDraft(&draft, None).is_err());
@@ -239,11 +298,65 @@ fn chat_deletion_survives_rejoin_and_late_writes_on_three_replicas() {
     assert_eq!(c.operationsSince(&SyncClock::empty(), &[], 100).unwrap().into_iter().find(|op| op.opId == late.opId).unwrap(), late,
         "ignored materializations must still relay their original operation");
     AppDatabase::closeDatabase();
-    let reopened = AppDatabase::getDatabase(cPaths.clone()).unwrap();
-    let reopenedSync = SqlChatSyncStore::new(cPaths, &reopened).unwrap();
+    let reopened = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), cPaths.clone()).unwrap();
+    let reopenedSync = SqlChatSyncStore::newWithStorage(crate::RuntimeStorageHost::defaultRuntimeStorageHost(), cPaths, &reopened).unwrap();
     assert!(reopenedSync.chatIsDeleted("deleted-chat").unwrap());
     reopenedSync.applyOperation(&late).unwrap();
     assert!(reopened.chatDao().getChatById("deleted-chat").unwrap().is_none());
+}
+
+/// A snapshot captured before deletion must not undo the lifecycle or discard historical accounting.
+#[test]
+fn chat_deletion_during_snapshot_transfer_preserves_tombstones_and_usage() {
+    use crate::repository::UsageStatisticsStore::{UsageRequestSource, UsageStatisticsStore};
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, source_database, source) = openTestStore("delete-transfer-source");
+    insertChatMessage(&source_database, "deleted-chat", 100, "captured before deletion");
+    source.recordChatSnapshot("deleted-chat").unwrap();
+    let initial = source.operationsSince(&SyncClock::empty(), &[], 100).unwrap();
+    let (paths, database, target) = openTestStore("delete-transfer-target");
+    let storage = crate::RuntimeStorageHost::defaultRuntimeStorageHost();
+    let sqlite = crate::RuntimeStorageHost::defaultRuntimeSqliteHost();
+    target.applyOperations(&initial).unwrap();
+    insertChatMessage(&source_database, "independent-chat", 200, "must arrive with the in-flight snapshot");
+    source.recordChatSnapshot("independent-chat").unwrap();
+    let in_flight = crate::Transaction::compaction::Initialization::from_snapshot(source.syncSnapshot().unwrap())
+        .operation(CHAT_SYNC_DOMAIN, false).unwrap();
+    let usage = UsageStatisticsStore::new(storage.clone(), sqlite.clone());
+    let recorded = usage.recordProviderModelRequest("provider-id".into(), "provider:model".into(),
+        operit_model::FunctionType::FunctionType::CHAT, UsageRequestSource::CHAT_RESPONSE,
+        Some("deleted-chat".into()), 100, 20, 10).unwrap();
+    let ledger = usage.getAllTokenUsageRecords().unwrap();
+    let before_deletion = target.syncSnapshot().unwrap();
+    assert!(target.deleteChat("deleted-chat").unwrap());
+    let after_deletion = target.syncSnapshot().unwrap();
+
+    // A correction prepared before the deletion loses its CAS, without changing any state.
+    assert!(!target.repairSyncedSnapshot(&before_deletion.token().unwrap(), &source.syncSnapshot().unwrap()).unwrap());
+    assert_eq!(target.syncSnapshot().unwrap().data, after_deletion.data);
+    target.applyOperation(&in_flight).unwrap();
+    assert!(target.chatIsDeleted("deleted-chat").unwrap());
+    assert!(database.chatDao().getChatById("deleted-chat").unwrap().is_none());
+    assert!(database.chatDao().getChatById("independent-chat").unwrap().is_some());
+    assert_eq!(usage.getAllRequestRecords().unwrap(), vec![recorded.clone()]);
+    assert_eq!(usage.getAllTokenUsageRecords().unwrap(), ledger);
+
+    // Seal the deletion as an initializer and verify that its terminal fact survives a fresh replica.
+    let sealed = target.syncSnapshot().unwrap();
+    assert!(target.repairSyncedSnapshot(&sealed.token().unwrap(), &sealed).unwrap());
+    let initializer = target.operationsSince(&SyncClock::empty(), &[], 100).unwrap().remove(0);
+    drop(target); drop(database); AppDatabase::closeDatabase();
+    let (_, fresh_database, fresh) = openTestStore("delete-transfer-fresh");
+    fresh.applyOperation(&initializer).unwrap();
+    fresh.applyOperation(&in_flight).unwrap();
+    assert!(fresh.chatIsDeleted("deleted-chat").unwrap());
+    assert!(fresh_database.chatDao().getChatById("deleted-chat").unwrap().is_none());
+    drop(fresh); drop(fresh_database); AppDatabase::closeDatabase();
+    let reopened = AppDatabase::getDatabaseWithStorage(sqlite, paths.clone()).unwrap();
+    let restarted = SqlChatSyncStore::newWithStorage(storage, paths, &reopened).unwrap();
+    assert!(restarted.chatIsDeleted("deleted-chat").unwrap());
+    assert_eq!(usage.getAllRequestRecords().unwrap(), vec![recorded]);
+    assert_eq!(usage.getAllTokenUsageRecords().unwrap(), ledger);
 }
 
 /// A failed journal insert rolls back the chat, its children and its deletion marker together.
@@ -255,7 +368,7 @@ fn chat_deletion_is_atomic_and_respects_the_local_lock() {
     database.store().executeBatch("CREATE TRIGGER reject_chat_delete BEFORE INSERT ON sync_sql_operations WHEN NEW.operation='delete' BEGIN SELECT RAISE(ABORT,'injected journal failure'); END;").unwrap();
     assert!(store.deleteChat("atomic-chat").is_err());
     assert!(database.chatDao().getChatById("atomic-chat").unwrap().is_some());
-    assert_eq!(database.messageDao().getMessagesForChat("atomic-chat").unwrap().len(), 1);
+    assert_eq!(database.messageDao().getMessagesForChatAsc("atomic-chat", 80).unwrap().len(), 1);
     assert!(!store.chatIsDeleted("atomic-chat").unwrap());
     database.store().executeBatch("DROP TRIGGER reject_chat_delete; UPDATE chats SET locked=1 WHERE id='atomic-chat';").unwrap();
     assert!(!store.deleteChat("atomic-chat").unwrap());
@@ -480,7 +593,7 @@ fn chat_dao_update_chats_preserves_child_messages() {
         .expect("chat must remain");
     assert_eq!(updated.displayOrder, 42);
     assert_eq!(updated.workspaceId.as_deref(), Some("updated-workspace"));
-    let messages = database.messageDao().getMessagesForChat(chatId).unwrap();
+    let messages = database.messageDao().getMessagesForChatAsc(chatId, 80).unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(
         database
@@ -510,7 +623,7 @@ fn repeated_message_entity_insert_replaces_the_existing_row() {
     second.outputTokens = 2;
     database.messageDao().insertMessage(second).unwrap();
 
-    let messages = database.messageDao().getMessagesForChat(chatId).unwrap();
+    let messages = database.messageDao().getMessagesForChatAsc(chatId, 80).unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].outputTokens, 2);
     AppDatabase::closeDatabase();
@@ -526,7 +639,7 @@ fn message_dao_locator_previews_match_kotlin_projection() {
 
     let previews = database
         .messageDao()
-        .getLocatorPreviewsForChat(chatId, 80)
+        .getMessageLocatorIndex(chatId, "", 80)
         .unwrap();
     assert_eq!(previews.len(), 2);
     assert_eq!(previews[0].messageIndex, Some(0));
@@ -534,7 +647,7 @@ fn message_dao_locator_previews_match_kotlin_projection() {
 
     let searchPreviews = database
         .messageDao()
-        .searchLocatorPreviewsForChat(chatId, "searchable", 80)
+        .getMessageLocatorIndex(chatId, "searchable", 80)
         .unwrap();
     assert_eq!(searchPreviews.len(), 1);
     assert_eq!(searchPreviews[0].messageIndex, Some(1));
@@ -549,7 +662,7 @@ fn migrates_version_22_messages_to_final_structured_parts() {
     AppDatabase::closeDatabase();
     let paths = testPaths("structured-message-migration");
     {
-        let store = SqliteStore::open(paths.sqlite_database_path()).unwrap();
+        let store = SqliteStore::openWithHost(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), &crate::RuntimeStorageHost::runtimeStoragePath(&paths.sqlite_database_path())).unwrap();
         store
             .executeBatch(
                 r#"
@@ -667,7 +780,7 @@ fn migrates_version_22_messages_to_final_structured_parts() {
         store.setUserVersion(22).unwrap();
     }
 
-    let database = AppDatabase::getDatabase(paths).unwrap();
+    let database = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths).unwrap();
     assert_eq!(database.store().getUserVersion().unwrap(), DATABASE_VERSION);
     let baseParts = database
         .messagePartDao()
@@ -707,7 +820,7 @@ fn migrates_version_23_message_revisions_to_canonical_visible_parts() {
     let chatId = "chat-23";
     let timestamp = 23_000;
     {
-        let store = SqliteStore::open(paths.sqlite_database_path()).unwrap();
+        let store = SqliteStore::openWithHost(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), &crate::RuntimeStorageHost::runtimeStoragePath(&paths.sqlite_database_path())).unwrap();
         store
             .executeBatch(
                 r#"
@@ -819,7 +932,7 @@ fn migrates_version_23_message_revisions_to_canonical_visible_parts() {
         store.setUserVersion(23).unwrap();
     }
 
-    let database = AppDatabase::getDatabase(paths).unwrap();
+    let database = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths).unwrap();
     let parts = database
         .messagePartDao()
         .getPartsForMessage(chatId, timestamp, 0)
@@ -834,7 +947,7 @@ fn migrates_version_23_message_revisions_to_canonical_visible_parts() {
     );
     let previews = database
         .messageDao()
-        .getLocatorPreviewsForChat(chatId, 48)
+        .getMessageLocatorIndex(chatId, "", 48)
         .unwrap();
     assert_eq!(previews[0].previewContent, "");
     assert_eq!(previews[0].contentLength, 0);
@@ -848,7 +961,7 @@ fn migrates_version_25_execution_generation_columns() {
     AppDatabase::closeDatabase();
     let paths = testPaths("execution-generation-migration");
     {
-        let store = SqliteStore::open(paths.sqlite_database_path()).unwrap();
+        let store = SqliteStore::openWithHost(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), &crate::RuntimeStorageHost::runtimeStoragePath(&paths.sqlite_database_path())).unwrap();
         store
             .executeBatch(include_str!("../../db/fixtures/version27-chat-records.sql"))
             .unwrap();
@@ -867,7 +980,7 @@ fn migrates_version_25_execution_generation_columns() {
         store.setUserVersion(25).unwrap();
     }
 
-    let database = AppDatabase::getDatabase(paths).unwrap();
+    let database = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths).unwrap();
 
     assert_eq!(database.store().getUserVersion().unwrap(), DATABASE_VERSION);
     assert_eq!(
@@ -1288,6 +1401,51 @@ fn sparse_sql_receipts_do_not_hide_earlier_independent_entities() {
     AppDatabase::closeDatabase();
 }
 
+/// Global selection never decodes a later chat payload, while selected damage remains an error.
+#[test]
+fn combined_export_does_not_read_an_unselected_chat_payload() {
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|error|error.into_inner());
+    let (_paths, database, store) = openTestStore("global-export-selection");
+    let operation = upsertOperation(1,"retained-chat");
+    store.applyOperation(&operation).unwrap();
+    database.store().execute("UPDATE sync_sql_message_part_rows SET attributesJson='invalid JSON' WHERE opId=?1",
+        sqliteParams![operation.opId]).unwrap();
+    let mut earlier = operation.clone();
+    earlier.opId = "journal:1".into();
+    earlier.originDeviceId = "journal".into();
+    earlier.createdAt = 0;
+    let mut planned = store.planOperationsSince(&SyncReceipt::default(), &[], 512).unwrap();
+    planned.push(crate::SyncOperationStore::PlannedSyncOperation::ready(earlier.clone()));
+    let (page,errors) = crate::SyncOperationStore::readPlannedSyncOperations(planned,1,usize::MAX,Ok).unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(page,vec![earlier]);
+    assert!(store.operationsSince(&SyncReceipt::default(), &[],512).is_err(), "selected corruption must remain visible");
+    AppDatabase::closeDatabase();
+}
+
+/// Existing databases gain the export index, and page selection avoids scanning later independent entities.
+#[test]
+fn large_sql_export_uses_bounded_entity_lookups_after_reopen() {
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|error|error.into_inner());
+    let (paths, database, store) = openTestStore("export-index");
+    database.store().executeBatch("DROP INDEX sync_sql_operations_entity_state").unwrap();
+    drop(store);
+    let _reopened = SqlChatSyncStore::newWithStorage(crate::RuntimeStorageHost::defaultRuntimeStorageHost(), paths, &database).unwrap();
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    for row in database.store().queryRows("SELECT sql FROM sqlite_master WHERE tbl_name='sync_sql_operations' AND sql IS NOT NULL ORDER BY type DESC",vec![]).unwrap() {
+        connection.execute_batch(&row.get::<_,String>(0).unwrap()).unwrap();
+    }
+    connection.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<30000)
+        INSERT INTO sync_sql_operations SELECT 'phone:'||i,'phone',i,'chat','message','chat:'||i,'upsert','entity_state',i,8 FROM n;
+        INSERT INTO sync_sql_operations VALUES('phone:30001','phone',30001,'chat','message','chat:1','upsert','entity_state',30001,8);").unwrap();
+    let mut statement = connection.prepare(EXPORT_OPERATIONS_SQL).unwrap();
+    let sequences = statement.query_map(rusqlite::params!["chat","phone",1,256], |row| row.get::<_,i64>(2))
+        .unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    assert_eq!(sequences,(2..=257).collect::<Vec<_>>());
+    assert!(statement.get_status(rusqlite::StatementStatus::VmStep) < 20000, "export scanned unrelated later entities");
+    AppDatabase::closeDatabase();
+}
+
 /// Keeps accepted sequence membership after SQL deliberately compacts an older entity snapshot.
 #[test]
 fn native_sql_compaction_does_not_erase_durable_receipts() {
@@ -1312,10 +1470,7 @@ fn native_sql_compaction_does_not_erase_durable_receipts() {
         syncStore.receipt().unwrap().ranges["remote-sql"],
         vec![[1, 2]]
     );
-    assert_eq!(
-        syncStore.syncOperationStore.receipt().unwrap().ranges["remote-sql"],
-        vec![[1, 2]]
-    );
+    assert!(!syncStore.syncOperationStore.receipt().unwrap().ranges.contains_key("remote-sql"));
     assert!(
         syncStore
             .syncOperationStore
@@ -1363,8 +1518,8 @@ fn chat_correction_keeps_scoped_versions_after_restart() {
     assert!(target.repairSyncedSnapshot(&captured.token().unwrap(), &authoritative).unwrap());
     assert_eq!(target.syncSnapshot().unwrap().data, authoritative.data);
     drop(target);drop(database);AppDatabase::closeDatabase();
-    let database = AppDatabase::getDatabase(target_paths.clone()).unwrap();
-    let target = SqlChatSyncStore::new(target_paths, &database).unwrap();
+    let database = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), target_paths.clone()).unwrap();
+    let target = SqlChatSyncStore::newWithStorage(crate::RuntimeStorageHost::defaultRuntimeStorageHost(), target_paths, &database).unwrap();
     assert_eq!(target.syncCoverage().unwrap(), target.syncSnapshot().unwrap().covered);
     let mut older_x = upsertOperation(1, "stale");
     older_x.originDeviceId = "delayed-device".into();
@@ -1431,11 +1586,14 @@ fn incremental_messages_with_different_local_ids_have_equal_content_digests() {
     assert_eq!(source_snapshot.data.revision, target_snapshot.data.revision);
     assert_ne!(source_snapshot.content_digest().unwrap(), target_snapshot.content_digest().unwrap());
 
-    let source_digest = SqlChatSyncStore::snapshotContentDigest(&source_snapshot).unwrap();
-    let target_digest = SqlChatSyncStore::snapshotContentDigest(&target_snapshot).unwrap();
-    let source_manifest = source_snapshot.manifest_with_digest(source_digest).unwrap();
-    let target_manifest = target_snapshot.manifest_with_digest(target_digest).unwrap();
+    let source_digest = SqlChatSyncStore::snapshotContentSummary(&source_snapshot).unwrap();
+    let target_digest = SqlChatSyncStore::snapshotContentSummary(&target_snapshot).unwrap();
+    let source_manifest = source_snapshot.manifest_with_content(source_digest).unwrap();
+    let target_manifest = target_snapshot.manifest_with_content(target_digest).unwrap();
+    assert_eq!(source.syncManifest().unwrap(), source_manifest);
+    assert_eq!(target.syncManifest().unwrap(), target_manifest);
     assert_eq!(source_manifest.digest, target_manifest.digest);
+    assert_eq!(source_manifest.contentBytes, target_manifest.contentBytes, "local row IDs must not affect authority size");
     assert_eq!(
         crate::Transaction::compare_manifests(&source_manifest, &target_manifest).unwrap(),
         crate::Transaction::Source::Equal,
@@ -1446,8 +1604,46 @@ fn incremental_messages_with_different_local_ids_have_equal_content_digests() {
     let parts = changed.data.values.get_mut("message_parts").unwrap();
     let content = parts["columns"].as_array().unwrap().iter().position(|name| name == "content").unwrap();
     parts["rows"][0][content] = serde_json::json!({"Text":"different business content"});
-    assert_ne!(SqlChatSyncStore::snapshotContentDigest(&source_snapshot).unwrap(),
-        SqlChatSyncStore::snapshotContentDigest(&changed).unwrap());
+    assert_ne!(SqlChatSyncStore::snapshotContentSummary(&source_snapshot).unwrap(),
+        SqlChatSyncStore::snapshotContentSummary(&changed).unwrap());
+    AppDatabase::closeDatabase();
+}
+
+/// Indexed manifests retain full CAS semantics across direct writes, journal updates and rollback.
+#[test]
+fn indexed_manifest_matches_snapshot_after_sql_mutations() {
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, database, store) = openTestStore("merkle-manifest");
+    insertChatMessage(&database, "manifest-chat", 1000, "before");
+    let capture = || {
+        let snapshot = store.syncSnapshot().unwrap();
+        snapshot.manifest_with_content(SqlChatSyncStore::snapshotContentSummary(&snapshot).unwrap()).unwrap()
+    };
+    let before = store.syncManifest().unwrap();
+    assert_eq!(before, capture());
+    let failed: Result<(), SqliteStoreError> = database.store().transaction(|tx| {
+        tx.execute("UPDATE message_parts SET content='rolled back'", vec![])?;
+        Err(SqliteStoreError::Message("rollback".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(store.syncManifest().unwrap(), before);
+    database.store().execute("UPDATE message_parts SET content='after'", vec![]).unwrap();
+    let changed = store.syncManifest().unwrap();
+    assert_ne!(changed.digest, before.digest);
+    assert_eq!(changed, capture());
+    store.recordMessageSnapshot("manifest-chat", 1000).unwrap();
+    let recorded = store.syncManifest().unwrap();
+    assert_ne!(recorded.token, changed.token);
+    assert_eq!(recorded, capture());
+    database.store().execute("UPDATE messages SET messageId=messageId+1000", vec![]).unwrap();
+    let local_identity = store.syncManifest().unwrap();
+    assert_eq!(local_identity.digest, recorded.digest);
+    assert_eq!(local_identity.contentBytes, recorded.contentBytes);
+    assert_ne!(local_identity.token, recorded.token);
+    assert_eq!(local_identity, capture());
+    database.store().execute("ALTER TABLE chats ADD COLUMN merkle_test TEXT", vec![]).unwrap();
+    assert_eq!(store.syncManifest().unwrap(), capture());
+    assert_ne!(store.syncManifest().unwrap().token, local_identity.token);
     AppDatabase::closeDatabase();
 }
 
@@ -1491,5 +1687,144 @@ fn correction_replaces_chat_payloads_with_an_exportable_initializer_and_replays_
     let mut collision = first.clone(); collision.createdAt += 99;
     assert!(a.applyOperation(&collision).is_err());
     a.applyOperation(&first).unwrap(); assert_eq!(sqlOperationCount(&a_db),0);
+    AppDatabase::closeDatabase();
+}
+
+/// A restore supersedes larger and newer peers, rejects old lineage, and resumes ordinary edits.
+#[test]
+fn restored_database_baseline_overrides_peers_and_rejects_old_history() {
+    use crate::Transaction::{compare_manifests, Source};
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, restored_db, restored) = openTestStore("restore-authority");
+    let mut original = upsertOperation(1, "restored");
+    original.createdAt = i64::MAX - 10;
+    restored.applyOperation(&original).unwrap();
+    let old_snapshot = restored.syncSnapshot().unwrap();
+    restored.establishRestoreBaseline(None).unwrap();
+    assert_eq!(restored_db.store().queryScalar::<i64>("SELECT count(*) FROM _operit_transaction_initialization", vec![]).unwrap(), 0);
+    let baseline = restored.syncSnapshot().unwrap();
+    let initializers = restored.operationsSince(&SyncClock::empty(), &[], 100).unwrap();
+    assert_eq!(initializers.len(), 1);
+    assert_eq!(initializers[0].operation, "initialize");
+    assert_eq!(sqlOperationCount(&restored_db), 0);
+
+    let (_, peer_db, peer) = openTestStore("restore-peer");
+    peer.applyOperation(&original).unwrap();
+    let mut future = upsertOperation(2, "much larger remote history that must be replaced");
+    future.createdAt = i64::MAX - 1;
+    peer.applyOperation(&future).unwrap();
+    insertChatMessage(&peer_db, "remote-only", 3000, "must not survive restore");
+    peer.recordChatSnapshot("remote-only").unwrap();
+    let larger = peer.syncSnapshot().unwrap();
+    let a = baseline.manifest().unwrap();
+    let b = larger.manifest().unwrap();
+    assert!(a.contentBytes < b.contentBytes);
+    assert_eq!(compare_manifests(&a, &b).unwrap(), Source::Local);
+    assert_eq!(compare_manifests(&b, &a).unwrap(), Source::Remote);
+    let required = restored.operationsSince(&peer.receipt().unwrap(), &[], 100).unwrap();
+    assert_eq!(required, initializers);
+
+    peer.applyOperation(&initializers[0]).unwrap();
+    assert_eq!(peer.syncSnapshot().unwrap().data, baseline.data);
+    assert!(peer_db.chatDao().getChatById("remote-only").unwrap().is_none());
+    peer.applyOperation(&future).unwrap();
+    restored.applyOperation(&future).unwrap();
+    let stale_initializer = crate::Transaction::compaction::Initialization::from_snapshot(old_snapshot).operation(CHAT_SYNC_DOMAIN, false).unwrap();
+    peer.applyOperation(&stale_initializer).unwrap();
+    assert_eq!(peer.syncSnapshot().unwrap().data, baseline.data);
+    assert_eq!(restored.syncSnapshot().unwrap().data, baseline.data);
+
+    let receipt = restored.receipt().unwrap();
+    insertChatMessage(&peer_db, "chat-remote", 4000, "edit after receiving restored baseline");
+    peer.recordMessageSnapshot("chat-remote", 4000).unwrap();
+    let edits = peer.operationsSince(&receipt, &[], 100).unwrap();
+    assert!(edits.iter().any(|operation| operationRestoration(&operation.originDeviceId).unwrap() == baseline.data.restoration));
+    restored.applyOperations(&edits).unwrap();
+    assert_eq!(restored_db.messagePartDao().getPartsForMessage("chat-remote", 4000, 0).unwrap()[0].content, "edit after receiving restored baseline");
+    assert_eq!(SqlChatSyncStore::snapshotContentSummary(&restored.syncSnapshot().unwrap()).unwrap(),
+        SqlChatSyncStore::snapshotContentSummary(&peer.syncSnapshot().unwrap()).unwrap());
+
+    let previous = restored.restoration().unwrap();
+    restored_db.store().withDatabaseFile(|| Ok(())).unwrap();
+    assert_eq!(restored.restoration().unwrap(), previous);
+    restored.establishRestoreBaseline(previous.clone()).unwrap();
+    assert!(restored.restoration().unwrap() > previous);
+    assert_ne!(restored.operationsSince(&SyncClock::empty(), &[], 100).unwrap()[0].opId, initializers[0].opId);
+    AppDatabase::closeDatabase();
+}
+
+/// A newer desktop title edit cannot make its smaller chat database authoritative.
+#[test]
+fn correction_preserves_larger_phone_history_after_a_newer_desktop_edit() {
+    use crate::Transaction::{compare_manifests, Source};
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|e|e.into_inner());
+    let (_, phone_db, phone) = openTestStore("larger-phone");
+    let shared = upsertOperation(1, "shared message");
+    phone.applyOperation(&shared).unwrap();
+    insertChatMessage(&phone_db, "phone-only-chat", 3000, "phone history must survive");
+    phone.recordChatSnapshot("phone-only-chat").unwrap();
+    let phone_snapshot = phone.syncSnapshot().unwrap();
+    let (_, desktop_db, desktop) = openTestStore("newer-desktop");
+    desktop.applyOperation(&shared).unwrap();
+    let mut edited = desktop_db.chatDao().getChatById("chat-remote").unwrap().unwrap();
+    edited.title = "Edited on Windows".into();
+    desktop_db.chatDao().updateChats(vec![edited]).unwrap();
+    desktop.recordChatSnapshot("chat-remote").unwrap();
+    let desktop_snapshot = desktop.syncSnapshot().unwrap();
+    assert!(phone_snapshot.data.revision < desktop_snapshot.data.revision);
+    let phone_manifest = phone_snapshot.manifest_with_content(SqlChatSyncStore::snapshotContentSummary(&phone_snapshot).unwrap()).unwrap();
+    let desktop_manifest = desktop_snapshot.manifest_with_content(SqlChatSyncStore::snapshotContentSummary(&desktop_snapshot).unwrap()).unwrap();
+    assert_eq!(compare_manifests(&phone_manifest, &desktop_manifest).unwrap(), Source::Local);
+    assert_eq!(compare_manifests(&desktop_manifest, &phone_manifest).unwrap(), Source::Remote);
+    let mut baseline = phone_snapshot.clone();
+    baseline.covered.extend(desktop_snapshot.covered.iter().cloned());
+    for (store, db, before) in [(&phone, &phone_db, &phone_snapshot), (&desktop, &desktop_db, &desktop_snapshot)] {
+        assert!(store.repairSyncedSnapshot(&before.token().unwrap(), &baseline).unwrap());
+        assert!(db.chatDao().getChatById("phone-only-chat").unwrap().is_some());
+        assert_eq!(db.messagePartDao().getPartsForMessage("phone-only-chat", 3000, 0).unwrap()[0].content, "phone history must survive");
+        assert_eq!(db.messagePartDao().getPartsForMessage("chat-remote", 2000, 0).unwrap()[0].content, "shared message");
+    }
+    assert_eq!(phone.operationsSince(&SyncClock::empty(), &[], 100).unwrap(), desktop.operationsSince(&SyncClock::empty(), &[], 100).unwrap());
+    let receipt = phone.receipt().unwrap();
+    insertChatMessage(&desktop_db, "phone-only-chat", 4000, "new desktop reply");
+    desktop.recordMessageSnapshot("phone-only-chat", 4000).unwrap();
+    let newer = desktop.operationsSince(&receipt, &[], 100).unwrap();
+    assert!(!newer.is_empty());
+    phone.applyOperations(&newer).unwrap();
+    assert_eq!(phone_db.messagePartDao().getPartsForMessage("phone-only-chat", 4000, 0).unwrap()[0].content, "new desktop reply");
+    assert_eq!(SqlChatSyncStore::snapshotContentSummary(&phone.syncSnapshot().unwrap()).unwrap(), SqlChatSyncStore::snapshotContentSummary(&desktop.syncSnapshot().unwrap()).unwrap());
+    AppDatabase::closeDatabase();
+}
+
+/// Scope clocks record the last writer of each range, so identical history must not look like drift.
+#[test]
+fn scope_clocks_and_message_ids_are_excluded_from_business_content() {
+    let _guard = DATABASE_MUTEX.lock().unwrap_or_else(|e|e.into_inner());
+    let (_, phone_db, phone) = openTestStore("clock-phone");
+    let (_, desktop_db, desktop) = openTestStore("clock-desktop");
+    let shared = upsertOperation(1, "shared message");
+    phone.applyOperation(&shared).unwrap();
+    desktop.applyOperation(&shared).unwrap();
+    phone.recordChatSnapshot("chat-remote").unwrap();
+    desktop.recordChatSnapshot("chat-remote").unwrap();
+
+    // Each peer keeps its own last-writer clock and its own autoincrement row identity.
+    desktop_db.store().executeBatch("UPDATE sync_sql_versions SET createdAt=createdAt+7000, origin='desktop-writer', sequence=sequence+500;
+        UPDATE messages SET messageId=messageId+900;").unwrap();
+    let phone_snapshot = phone.syncSnapshot().unwrap();
+    let desktop_snapshot = desktop.syncSnapshot().unwrap();
+    let wire = |snapshot: &crate::Transaction::Snapshot| serde_json::to_value(snapshot).unwrap()["data"]["values"].clone();
+    let (phone_wire, desktop_wire) = (wire(&phone_snapshot), wire(&desktop_snapshot));
+    assert_ne!(phone_wire["sync_sql_versions"], desktop_wire["sync_sql_versions"]);
+    assert_ne!(phone_wire["messages"], desktop_wire["messages"]);
+    assert_eq!(SqlChatSyncStore::snapshotContentSummary(&phone_snapshot).unwrap(),
+        SqlChatSyncStore::snapshotContentSummary(&desktop_snapshot).unwrap());
+    assert_ne!(phone_snapshot.token().unwrap(), desktop_snapshot.token().unwrap());
+
+    // A genuinely different clock set is still business drift.
+    desktop_db.store().execute("DELETE FROM sync_sql_versions", vec![]).unwrap();
+    let missing = desktop.syncSnapshot().unwrap();
+    assert_ne!(SqlChatSyncStore::snapshotContentSummary(&phone_snapshot).unwrap(),
+        SqlChatSyncStore::snapshotContentSummary(&missing).unwrap());
     AppDatabase::closeDatabase();
 }

@@ -140,15 +140,13 @@ impl PluginPackageManager {
         Arc::make_mut(&mut self.activePackageStateIds).retain(|name, _| self.availablePackages.contains_key(name));
     }
 
-    /// Replaces ToolPkg runtime maps after an external source scan.
+    /// Publishes precomputed runtime declarations without reading sources or destroying workers.
     #[allow(non_snake_case)]
-    pub fn replaceToolPkgRuntimes(
+    pub fn publishToolPkgRuntimes(
         &mut self,
-        containers: BTreeMap<String, ToolPkgContainerRuntime>,
-        subpackages: BTreeMap<String, ToolPkgSubpackageRuntime>,
-    ) {
-        self.toolPkgManager
-            .replaceRuntimeMaps(containers, subpackages);
+        prepared: crate::toolpkg::ToolPkgManager::PreparedToolPkgRuntimeMaps,
+    ) -> Vec<Arc<dyn crate::javascript::JsExecutionEngine>> {
+        self.toolPkgManager.publishRuntimeMaps(prepared)
     }
 
     /// Removes one package or an entire ToolPkg container.
@@ -298,6 +296,7 @@ fn applyPackageState(package: &ToolPackage, stateId: Option<&str>) -> ToolPackag
     ToolPackage {
         tools,
         name: package.name.clone(), description: package.description.clone(),
+        api_version: package.api_version.clone(),
         states: package.states.clone(), env: package.env.clone(),
         is_built_in: package.is_built_in, enabled_by_default: package.enabled_by_default,
         display_name: package.display_name.clone(), category: package.category.clone(),
@@ -368,6 +367,7 @@ mod tests {
         }
     }
 
+    #[operit_host_api::async_trait]
     impl FileSystemHost for RejectingFileSystemHost {
         /// Returns the test host label.
         fn envLabel(&self) -> &str {
@@ -465,12 +465,12 @@ mod tests {
         }
 
         /// Rejects host file opening.
-        fn openFile(&self, _path: &str) -> HostResult<()> {
+        async fn openFile(&self, _path: &str) -> HostResult<()> {
             Self::unsupported()
         }
 
         /// Rejects host file sharing.
-        fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
+        async fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
             Self::unsupported()
         }
     }
@@ -545,9 +545,9 @@ mod tests {
             _script: &str,
             _functionName: &str,
             _params: &BTreeMap<String, Value>,
-            _textResources: Option<Arc<BTreeMap<String, String>>>,
-        ) -> JsExecutionResult<ToolPkgMainRegistrationCapture> {
-            Ok(ToolPkgMainRegistrationCapture::default())
+            _textResources: Option<Arc<dyn crate::javascript::ToolPkgTextResourceHost>>,
+        ) -> crate::javascript::JsExecutionCompletion<JsExecutionResult<ToolPkgMainRegistrationCapture>> {
+            Box::pin(std::future::ready(Ok(ToolPkgMainRegistrationCapture::default())))
         }
 
         /// Rejects live-session rendering in this recording-only engine.
@@ -681,6 +681,7 @@ mod tests {
         let mut manager = packageManager();
         manager.registerPackage(ToolPackage {
             name: "demo".into(), tools: vec![tool("run", "base"), tool("hidden", "hidden")],
+            api_version: "2.0.0".into(),
             states: vec![ToolPackageState {
                 id: "state".into(), inherit_tools: true, exclude_tools: vec!["hidden".into()],
                 tools: vec![tool("run", "override"), tool("added", "added")], ..Default::default()
@@ -689,6 +690,7 @@ mod tests {
         assert_eq!(manager.effectiveTool("demo", "run").unwrap().script, "override");
         assert_eq!(manager.effectiveTool("demo", "added").unwrap().script, "added");
         assert!(manager.effectiveTool("demo", "hidden").is_err());
+        assert_eq!(manager.effectivePackage("demo").unwrap().api_version, "2.0.0");
         for tool in manager.effectivePackage("demo").unwrap().tools {
             assert_eq!(manager.effectiveTool("demo", &tool.name).unwrap().script, tool.script);
         }

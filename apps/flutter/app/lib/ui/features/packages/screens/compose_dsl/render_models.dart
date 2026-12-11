@@ -49,8 +49,10 @@ class _ComposeDslRenderResult {
 
 /// Canonical node names indexed by the Kotlin-compatible normalized token.
 const _composeNodeTypes = <String, String>{
+  'mediastage': 'MediaStage',
   'richtext': 'RichText',
   'codetext': 'CodeText',
+  'codeeditor': 'CodeEditor',
   'selectabletext': 'SelectableText',
   'menuanchor': 'MenuAnchor',
   'tooltip': 'Tooltip',
@@ -58,6 +60,7 @@ const _composeNodeTypes = <String, String>{
   'inkwell': 'InkWell',
   'svg': 'Svg',
   'gradientrule': 'GradientRule',
+  'glowborder': 'GlowBorder',
   'loadingindicator': 'LoadingIndicator',
   'activitydots': 'ActivityDots',
   'draggable': 'Draggable',

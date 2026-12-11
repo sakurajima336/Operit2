@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub struct SttConfigManager {
     paths: RuntimeStorePaths,
     dataStore: PreferencesDataStore,
+    storage: std::sync::Arc<dyn operit_host_api::RuntimeStorageHost>,
 }
 
 impl SttConfigManager {
@@ -32,20 +33,19 @@ impl SttConfigManager {
     }
 
     const PREFERENCES_VERSION: u32 = 2;
-    /// Creates an STT configuration manager backed by explicit runtime paths.
-    pub fn new(paths: RuntimeStorePaths) -> Self {
+    /// Creates an STT configuration manager backed by an explicit runtime storage host.
+    pub fn newWithStorage(
+        paths: RuntimeStorePaths,
+        storage: std::sync::Arc<dyn operit_host_api::RuntimeStorageHost>,
+    ) -> Self {
         Self {
             dataStore: Self::preferenceStore(
-                operit_store::RuntimeStorageHost::defaultRuntimeStorageHost(),
+                storage.clone(),
                 operit_store::RuntimeStorageHost::runtimeStoragePath(&paths.stt_configs_preferences_path()),
             ),
             paths,
+            storage,
         }
-    }
-
-    /// Creates an STT configuration manager using default runtime paths.
-    pub fn getInstance() -> Self {
-        Self::new(RuntimeStorePaths::default())
     }
 
     /// Returns the preference key for ordered STT configuration ids.
@@ -243,11 +243,9 @@ impl SttConfigManager {
     /// Returns installed local speech-to-text models as provider model entries.
     fn getInstalledLocalSttModels(&self) -> Result<Vec<AvailableSttModel>, String> {
         let platform = LocalPlatformTarget::current()?.platform;
-        let registry = LocalModelRegistryStore::forRuntimeStorage(
-            operit_store::RuntimeStorageHost::defaultRuntimeStorageHost(),
-        )
-        .read()
-        .map_err(|error| error.to_string())?;
+        let registry = LocalModelRegistryStore::forRuntimeStorage(self.storage.clone())
+            .read()
+            .map_err(|error| error.to_string())?;
         let mut models = registry
             .installedModels
             .into_iter()
@@ -287,7 +285,14 @@ fn normalizeConfig(config: SttConfig) -> Result<SttConfig, String> {
     let providerType = SttProviderType::normalize(&config.providerType);
     SttCatalog::provider(&providerType)?;
     let name = requiredText(&config.name, "STT config name")?;
-    let model = requiredText(&config.model, "STT model")?;
+    let model = if providerType == SttProviderType::LOCAL_MODEL
+        || SttProviderType::usesJsonAudio(&providerType)
+        || !config.modelFieldName.trim().is_empty()
+    {
+        requiredText(&config.model, "STT model")?
+    } else {
+        config.model.trim().to_string()
+    };
     if providerType == SttProviderType::LOCAL_MODEL {
         if !config.endpoint.trim().is_empty() {
             return Err("LOCAL_MODEL STT endpoint must be empty".to_string());
@@ -302,7 +307,7 @@ fn normalizeConfig(config: SttConfig) -> Result<SttConfig, String> {
             return Err("LOCAL_MODEL STT model must use non-empty modelId@version".to_string());
         }
     } else {
-        validateRemoteConfig(&config)?;
+        validateRemoteConfig(&config, &providerType)?;
     }
     Ok(SttConfig {
         id: config.id.trim().to_string(),
@@ -314,6 +319,7 @@ fn normalizeConfig(config: SttConfig) -> Result<SttConfig, String> {
         fileFieldName: config.fileFieldName.trim().to_string(),
         modelFieldName: config.modelFieldName.trim().to_string(),
         languageFieldName: config.languageFieldName.trim().to_string(),
+        requestBody: config.requestBody.map(|body| body.trim().to_string()),
         responseTextJsonPath: config.responseTextJsonPath.trim().to_string(),
         headers: normalizeHeaders(config.headers)?,
         createdAt: config.createdAt,
@@ -321,8 +327,8 @@ fn normalizeConfig(config: SttConfig) -> Result<SttConfig, String> {
     })
 }
 
-/// Validates one remote multipart STT provider configuration.
-fn validateRemoteConfig(config: &SttConfig) -> Result<(), String> {
+/// Validates one remote STT provider configuration and its request format.
+fn validateRemoteConfig(config: &SttConfig, providerType: &str) -> Result<(), String> {
     let endpoint = requiredText(&config.endpoint, "STT endpoint")?;
     let url =
         url::Url::parse(&endpoint).map_err(|error| format!("invalid STT endpoint: {error}"))?;
@@ -330,8 +336,11 @@ fn validateRemoteConfig(config: &SttConfig) -> Result<(), String> {
         "http" | "https" => {}
         scheme => return Err(format!("unsupported STT endpoint scheme: {scheme}")),
     }
-    requiredText(&config.fileFieldName, "STT file field name")?;
-    requiredText(&config.modelFieldName, "STT model field name")?;
+    if SttProviderType::usesJsonAudio(providerType) {
+        config.jsonAudioTemplate()?;
+    } else {
+        requiredText(&config.fileFieldName, "STT file field name")?;
+    }
     requiredText(&config.responseTextJsonPath, "STT response text JSON path")?;
     Ok(())
 }
@@ -409,4 +418,51 @@ fn writeConfig(
 ) -> Result<(), PreferencesDataStoreError> {
     preferences.set(&configKey(&config.id), serde_json::to_value(config)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Creates an unsaved STT configuration from its production catalog entry.
+    fn catalogConfig(provider: &str) -> SttConfig {
+        let entry = SttCatalog::provider(provider).unwrap();
+        SttConfig {
+            id: String::new(),
+            name: entry.displayName,
+            providerType: entry.providerTypeId,
+            endpoint: entry.defaultEndpoint,
+            apiKey: "test-key".into(),
+            model: entry.defaultModel,
+            fileFieldName: entry.defaultFileFieldName,
+            modelFieldName: entry.defaultModelFieldName,
+            languageFieldName: entry.defaultLanguageFieldName,
+            requestBody: entry.defaultRequestBody,
+            responseTextJsonPath: entry.defaultResponseTextJsonPath,
+            headers: entry.defaultHeaders,
+            createdAt: 0,
+            updatedAt: 0,
+        }
+    }
+
+    /// Accepts file-only recognition while retaining required models for other providers.
+    #[test]
+    fn validatesModelAccordingToDeclaredMultipartField() {
+        let deepseek = normalizeConfig(catalogConfig("DEEPSEEK_STT")).unwrap();
+        assert!(deepseek.model.is_empty());
+        assert!(deepseek.modelFieldName.is_empty());
+        assert!(deepseek.languageFieldName.is_empty());
+        for provider in [
+            "OPENAI_COMPATIBLE", "GROQ_STT", "SILICONFLOW_STT", "ZHIPU_STT",
+        ] {
+            let mut config = catalogConfig(provider);
+            assert!(normalizeConfig(config.clone()).is_ok(), "{provider}");
+            config.model.clear();
+            assert_eq!(
+                normalizeConfig(config).unwrap_err(),
+                "STT model is empty",
+                "{provider}"
+            );
+        }
+    }
 }

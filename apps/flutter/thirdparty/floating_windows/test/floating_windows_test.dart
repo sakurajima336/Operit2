@@ -39,6 +39,59 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final platform in [
+    TargetPlatform.android,
+    TargetPlatform.windows,
+    TargetPlatform.macOS,
+    TargetPlatform.linux,
+  ]) {
+    test(
+      'current native surface changes presentation without another engine on $platform',
+      () async {
+        debugDefaultTargetPlatformOverride = platform;
+        const launch = FloatingWindowLaunch(
+          payload: {},
+          options: FloatingWindowOptions(width: 340, height: 460),
+        );
+        await FloatingWindows.updateCurrent(
+          launch,
+          const FloatingWindowOptions(draggable: false),
+          fill: true,
+        );
+        await FloatingWindows.updateCurrent(
+          launch,
+          const FloatingWindowOptions(
+            x: 30,
+            y: 40,
+            width: 340,
+            height: 460,
+            draggable: true,
+          ),
+          fill: false,
+        );
+        expect(calls.map((call) => call.method), ['update', 'update']);
+        expect(calls.first.arguments, {'fill': true, 'draggable': false});
+        expect(calls.last.arguments, {
+          'fill': false,
+          'x': 30.0,
+          'y': 40.0,
+          'width': 340.0,
+          'height': 460.0,
+          'draggable': true,
+        });
+        await expectLater(
+          FloatingWindows.updateCurrent(
+            launch,
+            const FloatingWindowOptions(width: 300),
+            fill: true,
+          ),
+          throwsArgumentError,
+        );
+        expect(calls.length, 2);
+      },
+    );
+  }
+
   test(
     'partial geometry preserves input flags and rejects non-finite or invalid sizes',
     () {
@@ -129,6 +182,64 @@ void main() {
       isNull,
     );
   });
+
+  test(
+    'native screen rectangles preserve negative origins and large physical sizes across transport',
+    () async {
+      const bounds = FloatingScreenBounds(-1920, 24, 7680, 4320);
+      final window = await FloatingWindows.open(
+        payload: {},
+        options: const FloatingWindowOptions(
+          screenBounds: bounds,
+          clickThrough: true,
+        ),
+      );
+      final arguments =
+          calls.singleWhere((call) => call.method == 'create').arguments as Map;
+      final launch = FloatingWindows.parseLaunch([
+        'floating_windows.window',
+        arguments['arguments'] as String,
+      ])!;
+      expect(launch.options.screenBounds!.toMap(), bounds.toMap());
+      expect(
+        launch.options.width,
+        isNull,
+        reason: 'Native regions must not inherit the default 240 px size',
+      );
+      await window.update(
+        const FloatingWindowOptions(
+          screenBounds: FloatingScreenBounds(40, 80, 1080, 1920),
+        ),
+      );
+      final update = calls
+          .where((call) => call.method == 'invoke')
+          .map((call) => call.arguments as Map)
+          .last;
+      expect(update['arguments'], {
+        'screenBounds': {
+          'left': 40.0,
+          'top': 80.0,
+          'right': 1080.0,
+          'bottom': 1920.0,
+        },
+      });
+      await window.close();
+      for (final invalid in [
+        const FloatingScreenBounds(10, 0, 0, 20),
+        FloatingScreenBounds(0, 0, double.nan, 20),
+      ]) {
+        expect(invalid.toMap, throwsArgumentError);
+      }
+      await expectLater(
+        FloatingWindows.open(
+          payload: {},
+          fill: true,
+          options: const FloatingWindowOptions(screenBounds: bounds),
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
 
   test(
     'unsupported hosts report capabilities without invoking native methods',

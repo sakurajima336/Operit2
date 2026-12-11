@@ -25,16 +25,22 @@ class _BrowserSurfaceInteraction {
 class BrowserSessions {
   /// Creates a Core-only browser session client.
   BrowserSessions({
+    this.targetNodeId,
     GeneratedCoreProxyClients clients = const GeneratedCoreProxyClients(
       ProxyCoreRuntimeBridge(),
     ),
   }) : _clients = clients;
 
   final GeneratedCoreProxyClients _clients;
+  final String? targetNodeId;
+  late final String surfaceConsumerId =
+      '${DateTime.now().microsecondsSinceEpoch}-${identityHashCode(this)}';
   StreamController<RuntimeBrowserCommand>? _interactionInput;
   final Queue<_BrowserSurfaceInteraction> _orderedInteractions =
       Queue<_BrowserSurfaceInteraction>();
   _BrowserSurfaceInteraction? _pendingPointerMoveInteraction;
+  final _pendingSurfaceFeedback =
+      <(String, String), _BrowserSurfaceInteraction>{};
   bool _interactionDraining = false;
 
   GeneratedServicesRuntimeBrowserServiceCoreProxy get _browser =>
@@ -42,7 +48,7 @@ class BrowserSessions {
 
   /// Lists sessions owned by the runtime app browser host.
   Future<List<RuntimeBrowserSessionInfo>> listSessions() {
-    return _browser.listBrowserSessions();
+    return _browser.listBrowserSessions(targetNodeId: targetNodeId);
   }
 
   /// Creates a session in the runtime app browser host.
@@ -52,6 +58,7 @@ class BrowserSessions {
     Map<String, String> headers = const <String, String>{},
   }) {
     return _browser.createBrowserSession(
+      targetNodeId: targetNodeId,
       initialUrl: initialUrl,
       userAgent: userAgent,
       headers: headers,
@@ -65,6 +72,7 @@ class BrowserSessions {
     Map<String, String> headers = const <String, String>{},
   }) {
     return _browser.updateBrowserSession(
+      targetNodeId: targetNodeId,
       sessionId: sessionId,
       userAgent: userAgent,
       headers: headers,
@@ -85,7 +93,11 @@ class BrowserSessions {
 
   /// Watches semantic state and surface events for one browser session.
   Stream<BrowserSessionEvent> watchEvents(String sessionId) {
-    return _browser.browserSessionEvents(sessionId: sessionId);
+    return _browser.browserSessionEvents(
+      sessionId: sessionId,
+      consumerId: surfaceConsumerId,
+      targetNodeId: targetNodeId,
+    );
   }
 
   /// Activates one owner browser session.
@@ -97,6 +109,12 @@ class BrowserSessions {
   Future<RuntimeBrowserCommandResult> navigate(String sessionId, String url) {
     return _submit(action: 'navigate', sessionId: sessionId, url: url);
   }
+
+  /// Hands an explicit application link to the browser owner's operating system.
+  Future<RuntimeBrowserCommandResult> openExternal(
+    String sessionId,
+    String url,
+  ) => _submit(action: 'openExternal', sessionId: sessionId, url: url);
 
   /// Navigates one owner browser session backward.
   Future<RuntimeBrowserCommandResult> goBack(String sessionId) {
@@ -151,9 +169,26 @@ class BrowserSessions {
     return _submit(action: 'clearCookies', sessionId: sessionId);
   }
 
+  /// Reads or controls authoritative downloads on the browser owner.
+  Future<RuntimeBrowserCommandResult> downloads(
+    String sessionId, {
+    String operation = 'list',
+    String? url,
+  }) {
+    return _submit(
+      action: 'downloads',
+      sessionId: sessionId,
+      url: url,
+      payloadJson: jsonEncode(<String, String>{'operation': operation}),
+    );
+  }
+
   /// Closes one owner browser session through Core.
   Future<void> close(String sessionId) {
-    return _browser.closeBrowserSession(sessionId: sessionId);
+    return _browser.closeBrowserSession(
+      sessionId: sessionId,
+      targetNodeId: targetNodeId,
+    );
   }
 
   /// Submits a complete typed browser command through Core Link.
@@ -165,6 +200,7 @@ class BrowserSessions {
     String payloadJson = '',
   }) async {
     final result = await _browser.submitBrowserCommand(
+      targetNodeId: targetNodeId,
       command: RuntimeBrowserCommand(
         action: action,
         sessionId: sessionId,
@@ -190,17 +226,38 @@ class BrowserSessions {
     if (current != null) {
       return current;
     }
-    final input = StreamController<RuntimeBrowserCommand>();
-    unawaited(_browser.submitBrowserInteractions(commands: input.stream));
+    final input = StreamController<RuntimeBrowserCommand>(
+      onListen: () => scheduleMicrotask(_scheduleInteractionDrain),
+      onResume: _scheduleInteractionDrain,
+    );
+    unawaited(
+      _browser.submitBrowserInteractions(
+        commands: input.stream,
+        targetNodeId: targetNodeId,
+      ),
+    );
     _interactionInput = input;
     return input;
   }
 
   /// Enqueues one browser interaction with pointer movement compaction.
   void _enqueueInteraction(_BrowserSurfaceInteraction interaction) {
-    if (_isPointerMoveInteraction(interaction)) {
+    final payload = interaction.payload;
+    if (payload['type'] == 'surfaceFeedback') {
+      _pendingSurfaceFeedback[(
+            interaction.sessionId,
+            payload['viewerId'] as String,
+          )] =
+          interaction;
+    } else if (_isPointerMoveInteraction(interaction)) {
       _pendingPointerMoveInteraction = interaction;
     } else {
+      if (payload['type'] == 'surfaceStop') {
+        _pendingSurfaceFeedback.remove((
+          interaction.sessionId,
+          payload['viewerId'] as String,
+        ));
+      }
       _flushPendingPointerMoveInteraction();
       _orderedInteractions.add(interaction);
     }
@@ -209,7 +266,7 @@ class BrowserSessions {
 
   /// Schedules the browser interaction drain.
   void _scheduleInteractionDrain() {
-    if (_interactionDraining) {
+    if (_interactionDraining || (_interactionInput?.isPaused ?? false)) {
       return;
     }
     _interactionDraining = true;
@@ -220,6 +277,7 @@ class BrowserSessions {
   Future<void> _drainInteractions() async {
     try {
       while (true) {
+        if (_interactionStream().isPaused) return;
         final interaction = _takeInteraction();
         if (interaction == null) {
           return;
@@ -228,7 +286,7 @@ class BrowserSessions {
       }
     } finally {
       _interactionDraining = false;
-      if (_hasQueuedInteractions) {
+      if (_hasQueuedInteractions && !(_interactionInput?.isPaused ?? false)) {
         _scheduleInteractionDrain();
       }
     }
@@ -253,12 +311,17 @@ class BrowserSessions {
 
   /// Returns whether any browser interaction is waiting to be sent.
   bool get _hasQueuedInteractions =>
-      _orderedInteractions.isNotEmpty || _pendingPointerMoveInteraction != null;
+      _orderedInteractions.isNotEmpty ||
+      _pendingPointerMoveInteraction != null ||
+      _pendingSurfaceFeedback.isNotEmpty;
 
   /// Takes the next browser interaction for transmission.
   _BrowserSurfaceInteraction? _takeInteraction() {
     if (_orderedInteractions.isNotEmpty) {
       return _orderedInteractions.removeFirst();
+    }
+    if (_pendingSurfaceFeedback.isNotEmpty) {
+      return _pendingSurfaceFeedback.remove(_pendingSurfaceFeedback.keys.first);
     }
     final interaction = _pendingPointerMoveInteraction;
     _pendingPointerMoveInteraction = null;

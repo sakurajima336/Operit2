@@ -36,13 +36,7 @@ pub struct Initialization {
     pub definition: Option<serde_json::Value>,
 }
 impl Initialization {
-    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
-        Self {
-            data: snapshot.data.clone(),
-            covered: snapshot.covered.clone(),
-            definition: None,
-        }
-    }
+    pub fn from_snapshot(snapshot: impl Into<Self>) -> Self { snapshot.into() }
     pub fn snapshot(&self, node: &str, generation: u64) -> Snapshot {
         Snapshot {
             damage: None,
@@ -52,11 +46,14 @@ impl Initialization {
             covered: self.covered.clone(),
         }
     }
-    pub fn operation(&self, domain: &str, encrypted: bool) -> super::Result<SyncOperation> {
+    pub fn operation(mut self, domain: &str, encrypted: bool) -> super::Result<SyncOperation> {
         #[cfg(feature="full")]
-        if self.data.sql.is_some() { return super::sql_snapshot::operation(self,domain,encrypted); }
-        let payload = serde_json::json!({"storagePath":self.data.owner.path,"schemaVersion":self.data.owner.format,
+        if self.data.sql.is_some() { return super::sql_snapshot::operation(&self,domain,encrypted); }
+        let values = std::mem::take(&mut self.data.values);
+        let mut payload = serde_json::json!({"storagePath":self.data.owner.path,"schemaVersion":self.data.owner.format,
             "encrypted":encrypted,"initialization":self});
+        payload["initialization"]["data"]["values"] = serde_json::Value::Object(values.into_iter().collect());
+        payload.sort_all_objects();
         let origin = format!("~init:{}", digest(&(domain, &payload))?);
         Ok(SyncOperation {
             opId: format!("{origin}:1"),
@@ -81,7 +78,7 @@ impl Initialization {
         let Some(path) = data.get("owner").and_then(|v|v.get("path")).and_then(serde_json::Value::as_str) else { return Ok(false); };
         let Some(format) = data.get("owner").and_then(|v|v.get("format")).and_then(serde_json::Value::as_u64) else { return Ok(false); };
         let created = data.get("revision").and_then(|v|v.get("createdAt")).and_then(serde_json::Value::as_i64).unwrap_or(0);
-        let origin = format!("~init:{}", digest(&(&operation.domain, &operation.payload))?);
+        let origin = format!("~init:{}", digest(&(&operation.domain, super::CanonicalValue(&operation.payload)))?);
         Ok(payload.len() == 4 && payload.get("encrypted").is_some_and(serde_json::Value::is_boolean)
             && payload.get("storagePath").and_then(serde_json::Value::as_str) == Some(path)
             && payload.get("schemaVersion").and_then(serde_json::Value::as_u64) == Some(format)
@@ -115,6 +112,16 @@ impl Initialization {
         }
         Ok(Some(value))
     }
+}
+
+impl From<Snapshot> for Initialization {
+    fn from(snapshot: Snapshot) -> Self {
+        Self { data: snapshot.data, covered: snapshot.covered, definition: None }
+    }
+}
+
+impl From<&Snapshot> for Initialization {
+    fn from(snapshot: &Snapshot) -> Self { snapshot.clone().into() }
 }
 
 /// A footprint includes every effect of an atomic transaction. Only absolute
@@ -318,11 +325,15 @@ pub(crate) fn retired(
         return Ok(false);
     };
     let fingerprint = row.valueAt(0)?.asString()?;
-    if !fingerprint.is_empty() && fingerprint != super::operation_digest(operation).map_err(error)? {
-        return Err(error(format!(
-            "Conflicting immutable operation {}",
-            operation.opId
-        )));
+    if !fingerprint.is_empty() {
+        let canonical = super::operation_digest(operation).map_err(error)?;
+        if fingerprint != canonical {
+            if fingerprint != super::digest(operation).map_err(error)? {
+                return Err(error(format!("Conflicting immutable operation {}", operation.opId)));
+            }
+            tx.execute("UPDATE _operit_compacted SET fingerprint=?1 WHERE id=?2",
+                vec![text(&canonical), text(&operation.opId)])?;
+        }
     }
     Ok(row.valueAt(1)?.asI64()? != 0)
 }
@@ -515,7 +526,7 @@ pub(crate) fn save_initialization(
     tx.execute("INSERT INTO _operit_transaction_initialization(id,operation_id,origin,sequence,original) VALUES(1,?1,?2,?3,?4)
         ON CONFLICT(id) DO UPDATE SET operation_id=excluded.operation_id,origin=excluded.origin,sequence=excluded.sequence,original=excluded.original",
         vec![text(&operation.opId),text(&operation.originDeviceId),SqliteValue::Integer(operation.sequence),SqliteValue::Text(original)])?;
-    tx.execute("INSERT INTO _operit_initialization_metadata VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data",vec![text(&serde_json::to_string(&serde_json::json!({"owner":data.owner,"revision":data.revision,"originalFingerprint":super::digest(operation).map_err(fail)?})).map_err(|e|fail(e.to_string()))?)])?;
+    tx.execute("INSERT INTO _operit_initialization_metadata VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data",vec![text(&serde_json::to_string(&serde_json::json!({"owner":data.owner,"revision":data.revision,"restoration":data.restoration,"originalFingerprint":super::digest(operation).map_err(fail)?})).map_err(|e|fail(e.to_string()))?)])?;
     tx.execute("DELETE FROM _operit_initialization_coverage", vec![])?;
     for id in covered {
         tx.execute(
@@ -533,6 +544,74 @@ pub(crate) fn initialization_identity(
     use crate::SqliteStore::SqliteRowGet;
     store.queryOne("SELECT operation_id,origin,sequence FROM _operit_transaction_initialization WHERE id=1",vec![])?.map(|row|
         Ok((row.get(0)?,row.get(1)?,row.get(2)?))).transpose()
+}
+
+/// Why a sealed checkpoint still has to ship to one peer in full.
+#[cfg(feature = "full")]
+pub(crate) enum CheckpointTransferReason {
+    /// Coverage proves nothing; the receiver's state is unknowable from here.
+    EmptyCoverage,
+    /// The receiver misses a covered original that sealed away locally.
+    MissingCovered(String),
+}
+
+#[cfg(feature = "full")]
+impl CheckpointTransferReason {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::EmptyCoverage => "empty-coverage",
+            Self::MissingCovered(_) => "missing-covered",
+        }
+    }
+}
+
+/// Reports whether a peer still needs this sealed checkpoint shipped in full.
+///
+/// The initialization identity is the digest of its complete payload, so every
+/// local seal rotates it. Exporting on identity alone turns each routine seal
+/// of a large synchronized database into a complete database transfer on every
+/// peer, even when ordinary record exchange already delivered the same
+/// history. The checkpoint only carries irreplaceable state while the receiver
+/// is missing a covered original: sealed originals are no longer exported as
+/// records, so without the checkpoint the receiver could never rebuild them.
+/// Chained checkpoint identities are ignored because every seal's coverage
+/// transitively retains its ancestor's covered originals, so an adopted
+/// checkpoint contributes no state beyond those same originals. An empty
+/// coverage table cannot prove the receiver's state either way and stays
+/// conservative. The returned reason identifies the triggering gap for logs.
+#[cfg(feature = "full")]
+pub(crate) fn initialization_transfer_reason<K: crate::SyncOperationStore::SyncOperationKnowledge>(
+    store: &crate::SqliteStore::SqliteStore,
+    clock: &K,
+) -> Result<Option<CheckpointTransferReason>, crate::SqliteStore::SqliteStoreError> {
+    use crate::SqliteStore::SqliteRowGet;
+    let mut covered = 0usize;
+    let mut missing = None;
+    store.visitRows("SELECT id FROM _operit_initialization_coverage", vec![], &mut |row| {
+        let id = row.valueAt(0)?.asString()?;
+        if id.starts_with("~init:") { return Ok(()); }
+        covered += 1;
+        let known = match id.rsplit_once(':') {
+            Some((origin, sequence)) => sequence.parse::<i64>().is_ok_and(|sequence| clock.containsSequence(origin, sequence)),
+            None => false,
+        };
+        if !known && missing.is_none() { missing = Some(id); }
+        Ok(())
+    })?;
+    Ok(match missing {
+        Some(id) => Some(CheckpointTransferReason::MissingCovered(id)),
+        None if covered == 0 => Some(CheckpointTransferReason::EmptyCoverage),
+        None => None,
+    })
+}
+
+/// Boolean convenience over [`initialization_transfer_reason`].
+#[cfg(feature = "full")]
+pub(crate) fn initialization_transfer_required<K: crate::SyncOperationStore::SyncOperationKnowledge>(
+    store: &crate::SqliteStore::SqliteStore,
+    clock: &K,
+) -> Result<bool, crate::SqliteStore::SqliteStoreError> {
+    Ok(initialization_transfer_reason(store, clock)?.is_some())
 }
 
 #[cfg(all(test, feature = "full"))]
@@ -562,11 +641,10 @@ pub(crate) fn observe_coverage(
     store: &crate::SqliteStore::SqliteStore,
     receipt: &mut crate::SyncOperationStore::SyncReceipt,
 ) -> Result<(), crate::SqliteStore::SqliteStoreError> {
-    use crate::SqliteStore::SqliteRowGet;
-    for row in store.queryRows("SELECT id FROM _operit_initialization_coverage", vec![])? {
-        observe_id(receipt, &row.get::<_, String>(0)?);
-    }
-    Ok(())
+    store.visitRows("SELECT id FROM _operit_initialization_coverage", vec![], &mut |row| {
+        observe_id(receipt, &row.valueAt(0)?.asString()?);
+        Ok(())
+    })
 }
 
 pub(crate) fn observe_id(receipt: &mut crate::SyncOperationStore::SyncReceipt, id: &str) {

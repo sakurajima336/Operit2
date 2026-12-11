@@ -19,3 +19,24 @@ Future<String?> sidebarNewChatWorkspaceId({
   }
   return null;
 }
+
+/// Selects the latest untitled, empty draft for startup navigation.
+core_proxy.ChatHistoryListItem? pickReusableEmptyChat({
+  required Iterable<core_proxy.ChatHistoryListItem> histories,
+}) {
+  core_proxy.ChatHistoryListItem? target;
+  var targetUpdatedAt = -1;
+  for (final history in histories) {
+    final title = history.title.trim();
+    if (history.messageCount != 0 ||
+        (title.isNotEmpty && title != 'New Chat')) {
+      continue;
+    }
+    final updatedAt = int.tryParse(history.updatedAt) ?? 0;
+    if (updatedAt > targetUpdatedAt) {
+      targetUpdatedAt = updatedAt;
+      target = history;
+    }
+  }
+  return target;
+}

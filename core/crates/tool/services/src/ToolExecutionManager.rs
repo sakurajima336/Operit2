@@ -2,49 +2,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::future::Future;
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 
-use operit_tools::tools::climode::CliToolModeSupport::{
-    CliToolModeSupport, PROXY_TOOL_NAME, SEARCH_TOOL_NAME,
-};
-use operit_tools::tools::packTool::RuntimePackageManager::RuntimePackageManager;
 use operit_tools::tools::AIToolHandler::AIToolHandler;
 use operit_tools::tools::ToolResultDataClasses::stringResultData;
 use operit_tools::ConversationMarkupManager::{ConversationMarkupManager, ToolResult};
 use operit_util::AppLogger::AppLogger;
-use operit_util::ChatMarkupRegex::{attr_value, tag_ranges, ChatMarkupRegex};
 
 const TAG: &str = "ToolExecutionManager";
 const PACKAGE_PROXY_TOOL_NAME: &str = "package_proxy";
-const CLI_PROXY_TOOL_NAME: &str = PROXY_TOOL_NAME;
-const CLI_SEARCH_TOOL_NAME: &str = SEARCH_TOOL_NAME;
-const PACKAGE_CALLER_NAME_PARAM: &str = "__operit_package_caller_name";
-const PACKAGE_CHAT_ID_PARAM: &str = "__operit_package_chat_id";
-const PACKAGE_CALLER_PARTICIPANT_ID_PARAM: &str = "__operit_package_caller_participant_id";
-const PACKAGE_CALLER_OWNER_PARAM: &str = "__operit_package_caller_owner";
 
 tokio::task_local! {
     static TOOL_RUNTIME_CONTEXT: ToolRuntimeContext;
     static TOOL_INVOCATION_CONTEXT: ToolInvocationContext;
 }
 
-/// Selects the tool surface available to a model response.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ToolExposureMode {
-    /// Native tool-call markup with the full registered tool catalog.
-    FULL,
-    /// Command-line proxy mode with a restricted public tool surface.
-    CLI,
-}
 
 /// Context made available while a batch of tool invocations is executing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolRuntimeContext {
+    /// Keeps the authenticated caller label outside business tool arguments.
+    #[serde(default)]
+    pub callerName: Option<String>,
     pub callerChatId: Option<String>,
     pub callerParticipantId: Option<String>,
     pub workspacePath: Option<String>,
     pub workspaceFolders: Vec<String>,
-    pub toolExposureMode: ToolExposureMode,
     /// Identifies the native-authenticated configuration owner captured for this execution.
     pub extensionOwner: String,
     /// Preserves current execution data for the active turn; never persisted on a message.
@@ -107,25 +91,20 @@ pub struct ToolCall {
 
 impl ToolCall {
     /// Resolves an explicit proxy envelope once before the sole lifecycle; nested proxies are rejected.
-    pub(crate) fn resolveTarget(&self, context: &ToolInvocationContext) -> Result<Self, String> {
-        if !matches!(self.name.as_str(), PACKAGE_PROXY_TOOL_NAME | CLI_PROXY_TOOL_NAME) { return Ok(self.clone()); }
-        if self.name == CLI_PROXY_TOOL_NAME && context.turnSnapshot().map(|turn| &turn.toolExposureMode) != Some(&ToolExposureMode::CLI) {
-            return Err(CliToolModeSupport::buildCliModeUnavailableMessage(false));
-        }
+    pub(crate) fn resolveTarget(&self) -> Result<Self, String> {
+        if self.name != PACKAGE_PROXY_TOOL_NAME { return Ok(self.clone()); }
         for key in self.parameters.keys() {
-            if !matches!(key.as_str(), "tool_name" | "params" | PACKAGE_CALLER_NAME_PARAM | PACKAGE_CHAT_ID_PARAM | PACKAGE_CALLER_PARTICIPANT_ID_PARAM | PACKAGE_CALLER_OWNER_PARAM) {
+            if !matches!(key.as_str(), "tool_name" | "params" | "timeout_ms") {
                 return Err(format!("Unexpected proxy parameter: {key}. Put target tool parameters inside params as a JSON object."));
             }
         }
         let name = self.parameters.get("tool_name").and_then(serde_json::Value::as_str)
-            .ok_or("Proxy tool_name must be text")?;
+            .ok_or("Proxy tool_name must be text at the top level of package_proxy, outside params. Put only target tool arguments inside params.")?;
         if name.trim().is_empty() || name.trim() != name { return Err("Proxy tool_name must be exact nonblank text".into()); }
-        if CliToolModeSupport::isReservedProxyTarget(name) { return Err(format!("Proxy cannot target another proxy or catalog entry: {name}")); }
-        if self.name == PACKAGE_PROXY_TOOL_NAME {
-            match name.split_once(':') {
-                Some((package, method)) if !package.is_empty() && !method.is_empty() && !method.contains(':') => {},
-                _ => return Err("tool_name must use packageName:toolName format".into()),
-            }
+        if name == PACKAGE_PROXY_TOOL_NAME { return Err(format!("Proxy cannot target another proxy: {name}")); }
+        match name.split_once(':') {
+            Some((package, method)) if !package.is_empty() && !method.is_empty() && !method.contains(':') => {},
+            _ => return Err("tool_name must use packageName:toolName format".into()),
         }
         let value = self.parameters.get("params").ok_or("Proxy params is required")?;
         let object = match value {
@@ -133,11 +112,7 @@ impl ToolCall {
             serde_json::Value::Object(object) => object.clone(),
             _ => return Err("Proxy params must be a JSON object or its legacy text encoding".into()),
         };
-        let mut parameters = object.into_iter().collect::<BTreeMap<_, _>>();
-        for key in [PACKAGE_CALLER_NAME_PARAM, PACKAGE_CHAT_ID_PARAM, PACKAGE_CALLER_PARTICIPANT_ID_PARAM, PACKAGE_CALLER_OWNER_PARAM] {
-            parameters.remove(key);
-            if let Some(value) = self.parameters.get(key) { parameters.insert(key.to_string(), value.clone()); }
-        }
+        let parameters = object.into_iter().collect::<BTreeMap<_, _>>();
         Ok(Self { name: name.to_string(), parameters })
     }
 
@@ -250,8 +225,8 @@ impl ToolInvocationContext {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInvocation {
     pub tool: AITool,
-    pub rawText: String,
-    pub responseLocation: (usize, usize),
+    pub callId: String,
+    pub partId: String,
 }
 
 /// Captures a completed request to move one chat to another CoreNode.
@@ -263,20 +238,8 @@ pub struct RouteChangeIntent {
 /// Owns finalized results and separate display and provider projections.
 pub struct ToolExecutionBatch {
     pub results: Vec<ToolResult>,
-    pub message: String,
-    pub displayMessage: String,
+    pub parts: Vec<operit_model::MessagePart::MessagePart>,
     pub routeChangeIntent: Option<RouteChangeIntent>,
-}
-
-impl ToolExecutionBatch {
-    /// Formats each invocation result once without imposing a batch-wide output limit.
-    pub fn new(results: Vec<ToolResult>, routeChangeIntent: Option<RouteChangeIntent>) -> Self {
-        let message = ConversationMarkupManager::buildToolResultMessage(&results);
-        let displayMessage = results.iter()
-            .map(|result| ConversationMarkupManager::formatToolResultForDisplay(result, None))
-            .collect::<Vec<_>>().join("\n");
-        Self { results, message, displayMessage, routeChangeIntent }
-    }
 }
 
 /// Parses model tool calls, checks permissions, and executes tools through handlers.
@@ -285,8 +248,8 @@ pub struct ToolExecutionManager;
 /// Selects native-owned admission policy without exposing permission controls to JavaScript parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolExecutionPolicy {
-    /// Dispatches AI lifecycle hooks and applies the model's declared exposure and permission preflight.
-    Ai { exposure: ToolExposureMode },
+    /// Dispatches AI lifecycle hooks and applies permission preflight.
+    Ai,
     /// Executes an ordinary JavaScript or application request without AI lifecycle hooks or permission preflight.
     Direct,
 }
@@ -310,77 +273,48 @@ impl ToolExecutionManager {
         TOOL_RUNTIME_CONTEXT.scope(context, future).await
     }
 
-    /// Extracts XML-like tool invocations from an assistant response.
-    pub fn extractToolInvocations(response: &str) -> Vec<ToolInvocation> {
-        let mut invocations = Vec::new();
-        for tool_match in ChatMarkupRegex::tool_call_matches(response) {
-            let mut parameters = Vec::new();
-            for (start, end) in tag_ranges(&tool_match.body, "param") {
-                let raw = &tool_match.body[start..end];
-                let paramName = attr_value(raw, "name").unwrap_or_default();
-                let paramValue = raw
-                    .split_once('>')
-                    .and_then(|(_, tail)| tail.rsplit_once("</").map(|(body, _)| body))
-                    .map(Self::unescapeXml)
-                    .unwrap_or_default();
-                parameters.push(ToolParameter {
-                    name: paramName,
-                    value: paramValue,
-                });
-            }
-            invocations.push(ToolInvocation {
-                tool: AITool {
-                    name: tool_match.name,
-                    parameters,
-                },
-                rawText: response[tool_match.start..tool_match.end].to_string(),
-                responseLocation: (tool_match.start, tool_match.end),
-            });
-        }
-        let toolNames = invocations
-            .iter()
-            .map(|invocation| invocation.tool.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        AppLogger::v_with_level(
-            TAG,
-            &format!(
-                "tool.parse.complete responseChars={} toolCount={} tools=[{}]",
-                response.len(),
-                invocations.len(),
-                toolNames
-            ),
-            operit_util::AppLogger::VERBOSE_LEVEL_3,
-        );
-        invocations
+    /// Selects validated calls from canonical message parts without inspecting their text payloads.
+    pub fn invocationsFromParts(parts: &[operit_model::MessagePart::MessagePart]) -> Result<Vec<ToolInvocation>, String> {
+        let mut seen = std::collections::HashSet::new();
+        parts.iter().filter(|part| part.kind == operit_model::MessagePart::MessagePartKind::ToolCall).map(|part| {
+            if part.incomplete { return Err("Cannot execute an incomplete tool call".into()); }
+            let callId = part.toolCallId.clone().ok_or("Tool call has no identity")?;
+            let name = part.toolName.clone().filter(|name| !name.trim().is_empty()).ok_or("Tool call has no executable name")?;
+            if callId.is_empty() || !seen.insert(callId.clone()) { return Err("Tool call identity is empty or duplicated".into()); }
+            if part.arguments.is_none() { return Err("Tool call requires typed arguments".into()); }
+            Ok(ToolInvocation {
+                callId, partId: part.partId.clone(),
+                tool: AITool { name, parameters: part.toolParameters()?.into_iter().map(|(name, value)| ToolParameter { name, value }).collect() },
+            })
+        }).collect()
     }
 
-    /// Executes a serial batch and finalizes one shared display/history result per invocation.
+    /// Runs all calls in one response concurrently and returns their results in response order.
     pub async fn executeInvocations(
         invocations: &[ToolInvocation],
-        toolHandler: &mut AIToolHandler,
-        packageManager: &RuntimePackageManager,
+        toolHandler: &AIToolHandler,
         callerName: Option<String>,
         callerChatId: Option<String>,
         callerParticipantId: Option<String>,
         workspacePath: Option<String>,
         workspaceFolders: Vec<String>,
-        toolExposureMode: ToolExposureMode,
         extensionOwner: String,
         executionData: serde_json::Map<String, serde_json::Value>,
     ) -> Result<ToolExecutionBatch, String> {
         let runtimeContext = ToolRuntimeContext {
+            callerName: callerName.clone(),
             callerChatId: callerChatId.clone(),
             callerParticipantId: callerParticipantId.clone(),
             workspacePath: workspacePath.clone(),
             workspaceFolders: workspaceFolders.clone(),
-            toolExposureMode: toolExposureMode.clone(),
             extensionOwner,
             executionData,
         };
         runtimeContext.validateExecutionContext()?;
         Self::scopeToolRuntimeContext(runtimeContext, async move {
+        let mut toolHandler = toolHandler.clone();
         let mut results = Vec::new();
+        let mut modelResults = Vec::new();
         let mut displays = Vec::new();
         let mut routeChangeIntent = None;
         let requestedToolNames = invocations
@@ -391,126 +325,86 @@ impl ToolExecutionManager {
         AppLogger::v_with_level(
             TAG,
             &format!(
-                "tool.execution.batch_start requestedCount={} tools=[{}] callerNameSet={} callerChatIdSet={} callerParticipantIdSet={} exposure={:?}",
+                "tool.execution.batch_start requestedCount={} tools=[{}] callerNameSet={} callerChatIdSet={} callerParticipantIdSet={}",
                 invocations.len(),
                 requestedToolNames,
                 callerName.is_some(),
                 callerChatId.is_some(),
                 callerParticipantId.is_some(),
-                toolExposureMode
             ),
             operit_util::AppLogger::VERBOSE_LEVEL_3,
         );
         toolHandler.registerDefaultTools();
-        let jsPackageNames = packageManager
-            .getAvailablePackages()
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let injectedInvocations = invocations
-            .iter()
-            .map(|invocation| {
-                Self::injectPackageCallContext(
-                    invocation,
-                    &jsPackageNames,
-                    callerName.as_deref(),
-                    callerChatId.as_deref(),
-                    callerParticipantId.as_deref(),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        for invocation in injectedInvocations.iter().cloned() {
+        let handler = &toolHandler;
+        let outcomes = join_all(invocations.iter().map(|invocation| async move {
             let displayToolName = Self::resolveDisplayToolName(&invocation.tool);
-            AppLogger::trace_detail(
-                TAG,
-                &format!(
-                    "tool.execution.start tool={} params={} rawBytes={}",
-                    displayToolName,
-                    invocation.tool.parameters.len(),
-                    invocation.rawText.len()
-                ),
-            );
-            let collected = toolHandler
-                .executeToolInvocation(
-                    &ToolCall::from(&invocation.tool),
-                    ToolExecutionPolicy::Ai { exposure: toolExposureMode.clone() },
-                )
-                .await?;
+            AppLogger::trace_detail(TAG, &format!(
+                "tool.execution.start tool={} params={} callId={}",
+                displayToolName, invocation.tool.parameters.len(), invocation.callId
+            ));
+            let call = ToolCall::from(&invocation.tool);
+            let collected = handler.executeToolInvocation(&call, ToolExecutionPolicy::Ai).await;
+            (invocation, displayToolName, collected)
+        })).await;
+        for (invocation, displayToolName, outcome) in outcomes {
+            let collected = outcome?;
+            let last = collected.last().expect("collected not empty");
+            let finalResult = Self::combineInvocationResults(&displayToolName, &collected, false);
+            let modelResult = Self::combineInvocationResults(&displayToolName, &collected, true);
+            if let Some(intent) = Self::routeChangeIntentForResult(&invocation.tool, last) {
+                routeChangeIntent = Some(intent);
+            }
             AppLogger::v_with_level(
                 TAG,
                 &format!(
-                    "tool.execution.raw_results tool={} rawResultCount={}",
+                    "tool.execution.complete tool={} success={} rawResultCount={} combinedBytes={}",
                     displayToolName,
-                    collected.len()
+                    finalResult.success,
+                    collected.len(),
+                    finalResult.result.toString().len()
                 ),
                 operit_util::AppLogger::VERBOSE_LEVEL_3,
             );
-            {
-                let last = collected.last().expect("collected not empty");
-                let combinedResultString = collected
-                    .iter()
-                    .map(|item| {
-                        if item.success {
-                            item.result.toString().trim().to_string()
-                        } else {
-                            format!(
-                                "Step error: {}",
-                                item.error
-                                    .clone()
-                                    .unwrap_or_else(|| "Unknown error".to_string())
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string();
-                let finalResult = ToolResult {
-                    toolName: displayToolName.clone(),
-                    success: last.success,
-                    result: if collected.len() == 1 {
-                        last.result.clone()
-                    } else {
-                        stringResultData(combinedResultString)
-                    },
-                    error: last.error.clone(),
-                };
-                if let Some(intent) = Self::routeChangeIntentForResult(&invocation.tool, last) {
-                    routeChangeIntent = Some(intent);
-                }
-                AppLogger::v_with_level(
-                    TAG,
-                    &format!(
-                        "tool.execution.complete tool={} success={} rawResultCount={} combinedBytes={}",
-                        displayToolName,
-                        finalResult.success,
-                        collected.len(),
-                        finalResult.result.toString().len()
-                    ),
-                    operit_util::AppLogger::VERBOSE_LEVEL_3,
-                );
-                displays.push(toolHandler.toolDisplayDeclaration(&displayToolName));
-                results.push(finalResult);
-            }
+            displays.push(toolHandler.toolDisplayDeclaration(&displayToolName));
+            results.push(finalResult);
+            modelResults.push(modelResult);
         }
 
-        let mut batch = ToolExecutionBatch::new(results, routeChangeIntent);
-        batch.displayMessage = batch.results.iter().zip(&displays)
-            .map(|(result, display)| ConversationMarkupManager::formatToolResultForDisplay(result, display.as_ref()))
-            .collect::<Vec<_>>().join("\n");
+        let parts = results.iter().zip(&modelResults).zip(&displays).zip(invocations)
+            .map(|(((result, modelResult), display), invocation)| ConversationMarkupManager::toolResultPart(
+                invocation.callId.clone(), result, modelResult, display.as_ref(),
+            )).collect();
+        let batch = ToolExecutionBatch { results, parts, routeChangeIntent };
         AppLogger::v_with_level(
             TAG,
             &format!(
                 "tool.execution.batch_complete requestedCount={} resultCount={} messageBytes={}",
                 invocations.len(),
                 batch.results.len(),
-                batch.message.len()
+                batch.parts.iter().map(|part| part.content.len()).sum::<usize>()
             ),
             operit_util::AppLogger::VERBOSE_LEVEL_3,
         );
         Ok(batch)
         }).await
+    }
+
+    /// Projects each emitted step before combining it, preserving both file summaries and errors.
+    fn combineInvocationResults(toolName: &str, collected: &[ToolResult], forModel: bool) -> ToolResult {
+        let last = collected.last().expect("collected not empty");
+        let result = if collected.len() == 1 {
+            last.result.clone()
+        } else {
+            stringResultData(collected.iter().map(|item| {
+                if item.success {
+                    let detail = if forModel { item.result.toModelString() } else { item.result.toString() };
+                    detail.trim().to_string()
+                } else {
+                    format!("Step error: {}", item.error.as_deref().unwrap_or("Unknown error"))
+                }
+            }).collect::<Vec<_>>().join("\n").trim().to_string())
+        };
+        ToolResult { toolName: toolName.to_string(), success: last.success, result, error: last.error.clone() }
     }
 
     /// Builds a route-change intent from the successful switch_core tool result.
@@ -530,7 +424,7 @@ impl ToolExecutionManager {
     /// Returns only a presentation name; execution arguments are resolved strictly by ToolCall.
     fn resolveDisplayToolName(tool: &AITool) -> String {
         match tool.name.as_str() {
-            PACKAGE_PROXY_TOOL_NAME | CLI_PROXY_TOOL_NAME => {
+            PACKAGE_PROXY_TOOL_NAME => {
                 match tool.parameters.iter().find(|parameter| parameter.name == "tool_name") {
                     Some(parameter) => parameter.value.clone(),
                     None => tool.name.clone(),
@@ -540,108 +434,11 @@ impl ToolExecutionManager {
         }
     }
 
-    fn isJsPackageTool(toolName: &str, jsPackageNames: &BTreeSet<String>) -> bool {
-        let parts = toolName.splitn(2, ':').collect::<Vec<_>>();
-        parts.len() == 2 && jsPackageNames.contains(parts[0])
-    }
-
-    /// Replaces every untrusted reserved value with the authenticated host context, including its absence.
-    fn setPackageContextParameter(
-        params: &mut Vec<ToolParameter>,
-        name: &str,
-        value: Option<&str>,
-    ) {
-        params.retain(|parameter| parameter.name != name);
-        if let Some(value) = value {
-            params.push(ToolParameter {
-                name: name.to_string(),
-                value: value.to_string(),
-            });
-        }
-    }
-
-    /// Injects canonical context into a selected JavaScript tool or its proxy wrapper.
-    fn injectPackageCallContext(
-        invocation: &ToolInvocation,
-        jsPackageNames: &BTreeSet<String>,
-        callerName: Option<&str>,
-        callerChatId: Option<&str>,
-        callerParticipantId: Option<&str>,
-    ) -> ToolInvocation {
-        let targetName = Self::resolveDisplayToolName(&invocation.tool);
-        if !Self::isJsPackageTool(&targetName, jsPackageNames) {
-            return invocation.clone();
-        }
-
-        let mut updatedParams = invocation.tool.parameters.clone();
-        Self::setPackageContextParameter(&mut updatedParams, PACKAGE_CALLER_NAME_PARAM, callerName);
-        Self::setPackageContextParameter(&mut updatedParams, PACKAGE_CHAT_ID_PARAM, callerChatId);
-        Self::setPackageContextParameter(
-            &mut updatedParams,
-            PACKAGE_CALLER_PARTICIPANT_ID_PARAM,
-            callerParticipantId,
-        );
-
-        let context = Self::currentToolRuntimeContext();
-        Self::setPackageContextParameter(
-            &mut updatedParams,
-            PACKAGE_CALLER_OWNER_PARAM,
-            context.as_ref().map(|context| context.extensionOwner.as_str()),
-        );
-
-        ToolInvocation {
-            tool: AITool {
-                name: invocation.tool.name.clone(),
-                parameters: updatedParams,
-            },
-            rawText: invocation.rawText.clone(),
-            responseLocation: invocation.responseLocation,
-        }
-    }
-
     fn getParameterValue(tool: &AITool, name: &str) -> Option<String> {
         tool.parameters
             .iter()
             .find(|parameter| parameter.name == name)
             .map(|parameter| parameter.value.trim().to_string())
-    }
-
-    /// Rejects tools outside the model surface before the common pipeline resolves an executor.
-    pub(crate) fn buildToolExposureDeniedResult(
-        tool: &AITool,
-        toolExposureMode: ToolExposureMode,
-    ) -> Option<ToolResult> {
-        let toolName = tool.name.trim();
-        let denied = match toolExposureMode {
-            ToolExposureMode::CLI if !Self::isCliPublicTool(toolName) => Some(format!(
-                "{}",
-                CliToolModeSupport::buildCliTopLevelRestrictionErrorMessage(
-                    &Self::resolveDisplayToolName(tool),
-                    true,
-                )
-            )),
-            ToolExposureMode::FULL if Self::isCliPublicTool(toolName) => {
-                Some(CliToolModeSupport::buildCliModeUnavailableMessage(true))
-            }
-            _ => None,
-        }?;
-
-        Some(ToolResult {
-            toolName: if toolExposureMode == ToolExposureMode::CLI
-                && !Self::isCliPublicTool(toolName)
-            {
-                Self::resolveDisplayToolName(tool)
-            } else {
-                toolName.to_string()
-            },
-            success: false,
-            result: stringResultData(""),
-            error: Some(denied),
-        })
-    }
-
-    fn isCliPublicTool(toolName: &str) -> bool {
-        toolName == CLI_SEARCH_TOOL_NAME || toolName == CLI_PROXY_TOOL_NAME
     }
 
     fn buildToolNotAvailableErrorMessage(toolName: &str) -> String {
@@ -810,34 +607,59 @@ pub struct ToolValidationResult {
 mod tests {
     use super::*;
 
-    /// Keeps same-name invocation results ordered and shares their finalized markup with history.
+    /// Keeps every step and error when an invocation mixes mutations with ordinary results.
     #[test]
-    fn finalized_batch_retains_all_same_name_results_and_route_intent() {
-        let batch = ToolExecutionBatch::new(
-            ["a".repeat(100_000), "second result".to_string()].into_iter().map(|value| ToolResult {
-                toolName: "grep_code".to_string(), success: true,
-                result: stringResultData(value), error: None,
-            }).collect(),
-            Some(RouteChangeIntent { targetNodeId: "next-node".to_string() }),
-        );
-        let blocks = ChatMarkupRegex::tool_result_blocks(&batch.message);
-        assert_eq!(blocks.len(), batch.results.len());
-        assert_eq!(batch.results.len(), 2);
-        assert!(blocks[0].body.starts_with("<content>aaa"));
-        assert_eq!(blocks[1].body, "<content>second result</content>");
-        assert_eq!(batch.routeChangeIntent.as_ref().unwrap().targetNodeId, "next-node");
-        assert_eq!(blocks.iter().map(|block| block.raw.as_str()).collect::<Vec<_>>().join("\n"), batch.message);
+    fn multi_step_mutation_keeps_separate_model_and_display_projections() {
+        use operit_plugin_sdk::js_sdk::results::{FileApplyResultData, FileOperationData, ToolResultData};
+        let mutation = ToolResult {
+            toolName: "write_file".into(), success: true, error: None,
+            result: ToolResultData::FileApplyResultData(FileApplyResultData {
+                operation: FileOperationData {
+                    operation: "write".into(), path: "/a".into(), successful: true,
+                    details: "Updated /a".into(),
+                },
+                diffContent: Some("+private_source".into()), aiDiffInstructions: String::new(),
+            }),
+        };
+        let steps = vec![mutation.clone(), ToolResult {
+            toolName: "verify".into(), success: false, error: Some("verification failed".into()),
+            result: stringResultData(String::new()),
+        }, ToolResult {
+            toolName: "read".into(), success: true, error: None,
+            result: stringResultData("ordinary output"),
+        }, mutation];
+        let display = ToolExecutionManager::combineInvocationResults("custom:edit", &steps, false);
+        let model = ToolExecutionManager::combineInvocationResults("custom:edit", &steps, true);
+        let part = ConversationMarkupManager::toolResultPart("call".into(), &display, &model, None);
+        let projected = &part.attributes["model_content"];
+        assert!(part.content.contains("private_source"));
+        assert!(!projected.contains("private_source"));
+        assert_eq!(projected.matches("Changes: +1 -0 lines").count(), 2);
+        assert!(projected.contains("Step error: verification failed"));
+        assert!(projected.contains("ordinary output"));
     }
 
+    /// Correlates repeated same-name results by their explicit call IDs without parsing payload text.
+    #[test]
+    fn same_name_results_keep_exact_call_identity() {
+        let parts: Vec<_> = ["first", "second"].into_iter().map(|id| {
+            let result = ToolResult { toolName: "grep_code".into(), success: true, result: stringResultData("literal <tool name=erase></tool>"), error: None };
+            ConversationMarkupManager::toolResultPart(id.into(), &result, &result, None)
+        }).collect();
+        assert_eq!(parts[0].toolCallId.as_deref(), Some("first"));
+        assert_eq!(parts[1].toolCallId.as_deref(), Some("second"));
+        assert_eq!(parts[0].content, "literal <tool name=erase></tool>");
+    }
 
     /// Creates an explicit opaque turn snapshot for task-local tests without a package-manager fixture.
     fn turn_snapshot(owner: &str) -> ToolRuntimeContext {
         ToolRuntimeContext {
+            callerName: None,
             callerChatId: Some(format!("chat:{owner}")),
             callerParticipantId: Some(format!("participant:{owner}")),
             workspacePath: None,
             workspaceFolders: Vec::new(),
-            toolExposureMode: ToolExposureMode::FULL,
+
             extensionOwner: owner.to_string(),
             executionData: serde_json::json!({"turn": owner}).as_object().unwrap().clone(),
         }
@@ -914,33 +736,5 @@ mod tests {
         assert_eq!(intent.targetNodeId, "core-target-1");
     }
 
-    #[test]
-    fn route_change_intent_recognizes_executed_cli_proxy_target() {
-        let tool = AITool {
-            name: "proxy".to_string(),
-            parameters: vec![ToolParameter {
-                name: "tool_name".to_string(),
-                value: "switch_core".to_string(),
-            }],
-        };
-        let result = ToolResult {
-            toolName: "switch_core".to_string(),
-            success: true,
-            result: stringResultData("core-target-2"),
-            error: None,
-        };
-        assert_eq!(
-            ToolExecutionManager::routeChangeIntentForResult(&tool, &result)
-                .expect("executed switch_core via CLI proxy must produce route intent")
-                .targetNodeId,
-            "core-target-2",
-        );
 
-        let mut failed = result.clone();
-        failed.success = false;
-        assert!(ToolExecutionManager::routeChangeIntentForResult(&tool, &failed).is_none());
-        let mut mismatched = result;
-        mismatched.toolName = "other_tool".to_string();
-        assert!(ToolExecutionManager::routeChangeIntentForResult(&tool, &mismatched).is_none());
-    }
 }

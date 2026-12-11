@@ -1,6 +1,5 @@
 // ignore_for_file: file_names
 
-import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -10,8 +9,9 @@ import 'package:mime/mime.dart';
 
 import '../../../../core/bridge/PlatformCoreProxy.dart';
 import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
+import '../../../../core/logging/ClientLogger.dart';
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
-import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
+import '../../../../core/runtime/RuntimeFileBytes.dart';
 
 /// Shares immutable data-URI bytes so Flutter can reuse the same decoded image.
 /// The LRU bounds both entry count and retained source/byte memory. Mutable VFS
@@ -80,16 +80,28 @@ class ComposeDslVfsImage extends ImageProvider<ComposeDslVfsImage> {
     codec: _load(decode),
     scale: 1,
     debugLabel: path,
+    informationCollector: () => <DiagnosticsNode>[
+      StringProperty('VFS image path', path),
+    ],
   );
 
   Future<ui.Codec> _load(ImageDecoderCallback decode) async {
+    Uint8List? bytes;
     try {
-      final bytes = await readBytes(path);
+      bytes = await readBytes(path);
       if (bytes.isEmpty) throw StateError('DSL VFS image is empty: $path');
       final displayBytes = await readImageDisplayBytes(bytes, clients: clients);
       return await decode(await ui.ImmutableBuffer.fromUint8List(displayBytes));
-    } catch (_) {
+    } catch (error, stackTrace) {
       PaintingBinding.instance.imageCache.evict(this);
+      ClientLogger.e(
+        'VFS image load/decode failed path=$path '
+        'bytes=${bytes?.length} '
+        'mime=${bytes == null ? null : lookupMimeType(path, headerBytes: bytes)}',
+        tag: 'ImageDecode',
+        error: error,
+        stackTrace: stackTrace,
+      );
       rethrow;
     }
   }
@@ -131,36 +143,16 @@ Future<Uint8List> readImageDisplayBytes(
 Future<Uint8List> readComposeDslVfsBytes(
   GeneratedCoreProxyClients clients,
   String path,
-) async {
-  final result = await clients.application.aiToolHandler().executeTool(
-    tool: core_proxy.CoreOperitToolsToolExecutionManagerAiTool(
-      name: 'read_file_binary',
-      parameters: [
-        core_proxy.CoreOperitToolsToolExecutionManagerToolParameter(
-          name: 'path',
-          value: path,
-        ),
-      ],
-    ),
-  );
-  if (!result.success) {
-    throw StateError('DSL VFS image $path: ${result.error}');
-  }
-  final data = result.result.value;
-  if (data is! core_proxy.BinaryFileContentData) {
-    throw StateError('DSL VFS image did not return binary file content');
-  }
-  return base64Decode(data.contentBase64);
-}
+) => readRuntimeFileBytes(clients, path);
 
 /// Gives known VFS roots precedence even when wrapped in a file URI.
 String? composeDslVfsImagePath(String source) {
-  final qualified = RegExp(
-    r'^[^/\\:]+:(/(?:app|operitapp|mnt|virtual)(?:/|$).*)$',
-  ).firstMatch(source);
-  if (qualified != null) return source;
   final uri = Uri.tryParse(source);
   final explicitVfs = uri?.scheme == 'vfs' || uri?.scheme == 'operit-vfs';
+  final qualified = RegExp(
+    r'^[^/\\:]{2,}:(//?(?:app|operitapp|mnt|virtual)(?:/|$).*)$',
+  ).firstMatch(source);
+  if (!explicitVfs && qualified != null) return source;
   final String path;
   if (explicitVfs) {
     final host = uri!.host;

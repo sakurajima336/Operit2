@@ -10,6 +10,7 @@ import 'package:operit2/core/bridge/PlatformCoreProxy.dart';
 import 'package:operit2/core/bridge/ProxyCoreRuntimeBridge.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyClients.g.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart';
+import 'package:operit2/core/runtime/RuntimeFileBytes.dart';
 import 'package:webview_all/webview_all.dart';
 
 import 'package:operit2/ui/features/chat/components/workspace/browser/WorkspaceBrowserStores.dart';
@@ -21,7 +22,11 @@ import 'package:operit2/ui/features/chat/components/workspace/browser/userscript
 import 'package:operit2/ui/features/chat/components/workspace/html_preview/WorkspaceHtmlPreviewServer.dart';
 
 import 'RuntimeBrowserAutomationController.dart';
+import 'RuntimeBrowserSurfaceStream.dart';
+import 'RuntimeBrowserPageDownloads.dart';
+import 'RuntimeBrowserExternalNavigation.dart';
 import 'RuntimeBrowserSessionRegistry.dart';
+import 'RuntimeBrowserVfsResources.dart';
 
 class RuntimeBrowserOwnerUiDelegate {
   const RuntimeBrowserOwnerUiDelegate({
@@ -32,13 +37,23 @@ class RuntimeBrowserOwnerUiDelegate {
     required this.handlePermissionRequest,
   });
 
-  final Future<void> Function(JavaScriptAlertDialogRequest request)
+  final Future<void> Function(
+    JavaScriptAlertDialogRequest request,
+    Future<void> dismissed,
+  )
   showAlertDialog;
-  final Future<bool> Function(JavaScriptConfirmDialogRequest request)
+  final Future<bool> Function(
+    JavaScriptConfirmDialogRequest request,
+    Future<void> dismissed,
+  )
   showConfirmDialog;
-  final Future<String> Function(JavaScriptTextInputDialogRequest request)
+  final Future<String?> Function(
+    JavaScriptTextInputDialogRequest request,
+    Future<void> dismissed,
+  )
   showPromptDialog;
-  final Future<void> Function(String url) openExternalNavigation;
+  final Future<void> Function(WorkspaceBrowserTabState tab, String url)
+  openExternalNavigation;
   final Future<void> Function(
     WorkspaceBrowserTabState tab,
     WebViewPermissionRequest request,
@@ -59,11 +74,14 @@ class RuntimeBrowserOwner extends ChangeNotifier {
       },
     );
     _sessionRegistry.setBrowserSessionUpdater(updateSessionMetadata);
+    _sessionRegistry.setDownloadControl(_controlDownload);
+    _sessionRegistry.setExternalNavigationHandler(_openExternalApplication);
+    stores.downloads.addListener(_publishDownloads);
   }
 
   static final RuntimeBrowserOwner instance = RuntimeBrowserOwner._();
 
-  static const String _homeUrl = 'https://www.bing.com';
+  static const String _homeUrl = 'about:blank';
   static const String _logTag = 'WorkspaceBrowser';
   static const double _defaultZoomFactor = 0.4;
   static const double _minZoomFactor = 0.1;
@@ -79,8 +97,13 @@ class RuntimeBrowserOwner extends ChangeNotifier {
       GeneratedCoreProxyClients(
         ProxyCoreRuntimeBridge(coreProxy: platformCoreProxy),
       );
+  final RuntimeBrowserVfsResources _vfsResources = RuntimeBrowserVfsResources(
+    (path) => readRuntimeFileBytes(_coreClients, path),
+  );
 
-  final WorkspaceBrowserStores stores = WorkspaceBrowserStores();
+  final WorkspaceBrowserStores stores = WorkspaceBrowserStores(
+    clients: _coreClients,
+  );
   final WorkspaceBrowserPermissionStore permissions =
       WorkspaceBrowserPermissionStore();
   final List<WorkspaceBrowserTabState> _tabs = <WorkspaceBrowserTabState>[];
@@ -184,7 +207,6 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     _htmlPreviewServer = WorkspaceHtmlPreviewServer(
       onReadWorkspaceFileBytes: onReadWorkspaceFileBytes,
     );
-    stores.downloads.setWorkspaceSaver(onWriteWorkspaceFileBytes);
   }
 
   /// Detaches runtime-owner browser prompts from the application host.
@@ -279,14 +301,12 @@ class RuntimeBrowserOwner extends ChangeNotifier {
         headers: requestHeaders,
         capabilities: _capabilitiesForUrl(normalizedUrl),
       );
-      _configureTab(tab);
-      await _applyUserAgentForTab(tab);
-      _tabs.add(tab);
-      _selectedIndex = _tabs.length - 1;
-      notifyListeners();
-      _syncSessionRegistry();
+      await _attachTab(tab);
       await tab.controller.loadRequest(
-        Uri.parse(normalizedUrl),
+        _vfsResources.navigationUri(
+          normalizedUrl,
+          tab.controller.localResourceScheme,
+        ),
         headers: requestHeaders,
       );
       ClientLogger.v(
@@ -317,12 +337,7 @@ class RuntimeBrowserOwner extends ChangeNotifier {
         localFilePath: absolutePath,
         capabilities: _capabilitiesForUrl('file://$absolutePath'),
       );
-      _configureTab(tab);
-      await _applyUserAgentForTab(tab);
-      _tabs.add(tab);
-      _selectedIndex = _tabs.length - 1;
-      notifyListeners();
-      _syncSessionRegistry();
+      await _attachTab(tab);
       await tab.controller.loadFile(absolutePath);
       return tab;
     } finally {
@@ -330,6 +345,39 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     }
   }
 
+  /// Mounts the native view before awaiting configuration that requires attachment.
+  Future<void> _attachTab(WorkspaceBrowserTabState tab) async {
+    _tabs.add(tab);
+    _selectedIndex = _tabs.length - 1;
+    notifyListeners();
+    try {
+      await _configureTab(tab);
+      _requireLiveTab(tab);
+      await _applyUserAgentForTab(tab);
+      _requireLiveTab(tab);
+    } catch (_) {
+      if (!tab.isDisposed) {
+        _tabs.remove(tab);
+        _selectedIndex = _tabs.isEmpty
+            ? 0
+            : _selectedIndex.clamp(0, _tabs.length - 1);
+        unawaited(tab.controller.dispose());
+        _releaseTab(tab);
+        notifyListeners();
+      }
+      rethrow;
+    }
+    _syncSessionRegistry();
+  }
+
+  /// Prevents asynchronous setup from reviving a tab closed by its owner.
+  void _requireLiveTab(WorkspaceBrowserTabState tab) {
+    if (tab.isDisposed) {
+      throw StateError('The browser tab closed during initialization');
+    }
+  }
+
+  /// Opens a browser tab backed by the workspace HTML preview server.
   Future<WorkspaceBrowserTabState> openWorkspaceHtmlTab(
     String relativePath, {
     String? initialUrl,
@@ -384,13 +432,10 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     _closeTabAt(index);
   }
 
+  /// Removes the tab from the owner and updates the selected session.
   void _closeTabAt(int index) {
     final removed = _tabs.removeAt(index);
-    _automation.remove(removed.id);
-    _defaultUserAgents.remove(removed.id);
-    _sessionRegistry.unregister(removed.id);
-    _workspaceSurfaceSessionClaims.remove(removed.id);
-    removed.dispose();
+    _releaseTab(removed);
     if (_tabs.isEmpty) {
       _selectedIndex = 0;
       notifyListeners();
@@ -405,6 +450,18 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     _syncSessionRegistry();
   }
 
+  /// Drops the registry and automation state before disposing the tab's browser.
+  void _releaseTab(WorkspaceBrowserTabState tab) {
+    final downloads = _pageDownloads.remove(tab.id);
+    if (downloads != null) unawaited(downloads.close());
+    stores.downloads.closeEngineSession(tab.id);
+    unawaited(_automation.remove(tab.id)?.dispose());
+    _defaultUserAgents.remove(tab.id);
+    _sessionRegistry.unregister(tab.id);
+    _workspaceSurfaceSessionClaims.remove(tab.id);
+    tab.dispose();
+  }
+
   /// Navigates the current real owner WebView.
   Future<void> navigateCurrent(String rawUrl) async {
     final tab = currentTab;
@@ -412,10 +469,14 @@ class RuntimeBrowserOwner extends ChangeNotifier {
       throw StateError('No active browser session');
     }
     final url = normalizeWorkspaceBrowserUrl(rawUrl);
+    if (isRuntimeBrowserExternalUrl(url)) {
+      await _requiredUiDelegate.openExternalNavigation(tab, url);
+      return;
+    }
     tab.update(url: url, addressText: url, errorText: null);
     _syncSessionRegistry();
     await tab.controller.loadRequest(
-      Uri.parse(url),
+      _vfsResources.navigationUri(url, tab.controller.localResourceScheme),
       headers: tab.requestHeaders,
     );
   }
@@ -660,15 +721,26 @@ class RuntimeBrowserOwner extends ChangeNotifier {
       preferredUserAgent: userAgent,
       requestHeaders: Map<String, String>.unmodifiable(headers),
     );
-    late final RuntimeBrowserAutomationController automationController;
-    automationController = RuntimeBrowserAutomationController(
+    final automationController = RuntimeBrowserAutomationController(
       controller: tab.controller,
-      onSurfaceFrameRequested: () =>
-          _publishSurfaceFrame(tab.id, automationController),
+      onSurfaceFrame: (packet, sequence, viewers) =>
+          _publishSurfaceFrame(tab.id, packet, sequence, viewers),
+      onSurfaceError: (error, viewers) => _publishBrowserSessionEvent(
+        sessionId: tab.id,
+        eventType: 'surfaceStreamError',
+        resultJson: jsonEncode({
+          'viewers': viewers,
+          'consumers': viewers
+              .map((id) => id.split('::').first)
+              .toSet()
+              .toList(),
+        }),
+        error: '$error',
+      ),
     );
     _automation[tab.id] = automationController;
     tab.controller.getUserAgent().then((value) {
-      if (value != null) {
+      if (!tab.isDisposed && value != null) {
         _defaultUserAgents[tab.id] = value;
       }
     });
@@ -696,13 +768,48 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     return tab;
   }
 
+  final _pageDownloads = <String, RuntimeBrowserPageDownloads>{};
+
   /// Configures browser behavior shared by every owner WebView session.
-  void _configureTab(WorkspaceBrowserTabState tab) {
+  Future<void> _configureTab(WorkspaceBrowserTabState tab) async {
+    if (tab.controller.localResourceScheme != null) {
+      await tab.controller.setLocalResourceHandler((request) {
+        if (Uri.tryParse(tab.url)?.scheme != 'file') {
+          throw StateError('VFS resources require a file browser session');
+        }
+        return _vfsResources.handle(request);
+      });
+      _requireLiveTab(tab);
+    }
     tab.controller
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.transparent)
       ..enableZoom(true);
+    await _automation[tab.id]?.applyDefaultSurfaceSize();
+    _requireLiveTab(tab);
+    await tab.controller.platform.setOnDownloadEvent((event) {
+      if (!tab.isDisposed) {
+        unawaited(stores.downloads.acceptEngineDownload(tab.id, event));
+      }
+    });
+    _requireLiveTab(tab);
     if (tab.capabilities.pageHooks) {
+      final downloads = RuntimeBrowserPageDownloads(
+        emit: (event) => stores.downloads.acceptEngineDownload(tab.id, event),
+        runJavaScript: tab.controller.runJavaScript,
+      );
+      _pageDownloads[tab.id] = downloads;
+      await tab.controller.addJavaScriptChannel(
+        'OperitBrowserDownloads',
+        onMessageReceived: (message) {
+          unawaited(downloads.handle(message.message));
+        },
+      );
+      _requireLiveTab(tab);
+      await tab.controller.addDocumentStartJavaScript(
+        runtimeBrowserPageDownloadScript,
+      );
+      _requireLiveTab(tab);
       tab.controller
         ..setOnConsoleMessage((message) {
           _automation[tab.id]?.addConsoleMessage(message);
@@ -734,28 +841,75 @@ class RuntimeBrowserOwner extends ChangeNotifier {
           },
         );
     }
-    if (tab.capabilities.javaScriptDialogs) {
+    if (tab.capabilities.javaScriptDialogs &&
+        tab.controller.platform.supportsAsynchronousJavaScriptDialogs) {
+      final dialogs = _automation[tab.id]!.dialogs;
       tab.controller
         ..setOnJavaScriptAlertDialog((request) {
-          return _requiredUiDelegate.showAlertDialog(request);
+          return dialogs
+              .open(
+                type: 'alert',
+                message: request.message,
+                url: request.url,
+                present: (dismissed) =>
+                    _requiredUiDelegate.showAlertDialog(request, dismissed),
+              )
+              .then<void>((_) {});
         })
         ..setOnJavaScriptConfirmDialog((request) {
-          return _requiredUiDelegate.showConfirmDialog(request);
+          return dialogs
+              .open(
+                type: 'confirm',
+                message: request.message,
+                url: request.url,
+                present: (dismissed) =>
+                    _requiredUiDelegate.showConfirmDialog(request, dismissed),
+              )
+              .then((value) => value as bool);
         })
         ..setOnJavaScriptTextInputDialog((request) {
-          return _requiredUiDelegate.showPromptDialog(request);
+          return dialogs
+              .open(
+                type: 'prompt',
+                message: request.message,
+                url: request.url,
+                defaultText: request.defaultText,
+                present: (dismissed) =>
+                    _requiredUiDelegate.showPromptDialog(request, dismissed),
+              )
+              .then((value) => value as String?);
         });
     }
-    tab.controller.setNavigationDelegate(
+    await tab.controller.setNavigationDelegate(
       NavigationDelegate(
         onNavigationRequest: (request) async {
           final logicalUrl = _logicalUrl(request.url);
-          if (_isDownloadUrl(logicalUrl)) {
-            unawaited(stores.downloads.startDownload(logicalUrl));
+          if (request.isDownload &&
+              (Uri.parse(logicalUrl).scheme == 'blob' ||
+                  Uri.parse(logicalUrl).scheme == 'data')) {
+            await tab.controller.runJavaScript(
+              'globalThis.__operitPageDownloads.start(${jsonEncode(logicalUrl)});',
+            );
             return NavigationDecision.prevent;
           }
-          if (_isExternalAppUrl(logicalUrl)) {
-            await _requiredUiDelegate.openExternalNavigation(logicalUrl);
+          if (request.isDownload) {
+            unawaited(
+              stores.downloads.startDownload(
+                logicalUrl,
+                headers: <String, String>{
+                  ...tab.requestHeaders,
+                  'Referer': tab.url,
+                  if (tab.preferredUserAgent != null)
+                    'User-Agent': tab.preferredUserAgent!,
+                  ...request.headers,
+                },
+                contentDisposition: request.contentDisposition,
+              ),
+            );
+            return NavigationDecision.prevent;
+          }
+          if (isRuntimeBrowserExternalUrl(logicalUrl)) {
+            unawaited(_requestExternalNavigation(tab, logicalUrl));
             return NavigationDecision.prevent;
           }
           return NavigationDecision.navigate;
@@ -764,6 +918,7 @@ class RuntimeBrowserOwner extends ChangeNotifier {
           if (tab.isDisposed) {
             return;
           }
+          unawaited(_pageDownloads[tab.id]?.close());
           final logicalUrl = _logicalUrl(url);
           ClientLogger.v(
             'page started tab=${tab.id} url=$logicalUrl',
@@ -845,7 +1000,6 @@ class RuntimeBrowserOwner extends ChangeNotifier {
           if (!isWorkspaceHtmlPreviewUrl(tab.url)) {
             stores.history.add(url: logicalUrl, title: tab.title);
           }
-          _automation[tab.id]?.requestSurfaceFrame();
         },
         onUrlChange: (change) {
           if (tab.isDisposed) {
@@ -1058,8 +1212,17 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     final message = jsonDecode(rawMessage) as Map<String, Object?>;
     final action = message['action'] as String;
     if (action == 'open') {
-      final url = message['url'] as String;
-      final opened = await openTab(url: url);
+      final source = _tabs
+          .where((tab) => tab.id == sourceSessionId)
+          .singleOrNull;
+      if (source == null || source.isDisposed) return;
+      final opened = await openRuntimeBrowserPopup<WorkspaceBrowserTabState>(
+        sourceUrl: source.url,
+        target: message['url'] as String,
+        openExternal: (url) => _requestExternalNavigation(source, url),
+        openTab: (url) => openTab(url: url),
+      );
+      if (opened == null) return;
       final session = _sessionRegistry.sessions
           .where((item) => item.sessionId == opened.id)
           .single;
@@ -1122,28 +1285,18 @@ class RuntimeBrowserOwner extends ChangeNotifier {
 
   /// Returns the logical page URL shown by the browser session.
   String _logicalUrl(String url) {
-    return url.trim();
+    return _vfsResources.logicalUrl(url.trim());
   }
 
   /// Returns the browser host capabilities for one URL.
   WorkspaceBrowserSessionCapabilities _capabilitiesForUrl(String url) {
-    final pageJavaScript = _pageJavaScriptSupportedByHost(url);
+    const pageJavaScript = true;
     return WorkspaceBrowserSessionCapabilities(
       pageJavaScript: pageJavaScript,
       pageHooks: pageJavaScript,
       permissionRequests: !kIsWeb,
-      javaScriptDialogs:
-          pageJavaScript &&
-          (kIsWeb || defaultTargetPlatform != TargetPlatform.windows),
+      javaScriptDialogs: pageJavaScript,
     );
-  }
-
-  /// Returns whether the owner host can execute page JavaScript for this URL.
-  bool _pageJavaScriptSupportedByHost(String url) {
-    if (kIsWeb) {
-      return false;
-    }
-    return true;
   }
 
   /// Returns whether the session exposes page JavaScript to host commands.
@@ -1154,7 +1307,7 @@ class RuntimeBrowserOwner extends ChangeNotifier {
     if (!tab.capabilities.pageJavaScript) {
       return false;
     }
-    return _pageJavaScriptSupportedByHost(tab.url);
+    return tab.controller.platform.supportsPageJavaScript;
   }
 
   /// Applies the stored zoom factor through the tab's WebView host.
@@ -1256,41 +1409,87 @@ class RuntimeBrowserOwner extends ChangeNotifier {
   /// Captures and publishes one frame from the real owner WebView surface.
   Future<void> _publishSurfaceFrame(
     String sessionId,
-    RuntimeBrowserAutomationController controller,
+    RuntimeBrowserSurfacePacket frame,
+    int sequence,
+    List<String> viewers,
   ) async {
-    final frame = await controller.captureSurfaceFrame();
     await _publishBrowserSessionEvent(
       sessionId: sessionId,
       eventType: 'surfaceFrame',
+      resultJson: jsonEncode({
+        'frameId': sequence,
+        'viewers': viewers,
+        'consumers': viewers.map((id) => id.split('::').first).toSet().toList(),
+      }),
       frameData: frame.data,
-      frameCodec: frame.codec,
-      frameWidth: frame.width.round(),
-      frameHeight: frame.height.round(),
+      frameCodec: 'image/jpeg',
+      frameWidth: frame.width,
+      frameHeight: frame.height,
     );
   }
 
-  bool _isDownloadUrl(String url) {
-    final lower = url.toLowerCase();
-    return lower.endsWith('.zip') ||
-        lower.endsWith('.apk') ||
-        lower.endsWith('.exe') ||
-        lower.endsWith('.dmg') ||
-        lower.endsWith('.tar.gz') ||
-        lower.endsWith('.7z');
+  /// Publishes authoritative download snapshots on existing browser streams.
+  void _publishDownloads() {
+    final snapshot = stores.downloads.encodeSnapshot();
+    for (final tab in _tabs) {
+      unawaited(
+        _publishBrowserSessionEvent(
+          sessionId: tab.id,
+          eventType: 'downloads',
+          resultJson: snapshot,
+        ),
+      );
+    }
   }
 
-  bool _isExternalAppUrl(String url) {
-    final uri = Uri.tryParse(url);
-    if (uri == null) {
-      return false;
+  /// Executes acknowledged download controls on the owner rather than the viewer.
+  Future<String> _controlDownload(String operation, String? url) async {
+    await ensureLoaded();
+    if (operation != 'list') {
+      final item = stores.downloads.items.singleWhere((item) => item.id == url);
+      switch (operation) {
+        case 'cancel':
+          await stores.downloads.cancel(item);
+        case 'retry':
+          await stores.downloads.retry(item);
+        case 'remove':
+          await stores.downloads.remove(item.id);
+        default:
+          throw StateError('Unknown browser download operation: $operation');
+      }
     }
-    return uri.hasScheme &&
-        uri.scheme != 'http' &&
-        uri.scheme != 'https' &&
-        uri.scheme != 'file' &&
-        uri.scheme != 'about' &&
-        uri.scheme != 'data' &&
-        uri.scheme != 'blob' &&
-        uri.scheme != 'javascript';
+    return stores.downloads.encodeSnapshot();
+  }
+
+  /// Resolves a page handoff and publishes failures to every viewer of its session.
+  Future<void> _requestExternalNavigation(
+    WorkspaceBrowserTabState tab,
+    String url,
+  ) async {
+    try {
+      await _requiredUiDelegate.openExternalNavigation(tab, url);
+    } catch (error) {
+      if (tab.isDisposed) return;
+      tab.update(errorText: error.toString());
+      _syncSessionRegistry(
+        eventType: 'error',
+        sessionId: tab.id,
+        error: error.toString(),
+      );
+    }
+  }
+
+  /// Opens an explicitly selected URL through the owning device's application resolver.
+  Future<void> _openExternalApplication(String sessionId, String url) {
+    final tab = _tabs.singleWhere((tab) => tab.id == sessionId);
+    final scheme = Uri.parse(url).scheme;
+    if (!isRuntimeBrowserExternalUrl(url) &&
+        scheme != 'https' &&
+        scheme != 'http') {
+      throw ArgumentError(
+        'Only application and HTTP(S) links can be opened externally',
+      );
+    }
+    return _requiredUiDelegate.openExternalNavigation(tab, url);
   }
 }

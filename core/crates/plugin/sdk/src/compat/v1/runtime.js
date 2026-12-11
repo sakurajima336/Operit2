@@ -5,6 +5,65 @@ function __operitInstallV1Runtime(runtime) {
     var originalToolCall = runtime.toolCall;
     var internal = runtime.__operitV1InternalRuntime;
     if (!internal) throw new Error('Internal V1 runtime implementation is unavailable');
+    var migratorOwner = 'com.operit.chathistory_migrator';
+
+    /** Identifies the migrator's v1 page and tool invocations. */
+    function isLegacyMigrator() {
+        var version = api.currentVersion();
+        return (version === '1.0.0' || version === '1.0.1') &&
+            runtime.__operitGetCallState(api.currentCallId()).params.__operit_ui_package_name === migratorOwner;
+    }
+
+    if (runtime.Java) __operitInstallV1MigratorChat(runtime.Java, isLegacyMigrator, originalToolCall,
+        /** Retains the owning call until the native import has delivered its receipt. @param {string} path */
+        function(path) {
+            return runtime.__operitInvokeHostAsync(runtime.__operitNativeImportV1MigratorArchive, [path]);
+        },
+    );
+    if (runtime.OperitComposeDslRuntime) {
+        var createComposeContext = runtime.OperitComposeDslRuntime.createContext;
+        /**
+         * Translates the migrator page's calls to the arguments its v1.20.2 tool metadata declares.
+         * @param {...any} args
+         */
+        function composeToolCall(...args) {
+            var [name, params, options] = args;
+            if (isLegacyMigrator() && typeof name === 'string') {
+                var qualifiedPrefix = migratorOwner + ':chathistory_migrator_tools:';
+                var childPrefix = 'chathistory_migrator_tools:';
+                var shortName = name.startsWith(qualifiedPrefix) ? name.slice(migratorOwner.length + 1) : name;
+                if (shortName.startsWith(childPrefix) && args.length === 3 && params &&
+                    options && typeof options.onIntermediateResult === 'function') {
+                    var operation = shortName.slice(childPrefix.length);
+                    if (operation.startsWith('convert_')) {
+                        var {progress_path, summary_mode, ...conversionParams} = params;
+                        return runtime.toolCall(shortName, conversionParams);
+                    }
+                    if (operation === 'generate_empty_summary' || operation === 'generate_real_summary') {
+                        var {summary_mode_id, ...summaryParams} = params;
+                        return runtime.toolCall(shortName, summaryParams);
+                    }
+                }
+                args[0] = shortName;
+            }
+            return runtime.toolCall.apply(runtime, args);
+        }
+        var legacyComposeToolCall = api.method()
+            .between('1.0.0', '2.0.0', composeToolCall)
+            .build('ComposeContext.toolCall');
+        /** Adds the historical UI bridge to the v1 context. @param {Record<string, any>} options */
+        runtime.OperitComposeDslRuntime.createContext = function(options) {
+            var bundle = createComposeContext(options);
+            Object.defineProperty(bundle.ctx, 'toolCall', {
+                /** Checks the active contract even when a page retains its context. */
+                get: function() {
+                    var version = api.currentVersion();
+                    return version === '1.0.0' || version === '1.0.1' ? legacyComposeToolCall : undefined;
+                },
+            });
+            return bundle;
+        };
+    }
     runtime.__operitV1CanonicalTools = canonical;
     var routes = Object.freeze({
         'super_admin:terminal': 'terminal',
@@ -23,7 +82,7 @@ function __operitInstallV1Runtime(runtime) {
         return Promise.resolve().then(function() { return implementation(params || {}); });
     }
 
-    /** @type {typeof import('../../../../../../../plugins/types-v1/ffmpeg').FFmpeg} */
+    /** @type {typeof import('../../../../../../../plugins/types/v100/ffmpeg').FFmpeg} */
     var ffmpeg = {
         /** Executes legacy arguments through the VFS-aware runtime bridge. */
         execute(command) { return invoke('ffmpeg_execute', { command: command }); },
@@ -145,7 +204,7 @@ function __operitInstallV1Runtime(runtime) {
         return mapped;
     }
 
-    /** Rewrites only admitted legacy package identities while preserving every public overload.
+    /** Translates admitted v1 tool identities and arguments while preserving public overloads.
      * @param {...any} args
      * @returns {Promise<any>}
      */
@@ -160,6 +219,44 @@ function __operitInstallV1Runtime(runtime) {
         } else {
             if (typeof args[1] === 'string') { type = args[0]; index = 1; }
             name = args[index];
+        }
+        if (type === 'default' && name === 'grep_context') {
+            var objectCall = args[0] !== null && typeof args[0] === 'object';
+            var parameters = objectCall ? args[0].params : args[index + 1];
+            var { intent, ...search } = parameters;
+            var grepParams = Object.assign({}, search, {
+                pattern: intent,
+                case_insensitive: true,
+                context_lines: search.context_lines === undefined ? 8 : search.context_lines,
+                max_results: search.max_results === undefined ? 10 : search.max_results,
+            });
+            if (objectCall) {
+                rewritten[0] = Object.assign({}, args[0], { name: 'grep_code', params: grepParams });
+            } else {
+                rewritten[index] = 'grep_code';
+                rewritten[index + 1] = grepParams;
+            }
+            return originalToolCall.apply(runtime, rewritten);
+        }
+        if (type === 'default' && name === 'browser_handle_dialog') {
+            var objectCall = args[0] !== null && typeof args[0] === 'object';
+            var parameters = objectCall ? args[0].params : args[index + 1];
+            var accept = parameters && parameters.accept;
+            if (accept !== true && accept !== false && accept !== 'true' && accept !== 'false') {
+                throw new TypeError('browser_handle_dialog requires a boolean accept');
+            }
+            var accepted = accept === true || accept === 'true';
+            var dialogParams = accepted && parameters.promptText !== undefined
+                ? { action: 'accept', promptText: parameters.promptText }
+                : { action: accepted ? 'accept' : 'dismiss' };
+            if (objectCall) {
+                rewritten[0] = Object.assign({}, args[0], { name: 'browser_dialog', params: dialogParams });
+            } else {
+                rewritten[index] = 'browser_dialog';
+                rewritten[index + 1] = dialogParams;
+            }
+            await originalToolCall.apply(runtime, rewritten);
+            return 'OK';
         }
         if (type === 'default' && Object.prototype.hasOwnProperty.call(routes, name)) {
             var target = routes[/** @type {keyof typeof routes} */ (name)];
@@ -182,6 +279,61 @@ function __operitInstallV1Runtime(runtime) {
 
     var terminal = canonical.System.terminal;
     var currentTerminal = runtime.Tools.System.terminal;
+    // One-shot Android commands must bypass the v1 Linux terminal and its path rewrites.
+    var shellSequence = 0;
+    var shellScope = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+    /** Executes with the host's existing Android privilege policy and returns the v1 ADB receipt.
+     * @param {string} command
+     * @returns {Promise<import('../../../../../../../plugins/types/v100/results').ADBResultData>}
+     */
+    async function androidShell(command) {
+        if (typeof command !== 'string' || !command.trim() || command.includes('\0')) {
+            throw new TypeError('Tools.System.shell requires a nonblank command without NUL');
+        }
+        var callState = runtime.__operitGetCallState(runtime.__operitCurrentCallId);
+        if (!callState || !callState.params || callState.params.__operit_package_state !== 'android') {
+            throw new Error('Tools.System.shell requires Android');
+        }
+        // Each invocation owns its session, including concurrent callers and timeout cleanup.
+        var session = await terminal.create('v1_android_shell_' + shellScope + '_' + (++shellSequence), 'shell');
+        var failed = false;
+        try {
+            var result = await terminal.exec(session.sessionId, command, 20000);
+            if (result.timedOut) throw new Error('Android shell timed out: ' + result.output);
+            if (result.exitCode !== 0) {
+                throw new Error('Android shell exited with code ' + result.exitCode + ': ' + result.output);
+            }
+            return {
+                command: result.command,
+                output: result.output,
+                exitCode: result.exitCode,
+                /** Preserves useful string conversion alongside the structured legacy fields.
+                 * @this {import('../../../../../../../plugins/types/v100/results').ADBResultData}
+                 */
+                toString: function() { return this.output; },
+            };
+        } catch (error) {
+            failed = true;
+            throw error;
+        } finally {
+            try {
+                var closed = await terminal.close(session.sessionId);
+                if (!closed.success) throw new Error('Android shell cleanup failed: ' + closed.message);
+            } catch (error) {
+                // Keep the command's failure visible if cleanup fails as well.
+                if (!failed) throw error;
+            }
+        }
+    }
+    var legacyShell = api.method().between('1.0.0', '2.0.0', androidShell).build('Tools.System.shell');
+    Object.defineProperty(runtime.Tools.System, 'shell', {
+        configurable: true,
+        /** Keeps the supplemental legacy entry point out of the v2 API. */
+        get: function() {
+            var version = api.currentVersion();
+            return version === '1.0.0' || version === '1.0.1' ? legacyShell : undefined;
+        },
+    });
     currentTerminal.create = api.method()
         .between('1.0.0', '2.0.0',
             /** Creates a legacy session using the package state selected by Rust.
@@ -299,9 +451,14 @@ function __operitInstallV1Runtime(runtime) {
     }
     var legacyFiles = __operitCreateV1Files(files);
     for (var name of Object.keys(legacyFiles)) {
-        runtime.Tools.Files[name] = api.method()
-            .between('1.0.0', '2.0.0', legacyFiles[/** @type {keyof typeof legacyFiles} */ (name)])
-            .since('2.0.0', canonical.Files[/** @type {keyof typeof canonical.Files} */ (name)])
-            .build('Tools.Files.' + name);
+        /** Keeps v1 methods that the current API family retired on the legacy range only. */
+        var methodBuilder = api.method()
+            .between('1.0.0', '2.0.0', legacyFiles[/** @type {keyof typeof legacyFiles} */ (name)]);
+        var canonicalImplementation =
+            canonical.Files[/** @type {keyof typeof canonical.Files} */ (name)];
+        if (typeof canonicalImplementation === 'function') {
+            methodBuilder = methodBuilder.since('2.0.0', canonicalImplementation);
+        }
+        runtime.Tools.Files[name] = methodBuilder.build('Tools.Files.' + name);
     }
 }

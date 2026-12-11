@@ -39,6 +39,33 @@ fn chatTarget() -> PluginExtensionTarget {
     }
 }
 
+/// Copies committed WAL contents and restores every database table through the same shared store.
+#[test]
+fn database_file_copy_preserves_all_tables_and_live_readers() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (manager, database) = fixture("daily-database-backup");
+    database.store().executeBatch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE backup_private_data(value TEXT); INSERT INTO backup_private_data VALUES('before');").unwrap();
+    manager.updateChatTitle("extensions-chat".into(), "Committed in WAL".into()).unwrap();
+    let host = crate::RuntimeStorageHost::defaultRuntimeStorageHost();
+    let key = crate::RuntimeStorageHost::runtimeStoragePath(database.store().path());
+    let bytes = database.store().withDatabaseFile(|| Ok(host.readBytes(&key)?)).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    let lease = database.store().beginChatExecution("extensions-chat").unwrap();
+    assert!(database.restoreDatabaseFile(|| Ok(())).is_err());
+    lease.release().unwrap();
+    manager.updateChatTitle("extensions-chat".into(), "After backup".into()).unwrap();
+    database.store().executeBatch("UPDATE backup_private_data SET value='after'").unwrap();
+    database.restoreDatabaseFile(|| Ok(host.writeBytes(&key, &bytes)?)).unwrap();
+    assert_eq!(database.store().queryScalar::<String>("SELECT title FROM chats", vec![]).unwrap(), "Committed in WAL");
+    assert_eq!(database.store().queryScalar::<String>("SELECT value FROM backup_private_data", vec![]).unwrap(), "before");
+    assert_eq!(database.store().queryScalar::<i64>("SELECT count(*) FROM message_variants", vec![]).unwrap(), 3);
+    let variant = database.messageVariantDao().getVariantForMessage("extensions-chat", 42, 3).unwrap().unwrap();
+    assert_eq!(variant.pluginExtensions["actor"], json!({"revision": 3}));
+    assert_eq!(database.store().queryScalar::<i64>("PRAGMA foreign_keys", vec![]).unwrap(), 1);
+    assert!(database.store().withDatabaseFile::<()>(|| Err(crate::SqliteStore::SqliteStoreError::Message("copy failed".into()))).is_err());
+    assert_eq!(database.store().queryScalar::<String>("SELECT value FROM backup_private_data", vec![]).unwrap(), "before");
+}
+
 /// Selects an exact persisted message revision without implicit selected-state resolution.
 fn messageTarget(index: i32) -> PluginExtensionTarget {
     PluginExtensionTarget::Message {
@@ -46,6 +73,42 @@ fn messageTarget(index: i32) -> PluginExtensionTarget {
         messageTimestamp: 42,
         variantIndex: index,
     }
+}
+
+/// Verifies complete index coverage, bounded previews and exact positions without hydrating message bodies.
+#[test]
+fn locator_index_covers_full_history_with_bounded_content_and_global_positions() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (manager, _) = fixture("locator-index");
+    for index in 0..200 {
+        let mut message = ChatMessage::new_with_markdown_timestamp(
+            if index % 3 == 0 { "user".into() } else { "ai".into() },
+            format!("message-{index} {} {}", "x".repeat(4096), if index >= 180 { "needle" } else { "ordinary" }),
+            1000 + index,
+        );
+        message.isFavorite = index % 7 == 0;
+        manager.addMessage("extensions-chat".into(), message).unwrap();
+    }
+    let index = manager.loadChatMessageLocatorPreviews("extensions-chat".into(), "".into()).unwrap();
+    assert_eq!(index.len(), 201);
+    assert_eq!(index[0].timestamp, 42);
+    assert_eq!(index.last().unwrap().timestamp, 1199);
+    assert_eq!(index.last().unwrap().messageIndex, Some(200));
+    assert!(index.iter().all(|entry| entry.previewContent.chars().count() <= 48));
+    assert!(index[1..].iter().all(|entry| entry.contentLength > 4096));
+    assert_eq!(index.iter().filter(|entry| entry.isFavorite).count(), 29);
+    assert!(serde_json::to_vec(&index).unwrap().len() < 201 * 512);
+    let matches = manager.loadChatMessageLocatorPreviews("extensions-chat".into(), "needle".into()).unwrap();
+    assert_eq!(matches.len(), 20);
+    assert_eq!(matches[0].messageIndex, Some(181));
+    assert_eq!(matches.last().unwrap().timestamp, 1199);
+    assert!(matches.iter().all(|entry| entry.previewContent.contains("needle")));
+    assert_eq!(manager.loadChatMessageIndexPosition("extensions-chat", 1199).unwrap(), Some(200));
+    assert_eq!(manager.loadChatMessageIndexPosition("extensions-chat", 900).unwrap(), None);
+    assert_eq!(manager.loadChatMessageDepths("extensions-chat", &[1199, 1180, 1199]).unwrap(), [0, 19, 0]);
+    assert!(manager.hasUserMessageAfter("extensions-chat", 1197).unwrap());
+    assert!(!manager.hasUserMessageAfter("extensions-chat", 1198).unwrap());
+    assert!(!manager.hasUserMessageAfter("missing-chat", 0).unwrap());
 }
 
 /// Verifies simultaneous owner updates preserve both namespaces on every real record kind.
@@ -94,6 +157,49 @@ fn concurrent_owners_preserve_each_other_and_record_sync() {
         .unwrap();
     assert!(row.pluginExtensions.contains_key("alpha"));
     assert!(row.pluginExtensions.contains_key("beta"));
+}
+
+/// Skips identical extension writes and repeated deletions without recording sync operations.
+#[test]
+fn unchanged_extensions_do_not_record_sync_operations() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (manager, _) = fixture("extensions-unchanged");
+    // Compaction can replace old payloads; the author clock measures new committed operations.
+    let operation_sequence = || {
+        manager
+            .syncStore
+            .localClock()
+            .unwrap()
+            .sequences.values().sum::<i64>()
+    };
+    for target in [chatTarget(), messageTarget(0), messageTarget(2)] {
+        let before = operation_sequence();
+        let value = json!({"providerId": "provider-a", "modelId": "model-a"});
+        manager
+            .writePluginExtension("selection", &target, value.clone())
+            .unwrap();
+        assert_eq!(operation_sequence(), before + 1);
+        manager
+            .writePluginExtension("selection", &target, value.clone())
+            .unwrap();
+        assert_eq!(operation_sequence(), before + 1);
+        assert_eq!(
+            manager.readPluginExtension("selection", &target).unwrap(),
+            Some(value)
+        );
+        manager
+            .writePluginExtension(
+                "selection",
+                &target,
+                json!({"providerId": "provider-a", "modelId": "model-b"}),
+            )
+            .unwrap();
+        assert_eq!(operation_sequence(), before + 2);
+        assert!(manager.deletePluginExtension("selection", &target).unwrap());
+        assert_eq!(operation_sequence(), before + 3);
+        assert!(!manager.deletePluginExtension("selection", &target).unwrap());
+        assert_eq!(operation_sequence(), before + 3);
+    }
 }
 
 /// Ensures stale history, ordinary metadata, parts and assistant commits cannot erase persisted owner updates.
@@ -172,7 +278,7 @@ fn promotion_reordering_and_projection_follow_variant_snapshots() {
         .selectMessageVariant("extensions-chat".to_string(), 42, 1)
         .unwrap();
     assert_eq!(
-        manager.loadChatMessages("extensions-chat").unwrap()[0].pluginExtensions,
+        manager.loadChatMessagesRange("extensions-chat".to_string(), "asc".to_string(), 0, 79).unwrap()[0].pluginExtensions,
         promoted
     );
     manager
@@ -201,7 +307,7 @@ fn promotion_reordering_and_projection_follow_variant_snapshots() {
         .selectMessageVariant("extensions-chat".to_string(), 42, 1)
         .unwrap();
     assert_eq!(
-        manager.loadChatMessages("extensions-chat").unwrap()[0].pluginExtensions,
+        manager.loadChatMessagesRange("extensions-chat".to_string(), "asc".to_string(), 0, 79).unwrap()[0].pluginExtensions,
         last
     );
 }
@@ -387,12 +493,12 @@ fn draft_transaction_failure_leaves_no_chat_or_opening_record() {
     assert!(database.chatDao().getChatById(&id).unwrap().is_none());
     assert!(database
         .messageDao()
-        .getMessagesForChat(&id)
+        .getMessagesForChatAsc(&id, 80)
         .unwrap()
         .is_empty());
 }
 
-/// Verifies executing conversations and dirty revisions reject owner writes/deletes while reads and completed history remain usable.
+/// Keeps every owner's conversation configuration editable while protecting exact dirty revisions.
 #[test]
 fn execution_lease_guards_direct_store_metadata_mutations() {
     let _guard = DATABASE_MUTEX.lock().unwrap();
@@ -406,21 +512,34 @@ fn execution_lease_guards_direct_store_metadata_mutations() {
         manager.readPluginExtension("alpha", &chatTarget()).unwrap(),
         Some(json!({"identity":"original"}))
     );
-    assert!(manager
-        .writePluginExtension("alpha", &chatTarget(), json!({"identity":"changed"}))
-        .is_err());
-    assert!(manager
-        .deletePluginExtension("alpha", &chatTarget())
-        .is_err());
+    for owner in ["alpha", "beta"] {
+        manager
+            .writePluginExtension(owner, &chatTarget(), json!({"config":"first"}))
+            .unwrap();
+        let requestConfig = manager.readPluginExtension(owner, &chatTarget()).unwrap();
+        manager
+            .writePluginExtension(owner, &chatTarget(), json!({"config":"next"}))
+            .unwrap();
+        assert_eq!(requestConfig, Some(json!({"config":"first"})));
+        assert_eq!(
+            manager.readPluginExtension(owner, &chatTarget()).unwrap(),
+            Some(json!({"config":"next"}))
+        );
+        assert!(manager.deletePluginExtension(owner, &chatTarget()).unwrap());
+    }
     assert!(manager
         .writePluginExtension("alpha", &messageTarget(2), json!({"voice":"changed"}))
         .is_err());
     assert!(manager
         .deletePluginExtension("actor", &messageTarget(2))
         .is_err());
-    assert!(manager
+    manager
         .syncStore
         .mutatePluginExtension("alpha", &chatTarget(), Some(json!({})))
+        .unwrap();
+    assert!(manager
+        .syncStore
+        .mutatePluginExtension("alpha", &messageTarget(2), Some(json!({})))
         .is_err());
     manager
         .writePluginExtension("alpha", &messageTarget(1), json!({"completed":true}))
@@ -438,30 +557,32 @@ fn execution_lease_guards_direct_store_metadata_mutations() {
         .unwrap();
 }
 
-/// Ensures cancellation/error release and stale callback drops cannot unlock a subsequent generation's identity.
+/// Ensures cancellation/error release and stale callback drops cannot unlock a newer dirty revision.
 #[test]
 fn lease_drop_and_idempotent_cancel_preserve_new_generation_guard() {
     let _guard = DATABASE_MUTEX.lock().unwrap();
     let (manager, _) = fixture("extensions-execution-drop");
     {
-        let _failedRequest = manager.beginChatExecution("extensions-chat").unwrap();
+        let failedRequest = manager.beginChatExecution("extensions-chat").unwrap();
+        failedRequest.protectRevision(42, 2).unwrap();
     }
     manager
-        .writePluginExtension("alpha", &chatTarget(), json!({"error-released":true}))
+        .writePluginExtension("alpha", &messageTarget(2), json!({"error-released":true}))
         .unwrap();
     let cancelled = manager.beginChatExecution("extensions-chat").unwrap();
     let staleCallback = cancelled.clone();
     cancelled.release().unwrap();
     let current = manager.beginChatExecution("extensions-chat").unwrap();
+    current.protectRevision(42, 2).unwrap();
     drop(staleCallback);
     drop(cancelled);
     assert!(manager
-        .writePluginExtension("alpha", &chatTarget(), json!({"must-not-write":true}))
+        .writePluginExtension("alpha", &messageTarget(2), json!({"must-not-write":true}))
         .is_err());
     current.release().unwrap();
     current.release().unwrap();
     assert!(manager
-        .deletePluginExtension("alpha", &chatTarget())
+        .deletePluginExtension("alpha", &messageTarget(2))
         .unwrap());
 }
 
@@ -471,23 +592,25 @@ fn early_request_failure_does_not_leak_a_runtime_clone_lease() {
     let _guard = DATABASE_MUTEX.lock().unwrap();
     let (manager, _) = fixture("extensions-request-handoff");
     let runtimeLease = manager.beginChatExecution("extensions-chat").unwrap();
+    runtimeLease.protectRevision(42, 2).unwrap();
     {
         let _failedRequest = runtimeLease.requestGuard();
     }
     manager
-        .writePluginExtension("alpha", &chatTarget(), json!({"released":true}))
+        .writePluginExtension("alpha", &messageTarget(2), json!({"released":true}))
         .unwrap();
     let next = manager.beginChatExecution("extensions-chat").unwrap();
+    next.protectRevision(42, 2).unwrap();
     let mut successful = next.requestGuard();
     successful.handoff();
     drop(successful);
     drop(runtimeLease);
     assert!(manager
-        .deletePluginExtension("alpha", &chatTarget())
+        .deletePluginExtension("alpha", &messageTarget(2))
         .is_err());
     next.release().unwrap();
     assert!(manager
-        .deletePluginExtension("alpha", &chatTarget())
+        .deletePluginExtension("alpha", &messageTarget(2))
         .unwrap());
 }
 

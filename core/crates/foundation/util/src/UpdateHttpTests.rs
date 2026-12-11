@@ -15,6 +15,7 @@ pub(crate) struct Callbacks {
 pub(crate) struct ControlledHttpHost {
     callbacks: Mutex<Option<Callbacks>>,
     pub closed: AtomicBool,
+    pub probeBody: Mutex<Option<Vec<u8>>>,
 }
 
 impl ControlledHttpHost {
@@ -41,11 +42,27 @@ impl HttpStreamHost for ControlledHttpHost {
     fn openHttpResponseStream(
         &self,
         _: String,
-        _: HttpRequestData,
+        request: HttpRequestData,
         head: HttpStreamResponseCallback,
         bytes: HttpStreamChunkCallback,
         closed: HttpStreamClosedCallback,
     ) -> HostResult<()> {
+        if request
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("range"))
+        {
+            if let Some(body) = self.probeBody.lock().unwrap().clone() {
+                if request.url.starts_with("https://github.com/") {
+                    head(self::head(body.len()));
+                    bytes(body);
+                    closed(Ok(()));
+                } else {
+                    closed(Err("unavailable fixture mirror".into()));
+                }
+                return Ok(());
+            }
+        }
         self.closed.store(false, Ordering::SeqCst);
         *self.callbacks.lock().unwrap() = Some(Callbacks {
             head,
@@ -63,13 +80,14 @@ impl HttpStreamHost for ControlledHttpHost {
     }
 }
 
+#[operit_host_api::async_trait]
 impl HttpHost for ControlledHttpHost {
     /// Selects byte delivery for the fixture.
     fn imageDelivery(&self) -> HttpImageDelivery {
         HttpImageDelivery::Bytes
     }
     /// Fails any accidental synchronous request in the update pipeline.
-    fn executeHttpRequest(&self, _: HttpRequestData) -> HostResult<HttpResponseData> {
+    async fn executeHttpRequest(&self, _: HttpRequestData) -> HostResult<HttpResponseData> {
         panic!("synchronous HTTP must not be used")
     }
     /// Fails any accidental synchronous file download in the update pipeline.

@@ -14,7 +14,9 @@ pub mod DocumentConversionUtil;
 pub mod FFmpegUtil;
 pub mod FileUtils;
 pub mod GithubReleaseUtil;
+pub mod IncrementalUpdate;
 mod UpdateHttp;
+pub mod UpdateSources;
 pub mod GlobalExceptionHandler;
 pub mod HtmlParserUtil;
 pub mod HttpMultiPartDownloader;
@@ -39,7 +41,6 @@ pub use operit_host_api::RuntimeStorageLayout;
 pub mod RuntimeStoreRoot;
 pub mod SerializationSetup;
 pub mod SkillRepoZipPoolManager;
-pub mod StreamingJsonXmlConverter;
 pub mod StructuredAssistantContentParser;
 pub mod TextSegmenter;
 #[cfg(feature = "full")]

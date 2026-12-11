@@ -324,9 +324,12 @@ class ExtensionCatalogController extends ChangeNotifier {
     return _mutate(entryKey(entry), () async {
       switch (entry.kind) {
         case 'toolpkg' || 'script':
-          await clients.application.packageManager().deletePackage(
-            packageName: entry.id,
-          );
+          final packageDeleted = await clients.application
+              .packageManager()
+              .deletePackage(packageName: entry.id);
+          if (!packageDeleted) {
+            throw StateError('移除扩展失败：${entry.id}');
+          }
         case 'skill':
           final deleted = await clients.application
               .skillRepository()
@@ -444,7 +447,7 @@ class ExtensionCatalogController extends ChangeNotifier {
     });
   }
 
-  /// Imports a package file chosen by the user into [scope].
+  /// Imports a package file, keeping ToolPkg ownership selected by Core.
   Future<void> importPackageFile(
     String path, {
     required String scope,
@@ -457,11 +460,13 @@ class ExtensionCatalogController extends ChangeNotifier {
       if (requireToolPkg && !result.packageFormat.contains('toolpkg')) {
         throw StateError('所选文件不是 ToolPkg：$path');
       }
-      await clients.application.setExtensionScope(
-        kind: 'package',
-        id: result.packageName,
-        scope: scope,
-      );
+      if (result.packageFormat != 'toolpkg') {
+        await clients.application.setExtensionScope(
+          kind: 'package',
+          id: result.packageName,
+          scope: scope,
+        );
+      }
     });
   }
 

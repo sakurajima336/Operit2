@@ -5,6 +5,97 @@ use crate::SqliteStore::{SqliteRow, SqliteRowGet, SqliteValue};
 use std::collections::BTreeMap;
 
 const VERSION_27_FIXTURE: &str = include_str!("fixtures/version27-chat-records.sql");
+
+/// Sealed version-eight histories survive both physical upgrades and already-upgraded databases.
+#[test]
+fn historical_initializers_migrate_without_rewriting_identity_or_coverage() {
+    use crate::{Transaction::{Snapshot, compaction::{Initialization, save_initialization}},
+        RuntimeFileSyncStore::RuntimeFileSyncStore, SyncOperationStore::SyncClock};
+    use crate::sync::SqlChatSyncStore::SqlChatSyncStore;
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    for physical in [33, 34] {
+        for bytes in [16, 40_000] {
+            let (paths, database, source) = openTestStore("historical-initializer");
+            database.chatDao().insertChat(operit_model::ChatEntity::ChatEntity::new("chat".into(), "title".into(), 1)).unwrap();
+            source.recordChatSnapshot("chat").unwrap();
+            let mut old = serde_json::to_value(source.syncSnapshot().unwrap()).unwrap();
+            old["data"]["owner"]["format"] = serde_json::json!(8);
+            let parts = &mut old["data"]["values"]["message_parts"];
+            parts["columns"].as_array_mut().unwrap().truncate(10);
+            parts["rows"] = serde_json::json!([
+                [{"Text":"chat"},{"Integer":1},{"Integer":0},{"Text":"call"},{"Integer":0},
+                    {"Text":"tool_call"},{"Text":""},{"Text":"old-call"},{"Text":"read_file"},{"Text":"{\"path\":\"a\"}"}],
+                [{"Text":"chat"},{"Integer":1},{"Integer":0},{"Text":"result"},{"Integer":1},
+                    {"Text":"tool_result"},{"Text":"x".repeat(bytes)},{"Text":"old-call"},{"Text":"read_file"},{"Text":"{}"}]
+            ]);
+            let mut historical: Snapshot = serde_json::from_value(old).unwrap();
+            historical.data.restoration = Some(crate::Transaction::Revision { createdAt: 1, originDeviceId: "restore".into(), sequence: 1 });
+            historical.data.sql = Some(crate::Transaction::sql_snapshot::SqlSnapshot::from_values(
+                database.store.storage.clone().unwrap(), &historical.data.values).unwrap());
+            historical.data.values.clear();
+            let original = Initialization::from_snapshot(&historical).operation("chat", false).unwrap();
+            let original_bytes = serde_json::to_string(&original).unwrap();
+            database.store.transaction(|tx| save_initialization(tx, &original, &historical.covered, &historical.data)).unwrap();
+            database.store.execute("DELETE FROM sync_sql_operations", vec![]).unwrap();
+            if physical == 33 {
+                for table in ["message_parts", "sync_sql_message_part_rows"] {
+                    for column in ["argumentsJson", "providerDataJson", "incomplete"] {
+                        database.store.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), vec![]).unwrap();
+                    }
+                }
+                database.store.setUserVersion(33).unwrap();
+                database.openWithMigrations().unwrap();
+            }
+            assert!(!source.syncManifest().unwrap().damaged);
+            assert_eq!(source.syncSnapshot().unwrap().data.revision, historical.data.revision);
+            assert_eq!(source.syncSnapshot().unwrap().data.restoration, historical.data.restoration);
+            assert!(historical.covered.is_subset(&source.syncCoverage().unwrap()));
+            assert_eq!(source.operationsSince(&SyncClock::empty(), &[], 100).unwrap(), vec![original.clone()]);
+            let files = RuntimeFileSyncStore::new(database.store.storage.clone().unwrap(), "runtime/sync");
+            let (_, target_db, target) = openTestStore("historical-initializer-target");
+            if let Some(reference) = RuntimeFileSyncStore::requiredBlob(&original).unwrap() {
+                RuntimeFileSyncStore::new(target_db.store.storage.clone().unwrap(), "runtime/sync")
+                    .writeBlob(&reference, &files.readBlob(&reference).unwrap()).unwrap();
+            }
+            target.applyOperation(&original).unwrap();
+            let migrated = target_db.messagePartDao().getPartsForMessage("chat", 1, 0).unwrap();
+            assert_eq!(migrated[0].arguments.as_ref().unwrap().string("path"), Some("a"));
+            assert_eq!(migrated[0].toolCallId, migrated[1].toolCallId);
+            assert!(!migrated[0].incomplete);
+            assert_eq!(migrated[1].content, "x".repeat(bytes));
+            assert!(!target.syncManifest().unwrap().damaged);
+            target.applyOperation(&original).unwrap();
+            assert_eq!(target_db.messagePartDao().getPartsForMessage("chat", 1, 0).unwrap(), migrated);
+            assert_eq!(target.operationsSince(&SyncClock::empty(), &[], 100).unwrap(), vec![original.clone()]);
+            for db in [&database, &target_db] {
+                assert_eq!(db.store.queryOne("SELECT original FROM _operit_transaction_initialization WHERE id=1", vec![])
+                    .unwrap().unwrap().get::<_, String>(0).unwrap(), original_bytes);
+            }
+            database.store.execute("UPDATE _operit_transaction_initialization SET original=original || ' '", vec![]).unwrap();
+            assert!(source.syncManifest().unwrap().damaged);
+            // Reopening an already-upgraded physical database uses exactly the same interpretation.
+            let reopened = SqlChatSyncStore::newWithStorage(database.store.storage.clone().unwrap(), paths, &database).unwrap();
+            assert!(reopened.syncManifest().unwrap().damaged);
+        }
+    }
+}
+
+/// Adds measurement provenance to existing databases while leaving historical counts unclassified.
+#[test]
+fn version32_usage_reports_migrate_as_unknown_and_preserve_legacy_counts() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (_, database) = version27Database("database-v32-reported-usage");
+    MIGRATION_27_28(&database).unwrap();
+    MIGRATION_28_29(&database).unwrap();
+    MIGRATION_29_30(&database).unwrap();
+    MIGRATION_30_31(&database).unwrap();
+    MIGRATION_31_32(&database).unwrap();
+    let before = database.store.queryRows("SELECT id, inputTokens, outputTokens, cachedInputTokens FROM usage_request_records ORDER BY id", Vec::new()).unwrap();
+    MIGRATION_32_33(&database).unwrap();
+    assert_eq!(database.store.getUserVersion().unwrap(), 33);
+    assert_eq!(database.store.queryRows("SELECT id, inputTokens, outputTokens, cachedInputTokens FROM usage_request_records ORDER BY id", Vec::new()).unwrap(), before);
+    assert_eq!(database.store.queryScalar::<i64>("SELECT COUNT(*) FROM usage_request_records WHERE reportedUsage IS NOT NULL", Vec::new()).unwrap(), 0);
+}
 const EXTENSION_TABLES: [&str; 6] = [
     "chats",
     "messages",
@@ -109,17 +200,12 @@ fn expectedVersion28Rows(
 fn schemaDefinitions(store: &SqliteStore) -> BTreeMap<String, Vec<SqliteRow>> {
     let mut definitions = BTreeMap::new();
     for table in tableNames(store) {
-        for (kind, pragma) in [
-            ("columns", "table_info"),
-            ("foreign-keys", "foreign_key_list"),
-        ] {
-            definitions.insert(
-                format!("{kind}:{table}"),
-                store
-                    .queryRows(&format!("PRAGMA {pragma}(\"{table}\")"), Vec::new())
-                    .unwrap(),
-            );
-        }
+        definitions.insert(format!("columns:{table}"), store.queryRows(
+            "SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info(?1) ORDER BY name",
+            crate::sqliteParams![table.as_str()],
+        ).unwrap());
+        definitions.insert(format!("foreign-keys:{table}"), store
+            .queryRows(&format!("PRAGMA foreign_key_list(\"{table}\")"), Vec::new()).unwrap());
     }
     let mut indexes = store.queryRows("SELECT name,tbl_name,sql FROM sqlite_master WHERE type='index' ORDER BY name", Vec::new()).unwrap();
     for row in &mut indexes {
@@ -145,9 +231,9 @@ fn version28_terminal_chat_migration_rolls_back_and_preserves_source_history() {
     assert!(database.store.queryOne("SELECT 1 FROM sqlite_master WHERE name='index_sync_sql_deletions_chat_lifecycle'", Vec::new()).unwrap().is_none());
     database.store.executeBatch("DROP TRIGGER reject_lifecycle_migration").unwrap();
     MIGRATION_28_29(&database).unwrap();
-    assert_eq!(database.store.getUserVersion().unwrap(), DATABASE_VERSION);
+    assert_eq!(database.store.getUserVersion().unwrap(), 29);
     assert!(database.chatDao().getChatById("v27-chat").unwrap().is_none());
-    assert!(database.messageDao().getMessagesForChat("v27-chat").unwrap().is_empty());
+    assert!(database.messageDao().getMessagesForChatAsc("v27-chat", 80).unwrap().is_empty());
     assert!(database.chatDao().getChatById("live-chat").unwrap().is_some());
     assert_eq!(database.store.queryScalar::<i64>("SELECT COUNT(*) FROM sync_sql_deletions WHERE opId='v27:1'", Vec::new()).unwrap(), 2);
     assert!(database.store.queryRows("PRAGMA foreign_key_check", Vec::new()).unwrap().is_empty());
@@ -159,7 +245,56 @@ fn opening_version27_atomically_upgrades_records_and_reopens_current_version() {
     let _guard = DATABASE_MUTEX.lock().unwrap();
     let (paths, old) = version27Database("database-v27-v28");
     let before = tableRows(&old.store);
-    let expected = expectedVersion28Rows(&before);
+    let mut expected = expectedVersion28Rows(&before);
+    for table in ["message_parts", "sync_sql_message_part_rows"] {
+        for row in expected.get_mut(table).unwrap() {
+            row.columns.extend(["argumentsJson".into(), "providerDataJson".into(), "incomplete".into()]);
+            row.values.extend([SqliteValue::Null, SqliteValue::Text(serde_json::to_string(
+                &operit_model::MessagePartData::MessageProviderData::default()).unwrap()), SqliteValue::Integer(0)]);
+        }
+    }
+    for row in expected.get_mut("sync_sql_operations").unwrap() {
+        if row.get::<_, String>("domain").unwrap() == "chat" {
+            let index = row.columns.iter().position(|name| name == "schemaVersion").unwrap();
+            row.values[index] = SqliteValue::Integer(9);
+        }
+    }
+    if let Some(usageRows) = expected.get_mut("usage_request_records") {
+        for row in usageRows {
+            row.columns.extend([
+                "cacheWriteTokens".to_string(),
+                "reasoningTokens".to_string(),
+                "waitDurationMs".to_string(),
+                "outputDurationMs".to_string(),
+                "totalDurationMs".to_string(),
+                "status".to_string(),
+                "originNodeId".to_string(),
+                "providerId".to_string(),
+                "keyId".to_string(),
+                "keyFingerprint".to_string(),
+                "estimatedCost".to_string(),
+                "currency".to_string(),
+                "stream".to_string(),
+                "reportedUsage".to_string(),
+            ]);
+            row.values.extend([
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(0),
+                SqliteValue::Text("COMPLETED".to_string()),
+                SqliteValue::Text(String::new()),
+                SqliteValue::Text(String::new()),
+                SqliteValue::Text(String::new()),
+                SqliteValue::Text(String::new()),
+                SqliteValue::Real(0.0),
+                SqliteValue::Text(String::new()),
+                SqliteValue::Integer(0),
+                SqliteValue::Null,
+            ]);
+        }
+    }
     let indexes = old
         .store
         .queryRows(
@@ -167,7 +302,7 @@ fn opening_version27_atomically_upgrades_records_and_reopens_current_version() {
             Vec::new(),
         )
         .unwrap();
-    let preferences = PreferencesDataStore::new(paths.current_chat_id_preferences_path());
+    let preferences = PreferencesDataStore::newWithStoragePath(crate::RuntimeStorageHost::defaultRuntimeStorageHost(), paths.current_chat_id_preferences_path());
     let key = stringPreferencesKey("migration-test-pref");
     preferences
         .edit(|values| {
@@ -176,14 +311,15 @@ fn opening_version27_atomically_upgrades_records_and_reopens_current_version() {
         .unwrap();
     AppDatabase::closeDatabase();
     drop(old);
-    let database = AppDatabase::getDatabase(paths.clone()).unwrap();
+    let database = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths.clone()).unwrap();
     assert_eq!(database.store.getUserVersion().unwrap(), DATABASE_VERSION);
+    expected.insert("usage_reset_watermark".into(), Vec::new());
     assert_eq!(tableRows(&database.store), expected);
     assert_eq!(
         database
             .store
             .queryRows(
-                "SELECT name,tbl_name,sql FROM sqlite_master WHERE type='index' AND name<>'index_sync_sql_deletions_chat_lifecycle' ORDER BY name",
+                "SELECT name,tbl_name,sql FROM sqlite_master WHERE type='index' AND name NOT IN ('index_sync_sql_deletions_chat_lifecycle','index_usage_request_records_originNodeId','index_usage_request_records_providerId') ORDER BY name",
                 Vec::new()
             )
             .unwrap(),
@@ -202,7 +338,7 @@ fn opening_version27_atomically_upgrades_records_and_reopens_current_version() {
                 Vec::new()
             )
             .unwrap(),
-        7
+        9
     );
     assert_eq!(
         database
@@ -308,7 +444,7 @@ fn opening_version27_atomically_upgrades_records_and_reopens_current_version() {
     let schema = schemaDefinitions(&database.store);
     AppDatabase::closeDatabase();
     drop(database);
-    let reopened = AppDatabase::getDatabase(paths).unwrap();
+    let reopened = AppDatabase::getDatabaseWithStorage(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths).unwrap();
     assert_eq!(reopened.store.getUserVersion().unwrap(), DATABASE_VERSION);
     assert_eq!(tableRows(&reopened.store), expected);
     assert_eq!(schemaDefinitions(&reopened.store), schema);
@@ -386,3 +522,120 @@ fn fresh_and_migrated_current_version_have_identical_schema() {
     for (key, expected) in upgraded { assert_eq!(fresh[&key], expected, "schema entry: {key}"); }
 }
 
+/// Upgrade both observed version-29 layouts and preserve existing chat values.
+#[test]
+fn version29_missing_sidebar_groups_are_restored_without_changing_records() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (_, database) = version27Database("database-v29-missing-group");
+    MIGRATION_27_28(&database).unwrap();
+    MIGRATION_28_29(&database).unwrap();
+    database.store.executeBatch("ALTER TABLE chats DROP COLUMN \"group\"; ALTER TABLE sync_sql_chat_rows DROP COLUMN \"group\"").unwrap();
+    let before = tableRows(&database.store);
+    MIGRATION_29_30(&database).unwrap();
+    assert_eq!(database.store.getUserVersion().unwrap(), 30);
+    let mut after = tableRows(&database.store);
+    for table in ["chats", "sync_sql_chat_rows"] {
+        for row in after.get_mut(table).unwrap() {
+            let position = row.columns.iter().position(|name| name == "group").unwrap();
+            assert_eq!(row.values.remove(position), SqliteValue::Null);
+            row.columns.remove(position);
+        }
+    }
+    assert_eq!(after, before);
+    assert!(database.store.queryRows("PRAGMA foreign_key_check", Vec::new()).unwrap().is_empty());
+}
+
+#[test]
+fn version29_existing_sidebar_groups_survive_upgrade() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (_, database) = version27Database("database-v29-existing-group");
+    MIGRATION_27_28(&database).unwrap();
+    MIGRATION_28_29(&database).unwrap();
+    let before = tableRows(&database.store);
+    MIGRATION_29_30(&database).unwrap();
+    assert_eq!(database.store.getUserVersion().unwrap(), 30);
+    assert_eq!(tableRows(&database.store), before);
+    assert_eq!(database.chatDao().getChatById("v27-chat").unwrap().unwrap().group.as_deref(), Some("legacy-sidebar"));
+}
+
+#[test]
+fn version29_group_migration_rolls_back_when_second_table_is_missing() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (_, database) = version27Database("database-v29-group-rollback");
+    MIGRATION_27_28(&database).unwrap();
+    MIGRATION_28_29(&database).unwrap();
+    database.store.executeBatch("ALTER TABLE chats DROP COLUMN \"group\"; DROP TABLE sync_sql_chat_rows").unwrap();
+    let before = tableRows(&database.store);
+    assert!(MIGRATION_29_30(&database).is_err());
+    assert_eq!(database.store.getUserVersion().unwrap(), 29);
+    assert_eq!(tableRows(&database.store), before);
+}
+
+#[test]
+fn version30_usage_metrics_migration_preserves_rows_and_adds_columns() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (_, database) = version27Database("database-v30-usage-upgrade");
+    MIGRATION_27_28(&database).unwrap();
+    MIGRATION_28_29(&database).unwrap();
+    MIGRATION_29_30(&database).unwrap();
+    MIGRATION_30_31(&database).unwrap();
+    assert_eq!(database.store.getUserVersion().unwrap(), 31);
+    let columns = database
+        .store
+        .queryRows("PRAGMA table_info(\"usage_request_records\")", Vec::new())
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>("name").unwrap())
+        .collect::<Vec<_>>();
+    for expected in [
+        "cacheWriteTokens",
+        "reasoningTokens",
+        "waitDurationMs",
+        "outputDurationMs",
+        "totalDurationMs",
+        "status",
+        "originNodeId",
+        "providerId",
+        "keyId",
+        "keyFingerprint",
+        "estimatedCost",
+        "currency",
+        "stream",
+    ] {
+        assert!(columns.iter().any(|column| column == expected), "missing {expected}");
+    }
+    assert!(database.store.queryRows("PRAGMA foreign_key_check", Vec::new()).unwrap().is_empty());
+}
+
+/// Preserves telemetry while adding the persistent reset boundary to a version-31 database.
+#[test]
+fn version31_usage_reset_migration_preserves_existing_rows() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (_, database) = version27Database("database-v31-reset-upgrade");
+    MIGRATION_27_28(&database).unwrap();
+    MIGRATION_28_29(&database).unwrap();
+    MIGRATION_29_30(&database).unwrap();
+    MIGRATION_30_31(&database).unwrap();
+    let before = tableRows(&database.store);
+    MIGRATION_31_32(&database).unwrap();
+    assert_eq!(database.store.getUserVersion().unwrap(), 32);
+    let mut after = tableRows(&database.store);
+    assert!(after.remove("usage_reset_watermark").unwrap().is_empty());
+    assert_eq!(after, before);
+    assert!(database.store.queryRows("SELECT beforeMs FROM usage_reset_watermark", Vec::new()).unwrap().is_empty());
+}
+
+/// Legacy database conversion unwraps the old envelope without truncating embedded source tags.
+#[test]
+fn legacy_message_parts_preserve_content_tag_literals_and_revision_identity() {
+    let source = "before</content>after<content>literal</content>";
+    for variant in [0, 2] {
+        let rows = parseLegacyMessageParts("old-chat".into(), "ai".into(), 123, variant,
+            format!("<tool_result_Old1 name=\"read_file\" status=\"success\"><content>{source}</content></tool_result_Old1>")).unwrap();
+        let part = rows.iter().find(|part| part.toolName.as_deref() == Some("read_file")).unwrap();
+        assert_eq!(part.content, source);
+        assert_eq!(part.chatId, "old-chat");
+        assert_eq!(part.messageTimestamp, 123);
+        assert_eq!(part.variantIndex, variant);
+    }
+}

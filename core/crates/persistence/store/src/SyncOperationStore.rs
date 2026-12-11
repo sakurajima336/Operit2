@@ -1,4 +1,5 @@
 use operit_host_api::AtomicCounter::AtomicU64;
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -20,7 +21,7 @@ use crate::NetworkControlReadModel::{
     NetworkControlReadModel, SharedControlReadModel,
 };
 use crate::PreferencesEncryption::PreferencesEncryption;
-use crate::RuntimeStorageHost::{defaultRuntimeStorageHost, runtimeStoragePath};
+use crate::RuntimeStorageHost::runtimeStoragePath;
 use crate::RuntimeStorePaths::RuntimeStorePaths;
 
 #[derive(Debug, Error)]
@@ -36,9 +37,8 @@ pub enum SyncOperationStoreError {
 }
 
 /// Largest serialized operation page one synchronization exchange materializes.
-/// The page stays far below the Link message ceiling so peak memory is bounded
-/// by policy instead of by how much a device has pending.
-pub const DEFAULT_SYNC_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// The transport splits this page into messages sized for the active connection.
+pub const DEFAULT_SYNC_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncClock {
@@ -139,6 +139,19 @@ impl SyncReceipt {
             }
         }
         Ok(())
+    }
+    /// Requires every exact interval; a later sequence never hides a gap.
+    pub fn includes(&self, required: &Self) -> bool {
+        required.ranges.iter().all(|(origin, ranges)| ranges.iter().all(|[start, end]| {
+            let mut cursor = *start;
+            for [first, last] in self.ranges.get(origin).into_iter().flatten() {
+                if *last < cursor { continue; }
+                if *first > cursor { return false; }
+                if *last >= *end { return true; }
+                cursor = last.saturating_add(1);
+            }
+            false
+        }))
     }
     /// Adds one committed operation without acknowledging any missing predecessor.
     pub fn observe(&mut self, origin: &str, sequence: i64) {
@@ -249,7 +262,31 @@ pub struct SyncOperation<P = Value> {
     pub schemaVersion: i32,
 }
 
+impl SyncOperation {
+    /// Moves the existing JSON payload into its wire envelope instead of serializing a copy.
+    pub fn intoValue(mut self) -> Result<Value, serde_json::Error> {
+        let payload = std::mem::take(&mut self.payload);
+        let mut value = serde_json::to_value(self)?;
+        value["payload"] = payload;
+        Ok(value)
+    }
+}
+
 impl<P> SyncOperation<P> {
+    /// Checks the immutable identity shared by every storage owner.
+    pub(crate) fn validateIdentity(&self) -> Result<(), SyncOperationStoreError> {
+        if self.originDeviceId.is_empty() || self.originDeviceId.len() > 256 || self.sequence <= 0
+            || self.opId != format!("{}:{}",self.originDeviceId,self.sequence) {
+            return Err(SyncOperationStoreError::Message("Invalid transaction identity".into()));
+        }
+        Ok(())
+    }
+
+    /// SQL owners commit their original and receipt with their business changes.
+    pub fn isSqlOwned(&self) -> bool {
+        matches!(self.domain.as_str(), "chat" | "plugin_storage")
+    }
+
     pub(crate) fn with_payload<Q>(&self, payload: Q) -> SyncOperation<Q> {
         SyncOperation { opId:self.opId.clone(), originDeviceId:self.originDeviceId.clone(), sequence:self.sequence,
             domain:self.domain.clone(), entityType:self.entityType.clone(), entityId:self.entityId.clone(),
@@ -306,6 +343,55 @@ pub struct SyncOperationOrder {
     pub createdAt: i64,
     pub originDeviceId: String,
     pub sequence: i64,
+}
+
+/// Retains only ordering metadata until the combined export selects this original.
+pub struct PlannedSyncOperation {
+    pub id: String,
+    pub revision: crate::Transaction::Revision,
+    pub read: Box<dyn FnOnce() -> Result<SyncOperation, String>>,
+}
+
+impl PlannedSyncOperation {
+    /// Uses the same selection contract for an already available original.
+    pub fn ready(operation: SyncOperation) -> Self {
+        Self { id: operation.opId.clone(), revision: crate::Transaction::Revision::fromOperation(&operation),
+            read: Box::new(move || Ok(operation)) }
+    }
+}
+
+/// Selects one causal page across sources before loading and measuring its originals.
+pub fn readPlannedSyncOperations(planned: Vec<PlannedSyncOperation>, limit: usize, maxBytes: usize,
+    mut prepare: impl FnMut(SyncOperation) -> Result<SyncOperation, String>) -> Result<(Vec<SyncOperation>, Vec<String>), String> {
+    let mut groups = BTreeMap::<String, Vec<PlannedSyncOperation>>::new();
+    for entry in planned { groups.entry(entry.id.clone()).or_default().push(entry); }
+    let identities = groups.iter().map(|(id, entries)| (id.clone(), entries[0].revision.clone())).collect::<Vec<_>>();
+    let selected = crate::Transaction::ordered(identities, |entry| &entry.0, |entry| entry.1.clone())?;
+    let mut page = Vec::new();
+    let mut errors = Vec::new();
+    let mut bytes = 0usize;
+    'selected: for (id, revision) in selected.into_iter().take(limit) {
+        let mut entries = groups.remove(&id).expect("selected original").into_iter();
+        let operation = match (entries.next().expect("nonempty original group").read)() {
+            Ok(operation) => operation,
+            Err(error) => { errors.push(format!("export id={id}: {error}")); continue; },
+        };
+        crate::Transaction::verify_original(&id, &(id.clone(), revision),
+            &(operation.opId.clone(), crate::Transaction::Revision::fromOperation(&operation)))?;
+        for entry in entries {
+            match (entry.read)() {
+                Ok(other) => crate::Transaction::verify_original(&id, &operation, &other)?,
+                Err(error) => { errors.push(format!("export id={id}: {error}")); continue 'selected; },
+            }
+        }
+        let operation = prepare(operation)?;
+        let mut measured = SerializedByteCount::default();
+        serde_json::to_writer(&mut measured, &operation).map_err(|error| error.to_string())?;
+        if !page.is_empty() && bytes.saturating_add(measured.0) > maxBytes { break; }
+        bytes = bytes.saturating_add(measured.0);
+        page.push(operation);
+    }
+    Ok((page, errors))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,7 +507,6 @@ pub struct SyncOperationStore {
 
 #[derive(Default)]
 struct SyncOperationStoreSharedState {
-    controlRevision: AtomicU64,
     #[cfg(feature = "full")]
     lastBlobCollection: Mutex<[i64; 2]>,
     clock: Mutex<SyncOperationCachedValue<SyncClock>>,
@@ -431,25 +516,6 @@ struct SyncOperationStoreSharedState {
     exportFloors: Mutex<SyncOperationCachedValue<BTreeMap<String, i64>>>,
     localDeviceId: Mutex<SyncOperationCachedValue<Option<String>>>,
     application: Mutex<()>,
-    preferenceOutboxes: Mutex<SyncOperationCachedValue<BTreeMap<String, bool>>>,
-}
-
-/// Invalidates readers before and after a journal write, including uncertain failures.
-struct ControlJournalMutation<'a>(&'a AtomicU64);
-
-impl<'a> ControlJournalMutation<'a> {
-    /// Opens a publication interval while the caller holds the journal mutation lock.
-    fn new(revision: &'a AtomicU64) -> Self {
-        revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self(revision)
-    }
-}
-
-impl Drop for ControlJournalMutation<'_> {
-    /// Invalidates snapshots observed before the publication interval completed.
-    fn drop(&mut self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
 }
 
 struct SyncOperationCachedValue<T> {
@@ -537,11 +603,6 @@ impl SyncOperationStore {
     pub fn devices(&self) -> Result<Vec<String>, SyncOperationStoreError> {
         Ok(self.withJournal(|journal| journal.headers(None))?.into_iter().map(|record| record.origin_device_id)
             .collect::<BTreeSet<_>>().into_iter().collect())
-    }
-
-    /// Identifies committed or interrupted changes to the authority journal.
-    pub(crate) fn controlRevision(&self) -> u64 {
-        self.sharedState.controlRevision.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Creates a sync operation store over an explicit storage host and root path.
@@ -685,22 +746,7 @@ impl SyncOperationStore {
         Ok(())
     }
 
-    /// Creates the store inside the canonical runtime sync directory.
-    pub fn native(paths: RuntimeStorePaths) -> Self {
-        Self::new(
-            defaultRuntimeStorageHost(),
-            runtimeStoragePath(&paths.sync_dir()),
-        )
-    }
 
-    /// Creates the store inside the adjacent sync directory beside runtime data.
-    #[allow(non_snake_case)]
-    pub fn adjacentTo(paths: RuntimeStorePaths) -> Self {
-        Self::new(
-            defaultRuntimeStorageHost(),
-            runtimeStoragePath(&paths.adjacent_sync_dir()),
-        )
-    }
 
     /// Registers a dataset before its first durable state-and-outbox commit.
     pub(crate) fn registerPreferenceOutbox(
@@ -826,6 +872,19 @@ impl SyncOperationStore {
         }, inventory)
     }
 
+    /// Supplies journal candidates to the same global selection used by SQL sources.
+    pub fn planOperationsSinceWithInventory<K: SyncOperationKnowledge>(
+        &self, clock: &K, domains: &[String], limit: usize, inventory: Option<&mut BTreeSet<String>>,
+    ) -> Result<Vec<PlannedSyncOperation>, SyncOperationStoreError> {
+        if domains.is_empty() || domains.iter().any(|domain| domain == "preferences") {
+            self.publishPreferenceOutboxes()?;
+        }
+        self.planJournalWithInventory(clock, JournalQuery {
+            domains, projection: JournalProjection::All, export_floors: true,
+            limit, max_bytes: usize::MAX, retain: None,
+        }, inventory)
+    }
+
     /// Permission replay reads committed authority only. It must not publish
     /// unrelated preference outboxes while checking a pairing or routing a Call.
     /// Preserve the existing control export floors and compaction semantics.
@@ -882,11 +941,21 @@ impl SyncOperationStore {
         &self,
         path: &str,
     ) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
+        self.archivedPreferenceOriginals(path, true)
+    }
+
+    /// Reads ordinary originals for retirement decisions without loading initialization snapshots.
+    pub(crate) fn archivedPreferenceEdits(&self, path: &str) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
+        self.archivedPreferenceOriginals(path, false)
+    }
+
+    /// Shares owner routing and payload decryption across archive projections.
+    fn archivedPreferenceOriginals(&self, path: &str, initializations: bool) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
         let routes = crate::PreferenceLayout::routes(self.storageHost.clone()).map_err(SyncOperationStoreError::Message)?;
         let paths = std::iter::once(path).chain(routes.iter().filter(|(_, target)| target.as_str() == path).map(|(source, _)| source.as_str()));
         let mut history = Vec::new();
         for source in paths {
-            let stored = self.withJournal(|journal| journal.preference_originals(source))?;
+            let stored = self.withJournal(|journal| journal.preference_originals(source, initializations))?;
             history.extend(stored.into_iter().map(|operation| self.decodeOperationPayload(operation))
                 .collect::<Result<Vec<_>, _>>()?);
         }
@@ -952,12 +1021,9 @@ impl SyncOperationStore {
 
     /// Fingerprints authored changes without publishing outboxes or reading business contents.
     #[cfg(feature = "full")]
-    pub fn synchronizationSummary(&self) -> Result<String, SyncOperationStoreError> {
+    pub fn synchronizationSummary(&self, sql: Result<SyncClock, String>) -> Result<String, SyncOperationStoreError> {
         let mut clock = self.currentLocalClock()?;
-        let sql = crate::RuntimeStorageHost::defaultRuntimeSqliteHostOption().map(|_| {
-            crate::sync::SqlChatSyncStore::SqlChatSyncStore::default().and_then(|store| store.localClock()).map_err(|e|e.to_string())
-        });
-        if let Some(Ok(sql)) = &sql {
+        if let Ok(sql) = &sql {
             for (origin, sequence) in &sql.sequences {
                 clock.setSequence(origin.clone(), (*sequence).max(clock.sequenceFor(origin)));
             }
@@ -966,10 +1032,13 @@ impl SyncOperationStore {
         let nodeId = crate::CoreNodeIdentityStore::CoreNodeIdentityStore::new(self.storageHost.clone())
             .initialize().map_err(SyncOperationStoreError::Message)?.nodeId;
         clock.retainAuthoredBy(&deviceId, &nodeId);
-        crate::Transaction::digest(&(clock, sql.and_then(Result::err),
+        let files = crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.storageHost.clone(), self.rootPath.clone());
+        crate::Transaction::digest(&(clock, sql.err(),
             crate::NetworkControlStore::NetworkControlStore::new(self.storageHost.clone())
                 .and_then(|store|store.projectionEntryCount()).map_err(SyncOperationStoreError::Message)?,
-            crate::DevicePreferencesStore::devicePreferencesMutationRevision()))
+            crate::DevicePreferencesStore::devicePreferencesMutationRevision(),
+            files.subscribedRoots().map_err(SyncOperationStoreError::Message)?,
+            files.materializedFilesRevisionFlow().value()))
             .map_err(SyncOperationStoreError::Message)
     }
 
@@ -1017,7 +1086,6 @@ impl SyncOperationStore {
         }
         let mut nextFloors = floors;
         nextFloors.insert(originDeviceId.to_string(), sequence);
-        let _revision = ControlJournalMutation::new(&self.sharedState.controlRevision);
         self.writeJson(&self.exportFloorsPath(), &nextFloors)?;
         state.value = nextFloors;
         Ok(())
@@ -1171,73 +1239,65 @@ impl SyncOperationStore {
         Ok(())
     }
 
-    /// Persists a local observation of a sync operation with origin metadata.
+    /// Observes received business sequences once without acknowledging owner application.
+    /// Control traffic retains its separate clock so missing business predecessors remain visible.
     #[allow(non_snake_case)]
-    pub fn observeOperation(
+    pub fn observeOperations<'a>(
         &self,
-        operation: &SyncOperation,
+        operations: impl IntoIterator<Item = &'a SyncOperation>,
     ) -> Result<(), SyncOperationStoreError> {
-        let mut clockState = lockSyncState(&self.sharedState.clock, "clock")?;
-        let mut clock = self
-            .loadCachedJson(&mut clockState, &self.clockPath())?
-            .clone();
-        if !self.observeOperationWithClock(operation, &mut clock)? {
-            return Ok(());
+        let mut state = lockSyncState(&self.sharedState.clock, "clock")?;
+        let mut clock = self.loadCachedJson(&mut state, &self.clockPath())?.clone();
+        let mut changed = false;
+        for operation in operations {
+            if operation.domain == NETWORK_CONTROL_SYNC_DOMAIN {
+                return Err(SyncOperationStoreError::Message("Control operations require their independent clock".into()));
+            }
+            if operation.sequence > clock.sequenceFor(&operation.originDeviceId) {
+                clock.setSequence(operation.originDeviceId.clone(), operation.sequence);
+                changed = true;
+            }
         }
-        clockState.value = clock;
+        if changed {
+            self.writeLocalClockValue(&clock)?;
+            state.value = clock;
+        }
         Ok(())
     }
 
-    /// Advances an already locked vector clock from one operation.
-    #[allow(non_snake_case)]
-    fn observeOperationWithClock(
-        &self,
-        operation: &SyncOperation,
-        clock: &mut SyncClock,
-    ) -> Result<bool, SyncOperationStoreError> {
-        if operation.sequence > clock.sequenceFor(&operation.originDeviceId) {
-            clock.setSequence(operation.originDeviceId.clone(), operation.sequence);
-            self.writeLocalClockValue(clock)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Acknowledges one received control operation on its own per-origin clock.
+    /// Acknowledges received control operations with one write of their independent clock.
     ///
     /// Control operations are replayed into every peer but must not advance the
     /// origin's business sequence: a later authority command would otherwise
     /// hide an earlier chat or file operation that this device still needs.
-    pub fn observeNetworkControlOperation(
-        &self,
-        operation: &SyncOperation,
-    ) -> Result<(), SyncOperationStoreError> {
-        if operation.domain != NETWORK_CONTROL_SYNC_DOMAIN {
+    pub fn observeNetworkControlOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
+        if operations.iter().any(|operation| operation.domain != NETWORK_CONTROL_SYNC_DOMAIN) {
             return Err(SyncOperationStoreError::Message(format!(
                 "network-control acknowledgement requires a {NETWORK_CONTROL_SYNC_DOMAIN} operation"
             )));
         }
         let mut clockState = lockSyncState(&self.sharedState.clock, "clock")?;
-        let mut clock = self
-            .loadCachedJson(&mut clockState, &self.clockPath())?
-            .clone();
-        let key = networkControlClockKey(&operation.originDeviceId);
-        if operation.sequence <= clock.sequenceFor(&key) {
-            return Ok(());
+        let mut clock = self.loadCachedJson(&mut clockState, &self.clockPath())?.clone();
+        let mut changed = false;
+        for operation in operations {
+            let key = networkControlClockKey(&operation.originDeviceId);
+            if operation.sequence > clock.sequenceFor(&key) {
+                clock.setSequence(key, operation.sequence);
+                changed = true;
+            }
         }
-        clock.setSequence(key, operation.sequence);
-        self.writeLocalClockValue(&clock)?;
+        if changed { self.writeLocalClockValue(&clock)?; }
         clockState.value = clock;
         Ok(())
     }
 
     /// Encodes operation payloads that are stored encrypted in the sync log.
-    fn encodeOperationPayload(
+    fn encodeOperationPayload<'a>(
         &self,
-        operation: &SyncOperation,
-    ) -> Result<SyncOperation, SyncOperationStoreError> {
+        operation: &'a SyncOperation,
+    ) -> Result<Cow<'a, SyncOperation>, SyncOperationStoreError> {
         if !encryptedPreferenceSyncOperation(operation) {
-            return Ok(operation.clone());
+            return Ok(Cow::Borrowed(operation));
         }
         let encryption = PreferencesEncryption::load_or_create()
             .map_err(|error| SyncOperationStoreError::Message(error.to_string()))?;
@@ -1246,13 +1306,13 @@ impl SyncOperationStore {
 
     /// Encodes one operation using a batch-owned preferences encryption context.
     #[allow(non_snake_case)]
-    fn encodeOperationPayloadWithEncryption(
+    fn encodeOperationPayloadWithEncryption<'a>(
         &self,
-        operation: &SyncOperation,
+        operation: &'a SyncOperation,
         encryption: Option<&PreferencesEncryption>,
-    ) -> Result<SyncOperation, SyncOperationStoreError> {
+    ) -> Result<Cow<'a, SyncOperation>, SyncOperationStoreError> {
         if !encryptedPreferenceSyncOperation(operation) {
-            return Ok(operation.clone());
+            return Ok(Cow::Borrowed(operation));
         }
         let encryption = encryption.ok_or_else(|| {
             SyncOperationStoreError::Message(
@@ -1263,12 +1323,11 @@ impl SyncOperationStore {
         let encryptedPayload = encryption
             .encrypt(&encryptedPreferenceSyncPayloadAad(operation), &payloadBytes)
             .map_err(|error| SyncOperationStoreError::Message(error.to_string()))?;
-        let mut storedOperation = operation.clone();
-        storedOperation.payload = serde_json::to_value(StoredEncryptedSyncPayload {
+        let payload = serde_json::to_value(StoredEncryptedSyncPayload {
             format: ENCRYPTED_SYNC_PAYLOAD_FORMAT.to_string(),
             envelope: serde_json::from_slice(&encryptedPayload)?,
         })?;
-        Ok(storedOperation)
+        Ok(Cow::Owned(operation.with_payload(payload)))
     }
 
     /// Decodes operation payloads that are stored encrypted in the sync log.
@@ -1276,11 +1335,27 @@ impl SyncOperationStore {
         &self,
         operation: SyncOperation,
     ) -> Result<SyncOperation, SyncOperationStoreError> {
-        if !storedEncryptedSyncPayload(&operation.payload) {
-            return Ok(operation);
+        self.decodeOperationPayloadWithEncryption(operation, &mut None)
+    }
+
+    /// Reuses the host key within one read batch and releases it when that batch finishes.
+    fn decodeOperationPayloadWithEncryption(
+        &self, operation: SyncOperation, encryption: &mut Option<PreferencesEncryption>,
+    ) -> Result<SyncOperation, SyncOperationStoreError> {
+        let Some(payload) = self.decryptOperationPayload(&operation, encryption)? else { return Ok(operation); };
+        Ok(operation.with_payload(serde_json::from_slice(&payload)?))
+    }
+
+    /// Shares authenticated payload decoding between ordinary reads and legacy identity upgrades.
+    fn decryptOperationPayload(
+        &self, operation: &SyncOperation, encryption: &mut Option<PreferencesEncryption>,
+    ) -> Result<Option<Vec<u8>>, SyncOperationStoreError> {
+        if !storedEncryptedSyncPayload(&operation.payload) { return Ok(None); }
+        if encryption.is_none() {
+            *encryption = Some(PreferencesEncryption::load_existing()
+                .map_err(|error| SyncOperationStoreError::Message(error.to_string()))?);
         }
-        let encryption = PreferencesEncryption::load_existing()
-            .map_err(|error| SyncOperationStoreError::Message(error.to_string()))?;
+        let encryption = encryption.as_ref().expect("encrypted batch has a key");
         let storedPayload: StoredEncryptedSyncPayload =
             serde_json::from_value(operation.payload.clone())?;
         let payloadBytes = serde_json::to_vec(&storedPayload.envelope)?;
@@ -1293,9 +1368,24 @@ impl SyncOperationStore {
                 "Cannot decrypt preference history op={} entity={}: {error}",
                 operation.opId, operation.entityId,
             )))?;
-        let mut decodedOperation = operation;
-        decodedOperation.payload = serde_json::from_slice(&decryptedPayload)?;
-        Ok(decodedOperation)
+        Ok(Some(decryptedPayload))
+    }
+
+    /// Verifies the retained original's old bytes before deriving its order-independent fingerprint.
+    fn canonicalStoredFingerprint(&self, content: &str, fingerprint: &str) -> Result<String, SyncOperationStoreError> {
+        let stored: SyncOperation = serde_json::from_str(content)?;
+        let payload = match self.decryptOperationPayload(&stored, &mut None)? {
+            Some(payload) => serde_json::value::RawValue::from_string(String::from_utf8(payload)
+                .map_err(|error| SyncOperationStoreError::Message(error.to_string()))?)?,
+            None => serde_json::from_str::<SyncOperation<Box<serde_json::value::RawValue>>>(content)?.payload,
+        };
+        let legacy = crate::Transaction::digest(&stored.with_payload(&payload)).map_err(SyncOperationStoreError::Message)?;
+        let original = stored.with_payload(serde_json::from_str(payload.get())?);
+        let canonical = crate::Transaction::operation_digest(&original).map_err(SyncOperationStoreError::Message)?;
+        if fingerprint != legacy && fingerprint != canonical {
+            return Err(SyncOperationStoreError::Message(format!("Stored immutable operation fingerprint differs: {}", original.opId)));
+        }
+        Ok(canonical)
     }
 
     /// Scans one origin journal raw, classifying every line as decodable or
@@ -1536,7 +1626,6 @@ impl SyncOperationStore {
             );
             sidecar.push('\n');
         }
-        let _revision = ControlJournalMutation::new(&self.sharedState.controlRevision);
         self.storageHost
             .writeBytes(&self.operationsPath(deviceId), kept.as_bytes())?;
         drop(legacy);
@@ -1737,6 +1826,8 @@ impl SyncOperationStore {
                 ));
             }
             journal.reclaim_sql_copies()?;
+            #[cfg(feature = "full")]
+            journal.retire_nonportable_files()?;
             // Also clean leftovers from earlier migrations, without importing them again.
             if let Err(error) = self.cleanLegacyJournal() {
                 operit_util::AppLogger::AppLogger::w("TransactionSync", &format!("sync_legacy.cleanup: {error}"));
@@ -1797,7 +1888,7 @@ impl SyncOperationStore {
 
     pub(crate) fn retireTransactionJournal(&self) -> Result<(), SyncOperationStoreError> {
         self.withJournal(|journal| journal.transaction(|tx| {
-            for table in ["originals", "legacy_receipts", "transaction_owners", "transaction_files", "transaction_commits"] {
+            for table in ["originals", "legacy_receipts", "transaction_owners", "transaction_files"] {
                 tx.execute(&format!("DELETE FROM {table}"), vec![])?;
             }
             #[cfg(feature = "full")]
@@ -1841,7 +1932,7 @@ impl SyncOperationStore {
                     if lines.bytes.iter().all(u8::is_ascii_whitespace) { continue; }
                     let stored: SyncOperation = serde_json::from_slice(&lines.bytes)?;
                     let original = self.decodeOperationPayload(stored.clone())?;
-                    Journal::put(tx, &original, &stored, false)?;
+                    Journal::put(tx, &original, &stored, false, |content, fingerprint| self.canonicalStoredFingerprint(content, fingerprint))?;
                 }
             }
             for (id, raw) in &received.pending {
@@ -1856,7 +1947,7 @@ impl SyncOperationStore {
                 let original = self.decodeOperationPayload(stored)?;
                 if original.opId != *id { return Err(SyncOperationStoreError::Message("Invalid legacy pending identity".into())); }
                 let stored = self.encodeOperationPayload(&original)?;
-                Journal::put(tx, &original, &stored, true)?;
+                Journal::put(tx, &original, &stored, true, |content, fingerprint| self.canonicalStoredFingerprint(content, fingerprint))?;
                 tx.execute("UPDATE originals SET pending=1 WHERE id=?1", vec![text(id)])?;
             }
             Journal::finish_import(tx)
@@ -1864,17 +1955,27 @@ impl SyncOperationStore {
     }
 
     fn original(&self, id: &str) -> Result<SyncOperation, SyncOperationStoreError> {
+        self.originalWithEncryption(id, &mut None)
+    }
+
+    /// Reads one immutable original using the current batch's decryption context.
+    fn originalWithEncryption(&self, id: &str, encryption: &mut Option<PreferencesEncryption>) -> Result<SyncOperation, SyncOperationStoreError> {
         let stored = self.withJournal(|journal| journal.get(id))?
             .ok_or_else(|| SyncOperationStoreError::Message(format!("Missing immutable original {id}")))?;
-        self.decodeOperationPayload(stored)
+        self.decodeOperationPayloadWithEncryption(stored, encryption)
     }
 
     fn storeOriginals(&self, operations: &[SyncOperation], pending: bool) -> Result<(), SyncOperationStoreError> {
-        for operation in operations { crate::SyncBlobIo::verify_transaction(self.storageHost.as_ref(),&self.rootPath,operation).map_err(SyncOperationStoreError::Message)?; }
-        let stored = operations.iter().map(|operation| self.encodeOperationPayload(operation)).collect::<Result<Vec<_>, _>>()?;
+        for operation in operations.iter().filter(|operation|!pending || !operation.isSqlOwned()) {
+            crate::SyncBlobIo::verify_transaction(self.storageHost.as_ref(),&self.rootPath,operation).map_err(SyncOperationStoreError::Message)?;
+        }
+        let encryption = operations.iter().filter(|operation|!pending || !operation.isSqlOwned()).any(encryptedPreferenceSyncOperation)
+            .then(PreferencesEncryption::load_or_create).transpose()
+            .map_err(|error| SyncOperationStoreError::Message(error.to_string()))?;
         self.withJournal(|journal| journal.transaction(|tx| {
-            for (operation, stored) in operations.iter().zip(&stored) {
-                crate::Transaction::Journal::put(tx, operation, stored, pending)?;
+            for operation in operations.iter().filter(|operation|!pending || !operation.isSqlOwned()) {
+                let stored = self.encodeOperationPayloadWithEncryption(operation, encryption.as_ref())?;
+                crate::Transaction::Journal::put(tx, operation, &stored, pending, |content, fingerprint| self.canonicalStoredFingerprint(content, fingerprint))?;
             }
             Ok(())
         }))
@@ -1882,7 +1983,6 @@ impl SyncOperationStore {
 
     pub fn appendLocalOperation(&self, originDeviceId: &str, operation: NewSyncOperation) -> Result<SyncOperation, SyncOperationStoreError> {
         let control = beginControlWrite(&self.storageHost, &self.rootPath, operation.domain == NETWORK_CONTROL_SYNC_DOMAIN)?;
-        let _revision = control.as_ref().map(|_| ControlJournalMutation::new(&self.sharedState.controlRevision));
         let mut cached = lockSyncState(&self.sharedState.clock, "clock")?;
         let mut clock = self.loadCachedJson(&mut cached, &self.clockPath())?.clone();
         let op = self.withJournal(|journal| {
@@ -1892,11 +1992,15 @@ impl SyncOperationStore {
                 opId: format!("{originDeviceId}:{sequence}"), originDeviceId: originDeviceId.into(), sequence,
                 domain: operation.domain, entityType: operation.entityType, entityId: operation.entityId,
                 operation: operation.operation, semantics: operation.semantics, payload: operation.payload,
-                createdAt: currentTimeMillis()?, schemaVersion: 1,
+                // Hybrid logical clock: never stamp a local edit below a business time
+                // this journal already holds (received peer work included), so a device
+                // with a fast wall clock cannot win LWW forever. A normal local clock
+                // still wins whenever it is ahead of everything seen.
+                createdAt: currentTimeMillis()?.max(journal.highest_business_time()?.saturating_add(1)), schemaVersion: 1,
             };
             let stored = self.encodeOperationPayload(&op)?;
             journal.transaction(|tx| {
-                crate::Transaction::Journal::put(tx, &op, &stored, false)?;
+                crate::Transaction::Journal::put(tx, &op, &stored, false, |content, fingerprint| self.canonicalStoredFingerprint(content, fingerprint))?;
                 #[cfg(feature = "full")]
                 crate::Transaction::Journal::publish_file(tx, &op)?;
                 Ok(())
@@ -1909,8 +2013,6 @@ impl SyncOperationStore {
         cached.value = clock;
         drop(cached);
         self.recordAppliedOperation(&op)?;
-        #[cfg(feature = "full")]
-        self.collectBlobs(None);
         drop(control);
         publishSyncMutation();
         Ok(op)
@@ -1919,15 +2021,19 @@ impl SyncOperationStore {
     pub fn appendOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
         if operations.is_empty() { return Ok(()); }
         let control = beginControlWrite(&self.storageHost, &self.rootPath, operations.iter().any(|op| op.domain == NETWORK_CONTROL_SYNC_DOMAIN))?;
-        let _revision = control.as_ref().map(|_| ControlJournalMutation::new(&self.sharedState.controlRevision));
         let mut cached = lockSyncState(&self.sharedState.clock, "clock")?;
         let mut clock = self.loadCachedJson(&mut cached, &self.clockPath())?.clone();
         self.storeOriginals(operations, false)?;
         if let Some(control) = &control { control.update(|model| model.append_journal(operations))?; }
+        let mut changed = false;
         for op in operations {
-            if op.sequence > clock.sequenceFor(&op.originDeviceId) { clock.setSequence(&op.originDeviceId, op.sequence); }
+            if op.sequence > clock.sequenceFor(&op.originDeviceId) {
+                clock.setSequence(&op.originDeviceId, op.sequence);
+                changed = true;
+            }
         }
-        self.writeLocalClockValue(&clock)?;
+        // Received batches may already have published this clock before per-owner replay.
+        if changed { self.writeLocalClockValue(&clock)?; }
         cached.value = clock;
         drop(cached);
         drop(control);
@@ -1936,38 +2042,58 @@ impl SyncOperationStore {
     }
 
     pub fn appendUnobservedOperation(&self, operation: &SyncOperation) -> Result<(), SyncOperationStoreError> {
-        let control = beginControlWrite(&self.storageHost, &self.rootPath, operation.domain == NETWORK_CONTROL_SYNC_DOMAIN)?;
-        let _revision = control.as_ref().map(|_| ControlJournalMutation::new(&self.sharedState.controlRevision));
-        self.storeOriginals(std::slice::from_ref(operation), false)?;
-        if let Some(control) = &control { control.update(|model| model.append_journal([operation]))?; }
-        drop(control);
-        publishSyncMutation();
-        Ok(())
+        self.appendUnobservedOperations(std::slice::from_ref(operation))
     }
 
-    pub(crate) fn flushOperations(&self, _: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
-        // Every journal write has already completed a synchronous SQL commit.
-        self.withJournal(|_| Ok(()))
-    }
-
-    pub fn receiveOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
+    pub fn appendUnobservedOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
         if operations.is_empty() { return Ok(()); }
         let control = beginControlWrite(&self.storageHost, &self.rootPath, operations.iter().any(|op| op.domain == NETWORK_CONTROL_SYNC_DOMAIN))?;
-        let _revision = control.as_ref().map(|_| ControlJournalMutation::new(&self.sharedState.controlRevision));
-        self.storeOriginals(operations, true)?;
-        if let Some(control) = &control {
-            let pending = self.pendingOperationIds()?.into_iter().collect::<BTreeSet<_>>();
-            control.update(|model| model.receive(operations.iter().filter(|op| pending.contains(&op.opId))))?;
-        }
+        self.storeOriginals(operations, false)?;
+        if let Some(control) = &control { control.update(|model| model.append_journal(operations))?; }
         drop(control);
         publishSyncMutation();
         Ok(())
+    }
+
+    /// Returns this call's work, journaling file intents while SQL owners commit their own receipts.
+    pub fn receiveOperations(&self, operations: &[SyncOperation]) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
+        for operation in operations { operation.validateIdentity()?; }
+        let has_journalled = operations.iter().any(|operation|!operation.isSqlOwned());
+        if has_journalled {
+            let control = beginControlWrite(&self.storageHost, &self.rootPath, operations.iter().any(|op| op.domain == NETWORK_CONTROL_SYNC_DOMAIN))?;
+            self.storeOriginals(operations, true)?;
+            if let Some(control) = &control {
+                let pending = self.pendingOperationIds()?.into_iter().collect::<BTreeSet<_>>();
+                control.update(|model| model.receive(operations.iter().filter(|op| !op.isSqlOwned() && pending.contains(&op.opId))))?;
+            }
+            drop(control);
+            publishSyncMutation();
+        }
+        let mut incoming = BTreeMap::new();
+        for operation in operations {
+            if let Some(previous) = incoming.insert(operation.opId.as_str(),operation) {
+                verifySyncOperation(previous,operation)?;
+            }
+        }
+        let mut encryption = None;
+        let mut pending = self.pendingOperationIds()?.into_iter().map(|id| match incoming.remove(id.as_str()) {
+            Some(operation) => {
+                if operation.isSqlOwned() {
+                    verifySyncOperation(&self.originalWithEncryption(&id,&mut encryption)?,operation)?;
+                }
+                Ok(operation.clone())
+            },
+            None => self.originalWithEncryption(&id,&mut encryption),
+        }).collect::<Result<Vec<_>,SyncOperationStoreError>>()?;
+        pending.extend(self.fileRetryOperations()?);
+        pending.extend(incoming.into_values().filter(|operation|operation.isSqlOwned()).cloned());
+        Ok(pending)
     }
 
     /// The caller supplies a committed coverage proof for these exact originals.
-    pub(crate) fn retireCoveredOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
+    pub(crate) fn retireCoveredOperations<'a>(&self, operations: impl IntoIterator<Item = &'a SyncOperation>) -> Result<(), SyncOperationStoreError> {
         self.withJournal(|journal|journal.transaction(|tx|crate::Transaction::Journal::retire_ids(tx,
-            operations.iter().map(|operation|operation.opId.clone()))))
+            operations.into_iter().map(|operation|operation.opId.clone()))))
     }
 
     pub fn pendingOperationIds(&self) -> Result<Vec<String>, SyncOperationStoreError> {
@@ -1975,19 +2101,6 @@ impl SyncOperationStore {
     }
 
     pub fn pendingOperationCount(&self) -> Result<usize, SyncOperationStoreError> { Ok(self.pendingOperationIds()?.len()) }
-
-    /// Excludes old and pending file states without reading their blobs or touching live paths.
-    #[cfg(feature = "full")]
-    pub fn ignoreNonPortableFileOperations(&self) -> Result<(), SyncOperationStoreError> {
-        let paths = self.withJournal(|journal| journal.transaction(|tx| {
-            Ok(tx.query("SELECT DISTINCT target FROM originals WHERE domain=?1", vec![crate::Transaction::text(crate::RuntimeFileSyncStore::RUNTIME_FILE_SYNC_DOMAIN)])?
-                .iter().map(|row| row.valueAt(0)?.asString()).collect::<Result<Vec<_>, _>>()?)
-        }))?;
-        for path in paths.into_iter().filter(|path| !operit_util::FileUtils::FileUtils::isPortableFilePath(path)) {
-            self.ignoreFileOperations(crate::RuntimeFileSyncStore::RUNTIME_FILE_SYNC_DOMAIN, &path)?;
-        }
-        Ok(())
-    }
 
     /// Retains receipts and identity checks while dropping synchronization work outside declared ownership.
     pub fn ignoreFileOperations(&self, domain: &str, path: &str) -> Result<(), SyncOperationStoreError> {
@@ -2015,8 +2128,11 @@ impl SyncOperationStore {
         self.withJournal(|journal| journal.owner_paths())
     }
 
+    /// Decodes pending originals from one indexed SQL read.
     pub fn pendingOperations(&self) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
-        self.pendingOperationIds()?.iter().map(|id| self.original(id)).collect()
+        let mut encryption = None;
+        self.withJournal(|journal|journal.operations_with_status(1, None))?.into_iter()
+            .map(|operation|self.decodeOperationPayloadWithEncryption(operation, &mut encryption)).collect()
     }
 
     /// Complete file replacements can retry directly; structured deltas still require correction.
@@ -2031,13 +2147,16 @@ impl SyncOperationStore {
         #[cfg(not(feature = "full"))]
         { Ok(Vec::new()) }
         #[cfg(feature = "full")]
-        { self.withJournal(|journal|journal.skipped_ids(Some(crate::RuntimeFileSyncStore::RUNTIME_FILE_SYNC_DOMAIN)))?
-            .iter().map(|id|self.original(id)).filter(|op|op.as_ref().map_or(true, crate::RuntimeFileSyncStore::RuntimeFileSyncStore::isCompleteState)).collect() }
+        { self.withJournal(|journal|journal.operations_with_status(2, Some(crate::RuntimeFileSyncStore::RUNTIME_FILE_SYNC_DOMAIN)))?
+            .into_iter().map(|operation|self.decodeOperationPayload(operation))
+            .filter(|op|op.as_ref().map_or(true, crate::RuntimeFileSyncStore::RuntimeFileSyncStore::isCompleteState)).collect() }
     }
 
     /// Skipped originals still relay normally, but no longer block file correction as pending work.
     pub fn skippedOperations(&self) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
-        self.withJournal(|journal| journal.skipped_ids(None))?.iter().map(|id| self.original(id)).collect()
+        let mut encryption = None;
+        self.withJournal(|journal|journal.operations_with_status(2, None))?.into_iter()
+            .map(|operation|self.decodeOperationPayloadWithEncryption(operation, &mut encryption)).collect()
     }
 
     pub(crate) fn skipOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
@@ -2059,24 +2178,23 @@ impl SyncOperationStore {
 
     pub fn completeOperations(&self, operations: &[SyncOperation]) -> Result<(), SyncOperationStoreError> {
         let control = beginControlWrite(&self.storageHost, &self.rootPath, operations.iter().any(|op| op.domain == NETWORK_CONTROL_SYNC_DOMAIN))?;
-        let _revision = control.as_ref().map(|_| ControlJournalMutation::new(&self.sharedState.controlRevision));
-        self.withJournal(|journal| journal.complete(operations))?;
+        self.withJournal(|journal| journal.complete(operations, |content, fingerprint| self.canonicalStoredFingerprint(content, fingerprint)))?;
         if let Some(control) = &control { control.update(|model| model.complete(operations))?; }
-        #[cfg(feature = "full")]
-        if operations.iter().any(crate::RuntimeFileSyncStore::RuntimeFileSyncStore::isCompleteState) { self.collectBlobs(None); }
         Ok(())
     }
 
     pub fn receipt(&self) -> Result<SyncReceipt, SyncOperationStoreError> { self.withJournal(|journal| journal.receipt()) }
 
-    pub fn operationIdsSince<K: SyncOperationKnowledge>(&self, clock: &K, domains: &[String]) -> Result<BTreeSet<String>,SyncOperationStoreError> {
-        let mut ids = BTreeSet::new();
-        self.readJournalWithInventory(clock, JournalQuery { domains,projection: JournalProjection::All,
-            export_floors: true,limit: 0,max_bytes: 0,retain: None },Some(&mut ids))?;
-        Ok(ids)
+    fn readJournalWithInventory<K: SyncOperationKnowledge>(&self, clock: &K, query: JournalQuery<'_>, inventory: Option<&mut BTreeSet<String>>) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
+        let (limit, bytes) = (query.limit, query.max_bytes);
+        let (page, errors) = readPlannedSyncOperations(self.planJournalWithInventory(clock, query, inventory)?, limit, bytes, Ok)
+            .map_err(SyncOperationStoreError::Message)?;
+        if !errors.is_empty() { return Err(SyncOperationStoreError::Message(errors.join("; "))); }
+        Ok(page)
     }
 
-    fn readJournalWithInventory<K: SyncOperationKnowledge>(&self, clock: &K, query: JournalQuery<'_>, mut inventory: Option<&mut BTreeSet<String>>) -> Result<Vec<SyncOperation>, SyncOperationStoreError> {
+    /// Resolves routing, compaction and inventory before any page payload is loaded.
+    fn planJournalWithInventory<K: SyncOperationKnowledge>(&self, clock: &K, query: JournalQuery<'_>, mut inventory: Option<&mut BTreeSet<String>>) -> Result<Vec<PlannedSyncOperation>, SyncOperationStoreError> {
         if query.limit == 0 && inventory.is_none() { return Ok(Vec::new()); }
         let floors = if query.export_floors {
             let mut state = lockSyncState(&self.sharedState.exportFloors, "export floors")?;
@@ -2091,38 +2209,62 @@ impl SyncOperationStore {
             selected.push((record.order()?, record));
         }
         // Filter before choosing a replaceable entity's latest original.
+        let mut encryption = None;
         let mut winners = BTreeSet::new();
         let mut winnerIds = BTreeSet::new();
         // SQL supplies ascending source sequences; reverse traversal finds each entity's winner once.
         for (_, record) in selected.iter().rev().filter(|(_, r)| r.domain != "preferences" && r.semantics == SyncOperationSemantics::EntityState) {
             let key = (&record.origin_device_id, &record.domain, &record.entity_type, &record.entity_id);
-            if !winners.contains(&key) && query.retain.map(|retain| self.original(&record.op_id).map(|op| retain(&op))).transpose()?.unwrap_or(true) {
+            if !winners.contains(&key) && query.retain.map(|retain| self.originalWithEncryption(&record.op_id, &mut encryption).map(|op| retain(&op))).transpose()?.unwrap_or(true) {
                 winners.insert(key);
                 winnerIds.insert(record.op_id.clone());
             }
         }
         selected.sort_by(|a, b| a.0.cmp(&b.0));
+        let encryption = std::rc::Rc::new(std::cell::RefCell::new(encryption));
         let mut page = Vec::new();
-        let mut bytes = 0usize;
         let mut full = query.limit == 0;
-        for (_, record) in selected {
+        for (order, record) in selected {
             if record.domain != "preferences" && record.semantics == SyncOperationSemantics::EntityState && !winnerIds.contains(&record.op_id) { continue; }
             if full && inventory.is_none() { break; }
             if query.retain.is_none() {
                 if let Some(inventory) = inventory.as_deref_mut() { inventory.insert(record.op_id.clone()); }
                 if full { continue; }
             }
-            let op = self.original(&record.op_id)?;
-            if query.retain.is_some_and(|retain| !retain(&op)) { continue; }
-            if let Some(inventory) = inventory.as_deref_mut() { inventory.insert(op.opId.clone()); }
+            let decoded = if let Some(retain) = query.retain {
+                let op = self.originalWithEncryption(&record.op_id, &mut *encryption.borrow_mut())?;
+                if !retain(&op) { continue; }
+                if let Some(inventory) = inventory.as_deref_mut() { inventory.insert(op.opId.clone()); }
+                Some(op)
+            } else { None };
             if full { continue; }
-            let mut size = SerializedByteCount::default();
-            serde_json::to_writer(&mut size, &op)?;
-            if !page.is_empty() && bytes.saturating_add(size.0) > query.max_bytes { full = true; continue; }
-            bytes = bytes.saturating_add(size.0);
-            page.push(op);
+            let entry = match decoded {
+                Some(op) => PlannedSyncOperation::ready(op),
+                None => {
+                    let store = self.clone();
+                    let encryption = encryption.clone();
+                    PlannedSyncOperation { id: record.op_id.clone(), revision: crate::Transaction::Revision {
+                        createdAt: order.createdAt, originDeviceId: order.originDeviceId, sequence: order.sequence,
+                    }, read: Box::new(move || store.originalWithEncryption(&record.op_id, &mut encryption.borrow_mut()).map_err(|error|error.to_string())) }
+                },
+            };
+            page.push(entry);
             full = page.len() == query.limit;
         }
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod route_file_boundary_tests {
+    use super::SyncReceipt;
+
+    #[test]
+    fn a_later_receipt_does_not_hide_missing_file_metadata() {
+        let required: SyncReceipt = serde_json::from_value(serde_json::json!({"ranges":{"source":[[1,8]]}})).unwrap();
+        for (ranges, ready) in [(vec![[1,3],[5,9]],false), (vec![[1,3],[4,9]],true), (vec![[1,9]],true), (vec![[2,9]],false)] {
+            let actual: SyncReceipt = serde_json::from_value(serde_json::json!({"ranges":{"source":ranges}})).unwrap();
+            assert_eq!(actual.includes(&required), ready);
+        }
     }
 }

@@ -219,6 +219,7 @@ void main() {
         await service.renameDeviceSpace(spaceName: '多端同步验证');
         await service.saveLocalHostConfig(
           config: model.PeerHostConfig(
+            discovery: null,
             bindAddress: '127.0.0.1:39181',
             transports: [model.PeerTransport.http],
             discoveryEnabled: false,
@@ -422,7 +423,7 @@ class _PackagePreviewBridge extends OperitRuntimeBridge {
       ? packages.stream
       : delegate.watchStream(request);
   @override
-  Future<Uint8List> callBytes(CoreCallRequest request) =>
+  Future<Object> callBytes(CoreCallRequest request) =>
       delegate.callBytes(request);
   @override
   Future<CoreEvent> watchSnapshot(CoreWatchRequest request) =>

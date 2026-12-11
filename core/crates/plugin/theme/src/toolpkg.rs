@@ -114,12 +114,17 @@ fn metadata_text(value: Option<&Value>, path: &str) -> Result<String, ThemeValid
 }
 
 /// Checks declared template resources after the shared ToolPkg parser has resolved its manifest.
-pub fn validate_declared_theme_templates(
+pub fn validate_declared_theme_templates<T>(
     bytes: &[u8],
     manifest_path: &str,
     manifest_bytes: &[u8],
-    value: &Value,
-) -> Result<Vec<ValidatedThemeTemplate>, ThemeValidationError> {
+    value: &T,
+) -> Result<Vec<ValidatedThemeTemplate>, ThemeValidationError>
+where
+    T: serde::Serialize + ?Sized,
+{
+    let value = serde_json::to_value(value)
+        .map_err(|error| ThemeValidationError::contract(manifest_path, error.to_string()))?;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| ThemeValidationError::contract(manifest_path, error.to_string()))?;
     let declarations = match value.get("themes") {
@@ -138,6 +143,7 @@ pub fn validate_declared_theme_templates(
             )?
         }
     };
+    let mut evidence = None;
     let package_id = value["toolpkg_id"].as_str().ok_or_else(|| {
         ThemeValidationError::contract("manifest/toolpkg_id", "package id must be text")
     })?;
@@ -226,7 +232,7 @@ pub fn validate_declared_theme_templates(
             },
         };
         templates.push(crate::validate_template(
-            bytes,
+            evidence.get_or_insert_with(|| (crate::sha256_hex(bytes), bytes.len())),
             metadata,
             manifest_bytes,
             files,

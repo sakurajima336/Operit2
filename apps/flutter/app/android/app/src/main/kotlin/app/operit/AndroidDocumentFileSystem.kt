@@ -18,16 +18,29 @@ class AndroidDocumentFileSystem(
     private val documents: DocumentTreeAccess,
     private val fileSharer: ((File?, String?, String?, String) -> Unit)? = null,
     private val fileOpener: ((File?, String?, String?) -> Unit)? = null,
+    private val terminalDirectoryOpener: ((String) -> Unit)? = null,
 ) {
     constructor(context: Context) : this(
         ContentResolverDocumentTreeAccess(context), AndroidFileOpener(context)::share, AndroidFileOpener(context)::open,
+        { path -> OperitDocumentManagement.openDirectory(context, File(path)) },
     )
     private val prefix = "operit-resource:"
     private class Missing(message: String) : FileNotFoundException(message)
 
+    private companion object {
+        // Document providers may auto-rename when two callers create the same name.
+        val documentCreationLock = Any()
+    }
+
     fun execute(encoded: String): String = try {
         val request = JSONObject(encoded)
         val value: Any? = when (request.getString("operation")) {
+            "openTerminalDirectory" -> {
+                val opener = terminalDirectoryOpener
+                    ?: throw UnsupportedOperationException("Terminal directory opener is not installed")
+                opener(request.getString("path"))
+                JSONObject.NULL
+            }
             "resolveNativeDirectory" -> node(request.getString("path")).nativeDirectory()
             "listFiles" -> JSONArray(node(request.getString("path")).children().map { it.entry() })
             "readFileBytes", "readFileWithLimit" -> {
@@ -59,7 +72,7 @@ class AndroidDocumentFileSystem(
             }
             "openFile", "shareFile" -> {
                 val target = node(request.getString("path"))
-                require(!target.info().getBoolean("isDirectory")) { "Cannot open a directory as a file" }
+                require(!target.stat().getBoolean("isDirectory")) { "Cannot open a directory as a file" }
                 // Validate the real read capability, including revoked SAF grants.
                 target.input().use { }
                 val id = if (target.file == null) target.documentId() else null
@@ -126,7 +139,9 @@ class AndroidDocumentFileSystem(
         }
         JSONObject().put("ok", true).put("value", value ?: JSONObject.NULL).toString()
     } catch (error: Exception) {
-        JSONObject().put("ok", false).put("error", "${error.javaClass.simpleName}: ${error.message}").toString()
+        val presentation = runCatching { JSONObject(encoded).optString("operation") in setOf("openFile", "shareFile") }.getOrDefault(false)
+        val message = if (presentation) AndroidFileOpener.safeFailureMessage(error) else error.message
+        JSONObject().put("ok", false).put("error", "${error.javaClass.simpleName}: $message").toString()
     }
 
     private fun relativeParts(path: String): List<String> {
@@ -189,6 +204,7 @@ class AndroidDocumentFileSystem(
             }
             return current
         }
+        /** Ensures each path component once across concurrent document operations. */
         fun ensure(directory: Boolean, parents: Boolean): String? {
             if (file != null) {
                 if (file.exists()) {
@@ -211,15 +227,17 @@ class AndroidDocumentFileSystem(
                 return current
             }
             for ((index, part) in parts.withIndex()) {
-                val existing = findChild(tree, current, part)
                 val isDirectory = index < parts.lastIndex || directory
-                if (existing != null) {
-                    require(documentInfo(tree, existing).getBoolean("isDirectory") == isDirectory) { "Existing document has a different file type" }
-                    current = existing
-                } else {
-                    if (index < parts.lastIndex && !parents) throw Missing("Parent directory does not exist")
-                    require(documents.describe(tree, current).writable) { "Provider does not support creating children in this directory" }
-                    current = documents.create(tree, current, part, isDirectory)
+                current = synchronized(documentCreationLock) {
+                    val existing = findChild(tree, current, part)
+                    if (existing != null) {
+                        require(documentInfo(tree, existing).getBoolean("isDirectory") == isDirectory) { "Existing document has a different file type" }
+                        existing
+                    } else {
+                        if (index < parts.lastIndex && !parents) throw Missing("Parent directory does not exist")
+                        require(documents.describe(tree, current).writable) { "Provider does not support creating children in this directory" }
+                        documents.create(tree, current, part, isDirectory)
+                    }
                 }
             }
             return current
@@ -344,14 +362,21 @@ class AndroidDocumentFileSystem(
         return Regex(out.toString(), if (caseInsensitive) setOf(RegexOption.IGNORE_CASE) else emptySet())
     }
 
-    private fun walk(root: Node, maximum: Int, visit: (Node, String) -> Unit) {
+    /** Stops recursion before opening another directory when the caller's result budget is full. */
+    private fun walk(root: Node, maximum: Int, shouldContinue: () -> Boolean = { true }, visit: (Node, String) -> Unit) {
         val seen = HashSet<String>()
+        /** Visits each document once while preserving the caller's early termination condition. */
         fun descend(current: Node, relative: String, depth: Int) {
+            if (!shouldContinue()) return
             require(depth <= 128) { "Search exceeded the maximum document depth" }
             if (current.isNativeSymlink() || !seen.add(current.identity())) return
             visit(current, relative)
-            if (current.stat().getBoolean("isDirectory") && (maximum < 0 || depth < maximum))
-                current.children().forEach { descend(it, if (relative.isEmpty()) it.name() else "$relative/${it.name()}", depth + 1) }
+            if (shouldContinue() && current.stat().getBoolean("isDirectory") && (maximum < 0 || depth < maximum)) {
+                for (child in current.children()) {
+                    if (!shouldContinue()) break
+                    descend(child, if (relative.isEmpty()) child.name() else "$relative/${child.name()}", depth + 1)
+                }
+            }
         }
         descend(root, "", 0)
     }
@@ -365,6 +390,7 @@ class AndroidDocumentFileSystem(
         }
         return matches
     }
+    /** Shares the match budget across files and stops document traversal when it is exhausted. */
     private fun grep(request: JSONObject): JSONObject {
         val pattern = Regex(request.getString("pattern"), if (request.optBoolean("caseInsensitive")) setOf(RegexOption.IGNORE_CASE) else emptySet())
         val filter = glob(request.optString("filePattern", "*").ifEmpty { "*" }, false)
@@ -373,7 +399,7 @@ class AndroidDocumentFileSystem(
         val context = request.optInt("contextLines", 0).coerceIn(0, 1000)
         var total = 0
         var searched = 0
-        walk(node(request.getString("path")), -1) { current, relative ->
+        walk(node(request.getString("path")), -1, { total < maximum }) { current, relative ->
             if (total < maximum && !current.stat().getBoolean("isDirectory") && (filter.matches(current.name()) || filter.matches(relative))) {
                 // Bound individual search reads so a provider cannot exhaust the runtime heap.
                 val bytes = current.input().use { readBounded(it, 8L * 1024 * 1024 + 1) }

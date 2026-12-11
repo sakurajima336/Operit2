@@ -1,10 +1,13 @@
 // ignore_for_file: file_names
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
@@ -114,8 +117,7 @@ String extensionMonogram(String label) {
 String marketEntryAvatarSeed(core_proxy.MarketEntrySummary entry) {
   final kind = StoreKind.of(entry.type);
   final packageId =
-      entry.latestVersion?.runtimePackageId ??
-      entry.artifact?.runtimePackageId;
+      entry.latestVersion?.runtimePackageId ?? entry.artifact?.runtimePackageId;
   return '${kind.id}:${packageId ?? entry.id}';
 }
 
@@ -190,7 +192,7 @@ class ExtensionAvatar extends StatelessWidget {
             style: TextStyle(
               color: palette.onContainer,
               fontSize: size * (pair ? 0.36 : 0.44),
-              fontWeight: FontWeight.w700,
+              fontWeight: OperitFontWeight.bold,
               height: 1,
               letterSpacing: pair ? -size * 0.012 : 0,
             ),
@@ -216,15 +218,15 @@ class ExtensionAvatar extends StatelessWidget {
               duration: motion.standard,
               curve: ExtensionMotion.enter,
               child: face,
-              builder: (context, saturation, child) => saturation >= 1
-                  ? child!
-                  : Opacity(
-                      opacity: 0.5 + 0.5 * saturation,
-                      child: ColorFiltered(
-                        colorFilter: _saturationFilter(saturation),
-                        child: child,
-                      ),
-                    ),
+              // Keep the logo subtree mounted at both ends of the animation.
+              // Removing these wrappers at saturation == 1 reloads SVG pictures.
+              builder: (context, saturation, child) => Opacity(
+                opacity: 0.5 + 0.5 * saturation,
+                child: ColorFiltered(
+                  colorFilter: _saturationFilter(saturation),
+                  child: child,
+                ),
+              ),
             ),
           ),
           if (busy)
@@ -439,8 +441,19 @@ class ExtensionLogoCache {
       packageName: packageName,
     );
     reads[key] = read;
-    // A failed read is retried by the next avatar that asks for it.
-    unawaited(read.then<void>((_) {}, onError: (Object _) => reads.remove(key)));
+    unawaited(
+      read.then<void>(
+        (logo) {
+          // FutureBuilder otherwise shows a waiting frame even for a completed
+          // Future whenever an avatar is remounted (navigation or regrouping).
+          reads[key] = SynchronousFuture<core_proxy.ToolPkgLogoBytes?>(logo);
+        },
+        onError: (Object _) {
+          // Retry next time without returning the failed Future from onError.
+          reads.remove(key);
+        },
+      ),
+    );
     return read;
   }
 }
@@ -453,8 +466,13 @@ class ExtensionLogoImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final iconColor =
+        IconTheme.of(context).color ?? Theme.of(context).colorScheme.onSurface;
     return switch (logo.mimeType) {
-      'image/svg+xml' => SvgPicture.memory(logo.bytes, fit: BoxFit.contain),
+      'image/svg+xml' => SvgPicture.memory(
+        resolveSvgCurrentColor(logo.bytes, iconColor),
+        fit: BoxFit.contain,
+      ),
       'image/png' || 'image/jpeg' || 'image/webp' => Image.memory(
         logo.bytes,
         fit: BoxFit.contain,
@@ -466,6 +484,21 @@ class ExtensionLogoImage extends StatelessWidget {
       ),
     };
   }
+}
+
+/// Gives an SVG logo's `currentColor` the icon colour of the theme.
+///
+/// Icon sets ship monochrome glyphs as `currentColor` so the host tints them;
+/// flutter_svg would otherwise paint them black, invisible on a dark theme.
+/// Logos that name their colours are returned as they are.
+Uint8List resolveSvgCurrentColor(Uint8List bytes, Color color) {
+  final text = utf8.decode(bytes, allowMalformed: true);
+  if (!text.contains('currentColor')) {
+    return bytes;
+  }
+  final hex =
+      '#${(color.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
+  return Uint8List.fromList(utf8.encode(text.replaceAll('currentColor', hex)));
 }
 
 /// Avatar of an installed extension; ToolPkgs with a logo show it once loaded.
@@ -509,9 +542,7 @@ class CatalogEntryAvatar extends StatelessWidget {
         final logo = snapshot.data;
         if (snapshot.hasError || logo == null) {
           if (snapshot.hasError) {
-            debugPrint(
-              'Failed to read logo of ${entry.id}: ${snapshot.error}',
-            );
+            debugPrint('Failed to read logo of ${entry.id}: ${snapshot.error}');
           }
           return _avatar(
             Icon(

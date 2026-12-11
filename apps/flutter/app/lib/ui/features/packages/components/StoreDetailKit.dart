@@ -1,6 +1,8 @@
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
+import 'package:operit2/ui/common/markdown/MarkdownCodeTypeface.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../../theme/OperitGlassSurface.dart';
@@ -90,7 +92,7 @@ class StoreDetailHeader extends StatelessWidget {
         Text(
           title,
           style: theme.textTheme.titleLarge?.copyWith(
-            fontWeight: FontWeight.w700,
+            fontWeight: OperitFontWeight.bold,
           ),
         ),
         if (subtitle.trim().isNotEmpty) ...<Widget>[
@@ -300,7 +302,7 @@ class _StatCell extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
+                  fontWeight: OperitFontWeight.bold,
                 ),
               ),
             ),
@@ -428,9 +430,14 @@ class _StoreExpandableTextState extends State<StoreExpandableText> {
 /// It keeps the translucent tint but no per-card blur: section switches fade
 /// whole panes, and a faded backdrop blur drops out mid-transition.
 class StoreGroupedList extends StatelessWidget {
-  const StoreGroupedList({super.key, required this.children});
+  const StoreGroupedList({
+    super.key,
+    required this.children,
+    this.showDividers = true,
+  });
 
   final List<Widget> children;
+  final bool showDividers;
 
   @override
   Widget build(BuildContext context) {
@@ -445,7 +452,7 @@ class StoreGroupedList extends StatelessWidget {
       child: Column(
         children: <Widget>[
           for (var index = 0; index < children.length; index += 1) ...<Widget>[
-            if (index > 0)
+            if (showDividers && index > 0)
               Divider(
                 height: 1,
                 thickness: 1,
@@ -527,8 +534,13 @@ class StoreListRow extends StatelessWidget {
                   Text(
                     title,
                     style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      fontFamily: monospaceTitle ? 'monospace' : null,
+                      fontWeight: OperitFontWeight.bold,
+                      fontFamily: monospaceTitle
+                          ? operitCodeFontFamilyOf(context)
+                          : null,
+                      fontFamilyFallback: monospaceTitle
+                          ? operitCodeFontFamilyFallbackOf(context)
+                          : null,
                     ),
                   ),
                   if (subtitle != null &&
@@ -809,7 +821,7 @@ class StoreNoticeCard extends StatelessWidget {
                     title,
                     style: theme.textTheme.titleSmall?.copyWith(
                       color: foreground,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                   ),
                   if (message != null && message.trim().isNotEmpty) ...<Widget>[
@@ -859,7 +871,10 @@ class StoreAvatar extends StatelessWidget {
       foregroundColor: colorScheme.onPrimaryContainer,
       child: Text(
         trimmed.isEmpty ? '?' : trimmed.characters.first.toUpperCase(),
-        style: TextStyle(fontSize: radius * 0.9, fontWeight: FontWeight.w700),
+        style: TextStyle(
+          fontSize: radius * 0.9,
+          fontWeight: OperitFontWeight.bold,
+        ),
       ),
     );
   }
@@ -1042,7 +1057,7 @@ class _StoreCommentTileState extends State<StoreCommentTile> {
                               Text(
                                 comment.author.login,
                                 style: theme.textTheme.labelLarge?.copyWith(
-                                  fontWeight: FontWeight.w600,
+                                  fontWeight: OperitFontWeight.bold,
                                 ),
                               ),
                               if (hasParent) ...[

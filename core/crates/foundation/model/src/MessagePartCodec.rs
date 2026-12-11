@@ -15,12 +15,8 @@ impl MessagePartCodec {
         state.finish()
     }
 
-    /// Imports historical assistant text without requiring live-output markup rules.
-    ///
-    /// Unsupported self-closing semantic tags remain literal Markdown, matching
-    /// Operit1's text-based storage. Valid semantic parts around them still parse.
-    /// Never reject or discard a historical message because its markup is invalid.
-    pub fn parseAssistantMarkupForImport(content: &str) -> Vec<MessagePart> {
+    /// Preserves assistant text in history even when it contains invalid markup.
+    pub fn parseAssistantMarkupForHistory(content: &str) -> Vec<MessagePart> {
         let mut state = AssistantMarkupStreamState {
             preserveUnsupportedTags: true,
             ..AssistantMarkupStreamState::new()
@@ -35,6 +31,22 @@ impl MessagePartCodec {
                     content.to_string(),
                 )]
             })
+    }
+
+    /// Removes the retired content envelope only when importing legacy text storage.
+    pub fn parseLegacyAssistantMarkupForImport(content: &str) -> Vec<MessagePart> {
+        let mut parts = Self::parseAssistantMarkupForHistory(content);
+        for part in &mut parts {
+            if part.kind == MessagePartKind::ToolResult {
+                let payload = part.content.trim();
+                if let Some(body) = payload.strip_prefix("<content>")
+                    .and_then(|body| body.strip_suffix("</content>"))
+                {
+                    part.content = body.to_string();
+                }
+            }
+        }
+        parts
     }
 
     /// Serializes canonical parts for a text-only provider protocol boundary.
@@ -96,20 +108,27 @@ impl MessagePartCodec {
         let tagName = ChatMarkupRegex::extract_opening_tag_name(raw)
             .ok_or_else(|| "tool call is missing an opening tag name".to_string())?;
         let body = Self::tagBody(raw, &tagName)?;
-        let mut parameters = BTreeMap::new();
+        let mut parameters = serde_json::Map::new();
         for (start, end) in tag_ranges(&body, "param") {
             let parameter = &body[start..end];
             let parameterName = attr_value(parameter, "name")
                 .ok_or_else(|| "tool parameter is missing its name attribute".to_string())?;
-            parameters.insert(parameterName, Self::tagBody(parameter, "param")?);
+            let text = Self::decodeProtocolText(&Self::tagBody(parameter, "param")?);
+            let value = match attr_value(parameter, "type").as_deref() {
+                None => serde_json::Value::String(text),
+                Some("json") => serde_json::from_str(&text).map_err(|error| format!("Invalid exported tool argument: {error}"))?,
+                Some(kind) => return Err(format!("Unsupported tool argument encoding: {kind}")),
+            };
+            parameters.insert(parameterName, value);
         }
-        Ok(MessagePart::toolCall(
+        let mut part = MessagePart::nativeToolCall(
             partId.clone(),
-            sequence,
-            partId,
+            attr_value(raw, "call_id").unwrap_or(partId),
             toolName,
-            parameters,
-        ))
+            super::MessagePartData::ToolCallArguments::from_provider(serde_json::Value::Object(parameters))?,
+        );
+        part.sequence = sequence;
+        Ok(part)
     }
 
     /// Retains an interrupted tool call with its received parameters and original source.
@@ -118,6 +137,7 @@ impl MessagePartCodec {
             partId.clone(), sequence, MessagePartKind::ToolCall, raw.to_string(),
         );
         part.toolCallId = Some(partId);
+        part.incomplete = true;
         let openingEnd = raw.find('>').map_or(raw.len(), |end| end + 1);
         part.toolName = attr_value(&raw[..openingEnd], "name");
         if let Some(openEnd) = raw.find('>') {
@@ -130,6 +150,9 @@ impl MessagePartCodec {
                 }
             }
         }
+        part.arguments = Some(super::MessagePartData::ToolCallArguments { values: part.attributes.iter()
+            .map(|(name, value)| (name.clone(), super::MessagePartData::ToolArgumentValue::String { text: Self::decodeProtocolText(value) })).collect() });
+        part.attributes.clear();
         part
     }
 
@@ -142,13 +165,11 @@ impl MessagePartCodec {
         );
         part.toolName = attr_value(opening, "name");
         part.toolCallId = attr_value(opening, "call_id");
-        part.attributes = Self::openingAttributes(opening, &["status", "display", "result_data"]);
-        for (start, end) in tag_ranges(&raw[opening.len()..], "content") {
-            let content = &raw[opening.len() + start..opening.len() + end];
-            if let Some(body) = unfinishedTagBody(content, "content") {
-                part.content = body.to_string();
-            }
-        }
+        part.attributes = Self::openingAttributes(opening, &["status"]);
+        Self::readToolResultMetadata(&mut part, opening);
+        let tagName = ChatMarkupRegex::extract_opening_tag_name(opening)
+            .expect("tool result has an opening tag name");
+        part.content = unfinishedTagBody(raw, &tagName).unwrap_or_default().to_string();
         part
     }
 
@@ -156,11 +177,7 @@ impl MessagePartCodec {
     fn parseToolResult(partId: String, sequence: i32, raw: &str) -> Result<MessagePart, String> {
         let tagName = ChatMarkupRegex::extract_opening_tag_name(raw)
             .ok_or_else(|| "tool result is missing an opening tag name".to_string())?;
-        let body = Self::tagBody(raw, &tagName)?;
-        let payload = tag_ranges(&body, "content").into_iter().next()
-            .and_then(|(start, end)| unfinishedTagBody(&body[start..end], "content"))
-            .ok_or_else(|| "tool result is missing its content tag".to_string())?
-            .to_string();
+        let payload = Self::tagBody(raw, &tagName)?;
         let toolName = attr_value(raw, "name")
             .ok_or_else(|| "tool result is missing its name attribute".to_string())?;
         let status = attr_value(raw, "status")
@@ -173,7 +190,13 @@ impl MessagePartCodec {
             status,
             payload,
         );
-        for name in ["display", "result_data"] {
+        Self::readToolResultMetadata(&mut part, raw);
+        Ok(part)
+    }
+
+    /// Retains display data and the independent model projection across persistence and streaming.
+    fn readToolResultMetadata(part: &mut MessagePart, raw: &str) {
+        for name in ["display", "result_data", "model_content"] {
             if let Some(value) = attr_value(raw, name) {
                 let decoded = value.replace("&quot;", "\"")
                     .replace("&apos;", "'")
@@ -183,7 +206,6 @@ impl MessagePartCodec {
                 part.attributes.insert(name.to_string(), decoded);
             }
         }
-        Ok(part)
     }
 
     /// Extracts the received tag body without requiring a closing delimiter.
@@ -219,28 +241,27 @@ impl MessagePartCodec {
 
     /// Appends one structured tool call as protocol markup.
     fn appendToolCallMarkup(markup: &mut String, part: &MessagePart) {
-        if !part.content.is_empty() {
+        if part.incomplete || !part.content.is_empty() {
             markup.push_str(&part.content);
             return;
         }
+        let (Some(toolName), Some(callId), Ok(parameters)) = (&part.toolName, &part.toolCallId, part.toolParameters()) else {
+            markup.push_str(&part.content);
+            return;
+        };
         markup.push_str("<tool name=\"");
-        markup.push_str(&Self::escapeAttribute(
-            part.toolName
-                .as_deref()
-                .expect("tool-call parts require a tool name"),
-        ));
+        markup.push_str(&Self::escapeAttribute(toolName));
         markup.push_str("\" call_id=\"");
-        markup.push_str(&Self::escapeAttribute(
-            part.toolCallId
-                .as_deref()
-                .expect("tool-call parts require a tool-call id"),
-        ));
+        markup.push_str(&Self::escapeAttribute(callId));
         markup.push_str("\">");
-        for (name, value) in &part.attributes {
+        for (name, value) in &parameters {
             markup.push_str("<param name=\"");
             markup.push_str(&Self::escapeAttribute(name));
+            if part.arguments.as_ref().and_then(|arguments| arguments.string(name)).is_none() {
+                markup.push_str("\" type=\"json");
+            }
             markup.push_str("\">");
-            markup.push_str(value);
+            markup.push_str(&Self::escapeText(value));
             markup.push_str("</param>");
         }
         markup.push_str("</tool>");
@@ -260,13 +281,13 @@ impl MessagePartCodec {
             markup.push('\"');
         }
         let providerAttributes = part.attributes.iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "display" | "result_data"))
+            .filter(|(name, _)| !matches!(name.as_str(), "display" | "result_data" | "model_content"))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         Self::appendAttributes(markup, &providerAttributes);
-        markup.push_str("><content>");
+        markup.push('>');
         markup.push_str(&part.content);
-        markup.push_str("</content></tool_result>");
+        markup.push_str("</tool_result>");
     }
 
     /// Appends one structured status as protocol markup.
@@ -276,6 +297,14 @@ impl MessagePartCodec {
         markup.push('>');
         markup.push_str(&part.content);
         markup.push_str("</status>");
+    }
+
+    /// Encodes literal payload text at the explicit XML projection boundary.
+    fn escapeText(value: &str) -> String { value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
+
+    /// Decodes exactly one text-protocol entity layer after parameter boundaries have been parsed.
+    pub fn decodeProtocolText(value: &str) -> String {
+        value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
     }
 
     /// Escapes a string used as an XML attribute value.
@@ -291,39 +320,26 @@ impl MessagePartCodec {
 /// Incrementally converts an assistant response stream into canonical message parts.
 #[derive(Clone)]
 pub struct AssistantMarkupStreamState {
-    source: String,
     pending: String,
     parts: Vec<MessagePart>,
-    activeThinkingOpenTag: Option<String>,
     activeThinkingCloseTag: Option<String>,
     preserveUnsupportedTags: bool,
-    segments: Option<Vec<AssistantMarkupSegment>>,
-    activeOpaqueCloseTag: Option<String>,
-}
-
-/// Carries original markup or semantic text without serializing canonical parts.
-#[derive(Clone, Debug)]
-pub struct AssistantMarkupSegment {
-    pub kind: Option<MessagePartKind>,
-    pub content: String,
+    toolSources: BTreeMap<String, String>,
 }
 
 impl Default for AssistantMarkupStreamState {
     /// Creates an assistant stream state with its canonical empty Markdown part.
     fn default() -> Self {
         Self {
-            source: String::new(),
             pending: String::new(),
             parts: vec![MessagePart::markdown(
                 "part-0".to_string(),
                 0,
                 String::new(),
             )],
-            activeThinkingOpenTag: None,
             activeThinkingCloseTag: None,
             preserveUnsupportedTags: false,
-            segments: None,
-            activeOpaqueCloseTag: None,
+            toolSources: BTreeMap::new(),
         }
     }
 }
@@ -334,49 +350,26 @@ impl AssistantMarkupStreamState {
         Self::default()
     }
 
-    /// Emits semantic chunks without retaining the full source or building canonical parts.
-    pub fn forSegments() -> Self {
-        Self { segments: Some(Vec::new()), ..Self::default() }
-    }
-
-    /// Drains newly classified source chunks in their original order.
-    pub fn takeSegments(&mut self) -> Vec<AssistantMarkupSegment> {
-        self.segments.as_mut().map(std::mem::take).unwrap_or_default()
-    }
-
-    /// Appends an original semantic delimiter or opaque tool payload to the segment output.
-    fn appendOpaque(&mut self, content: &str) {
-        if let Some(segments) = &mut self.segments {
-            if !content.is_empty() {
-                segments.push(AssistantMarkupSegment { kind: None, content: content.into() });
-            }
-        }
-    }
-
     /// Appends a newly received response chunk and updates only its affected message part.
     pub fn push(&mut self, chunk: &str) -> Result<(), String> {
-        if self.segments.is_none() { self.source.push_str(chunk); }
         self.pending.push_str(chunk);
         self.consumePending(false)
-    }
-
-    /// Applies a monotonic response snapshot without reparsing its already consumed prefix.
-    pub fn pushSnapshot(&mut self, snapshot: &str) -> Result<(), String> {
-        let chunk = snapshot.strip_prefix(&self.source).ok_or_else(|| {
-            "assistant stream snapshot does not extend the previously consumed source".to_string()
-        })?;
-        self.push(chunk)
-    }
-
-    /// Rebuilds the semantic state from one explicit revision snapshot.
-    pub fn resetToSnapshot(&mut self, snapshot: &str) -> Result<(), String> {
-        *self = Self::new();
-        self.pushSnapshot(snapshot)
     }
 
     /// Returns the canonical parts accumulated from the response stream so far.
     pub fn parts(&self) -> &[MessagePart] {
         &self.parts
+    }
+
+    /// Exposes pending tool bytes for semantic progress without parsing unfinished arguments.
+    pub fn pendingToolSource(&self) -> Option<&str> {
+        let name = ChatMarkupRegex::extract_opening_tag_name(&self.pending)?;
+        ChatMarkupRegex::is_tool_tag_name(Some(&name)).then_some(self.pending.as_str())
+    }
+
+    /// Returns the original completed tool source for validation-error persistence.
+    pub fn toolSource(&self, partId: &str) -> Option<&str> {
+        self.toolSources.get(partId).map(String::as_str)
     }
 
     /// Finalizes semantic parts without requiring interrupted output to close its tags.
@@ -393,37 +386,17 @@ impl AssistantMarkupStreamState {
     /// Consumes source buffered across chunk boundaries into complete semantic parts.
     fn consumePending(&mut self, isFinal: bool) -> Result<(), String> {
         loop {
-            if let Some(closeTag) = self.activeOpaqueCloseTag.clone() {
-                let close = findAsciiCaseInsensitive(&self.pending, &closeTag);
-                let end = match close {
-                    Some(start) => start + closeTag.len(),
-                    None if isFinal => self.pending.len(),
-                    None => self.pending.len() - asciiCaseInsensitiveSuffixPrefixLength(&self.pending, &closeTag),
-                };
-                let content = self.pending[..end].to_string();
-                self.appendOpaque(&content);
-                self.pending.drain(..end);
-                if close.is_some() || isFinal {
-                    self.activeOpaqueCloseTag = None;
-                    continue;
-                }
-                return Ok(());
-            }
             if let Some(closeTag) = self.activeThinkingCloseTag.clone() {
                 if let Some(closeStart) = findAsciiCaseInsensitive(&self.pending, &closeTag) {
                     let content = self.pending[..closeStart].to_string();
                     self.appendThinkingContent(&content);
-                    let delimiter = self.pending[closeStart..closeStart + closeTag.len()].to_string();
-                    self.appendOpaque(&delimiter);
                     self.pending = self.pending[closeStart + closeTag.len()..].to_string();
-                    self.activeThinkingOpenTag = None;
                     self.activeThinkingCloseTag = None;
                     continue;
                 }
                 if isFinal {
                     let content = std::mem::take(&mut self.pending);
                     self.appendThinkingContent(&content);
-                    self.activeThinkingOpenTag = None;
                     self.activeThinkingCloseTag = None;
                     return Ok(());
                 }
@@ -460,7 +433,6 @@ impl AssistantMarkupStreamState {
                         let isTool = tagName.as_deref()
                             .is_some_and(|name| ChatMarkupRegex::is_tool_tag_name(Some(name)));
                         if !self.preserveUnsupportedTags && isTool {
-                            self.appendOpaque(&content);
                             let sequence = self.parts.len() as i32;
                             self.parts.push(MessagePartCodec::parseUnfinishedToolCall(
                                 MessagePartCodec::partId(sequence), sequence, &content,
@@ -489,41 +461,32 @@ impl AssistantMarkupStreamState {
                 continue;
             }
             if openingTag.trim_end().ends_with("/>") {
-                if self.segments.is_some() {
-                    self.appendOpaque(&openingTag);
-                    self.pending.drain(..openEnd);
-                    continue;
-                }
                 if self.preserveUnsupportedTags {
                     self.appendMarkdownContent(&openingTag);
                     self.pending = self.pending[openEnd..].to_string();
                     continue;
                 }
-                return Err(format!(
-                    "assistant semantic tag cannot be self-closing: {tagName}"
-                ));
+                if normalizedTagName == "tool" {
+                    let sequence = self.parts.len() as i32;
+                    self.parts.push(MessagePartCodec::parseUnfinishedToolCall(MessagePartCodec::partId(sequence), sequence, &openingTag));
+                    self.pending = self.pending[openEnd..].to_string();
+                    continue;
+                }
+                return Err(format!("assistant semantic tag cannot be self-closing: {tagName}"));
             }
             if normalizedTagName == "think" || normalizedTagName == "thinking" {
                 let sequence = self.parts.len() as i32;
-                if self.segments.is_none() { self.parts.push(MessagePart::thinking(
+                self.parts.push(MessagePart::thinking(
                     MessagePartCodec::partId(sequence),
                     sequence,
                     String::new(),
-                )); }
-                self.appendOpaque(&openingTag);
-                self.activeThinkingOpenTag = Some(openingTag);
+                ));
                 self.pending = self.pending[openEnd..].to_string();
                 self.activeThinkingCloseTag = Some(format!("</{tagName}>"));
                 continue;
             }
 
             let closeTag = format!("</{tagName}>");
-            if self.segments.is_some() {
-                self.appendOpaque(&openingTag);
-                self.pending.drain(..openEnd);
-                self.activeOpaqueCloseTag = Some(closeTag);
-                continue;
-            }
             let Some(relativeCloseStart) =
                 findAsciiCaseInsensitive(&self.pending[openEnd..], &closeTag)
             else {
@@ -563,7 +526,12 @@ impl AssistantMarkupStreamState {
                 "status" => MessagePartCodec::parseStatus(partId, sequence, &raw),
                 _ => unreachable!("semantic tag classification must match its parser"),
             };
-            let part = parsedPart?;
+            let part = match parsedPart {
+                Ok(part) => part,
+                Err(_) if normalizedTagName == "tool" => MessagePartCodec::parseUnfinishedToolCall(MessagePartCodec::partId(sequence), sequence, &raw),
+                Err(error) => return Err(error),
+            };
+            if part.kind == MessagePartKind::ToolCall { self.toolSources.insert(part.partId.clone(), raw); }
             self.parts.push(part);
             self.pending = self.pending[rawEnd..].to_string();
         }
@@ -572,10 +540,6 @@ impl AssistantMarkupStreamState {
     /// Appends Markdown source to the active Markdown part or creates the next one.
     fn appendMarkdownContent(&mut self, content: &str) {
         if content.is_empty() {
-            return;
-        }
-        if let Some(segments) = &mut self.segments {
-            segments.push(AssistantMarkupSegment { kind: Some(MessagePartKind::Markdown), content: content.into() });
             return;
         }
         let extendsMarkdownPart = self
@@ -601,10 +565,6 @@ impl AssistantMarkupStreamState {
     /// Appends source to the currently open thinking part.
     fn appendThinkingContent(&mut self, content: &str) {
         if content.is_empty() {
-            return;
-        }
-        if let Some(segments) = &mut self.segments {
-            segments.push(AssistantMarkupSegment { kind: Some(MessagePartKind::Thinking), content: content.into() });
             return;
         }
         let part = self
@@ -712,6 +672,43 @@ fn asciiCaseInsensitiveSuffixPrefixLength(content: &str, closingTag: &str) -> us
 mod tests {
     use super::{AssistantMarkupStreamState, MessagePartCodec, MessagePartKind};
 
+    #[test]
+    fn tool_results_preserve_literal_tags_through_streaming_and_storage() {
+        for payload in [
+            "before</content>after",
+            "<content>before</content>after</content>",
+            "<content>literal content element</content>",
+            "<error>literal error element</error>",
+            "\n  leading and trailing whitespace  \n",
+            "",
+        ] {
+            let source = format!("<tool_result_R4nd name=\"read_file\" status=\"success\">{payload}</tool_result_R4nd>");
+            let mut stream = AssistantMarkupStreamState::new();
+            for ch in source.chars() {
+                stream.push(&ch.to_string()).unwrap();
+            }
+            let parts = stream.finish().unwrap();
+            let part = parts.iter().find(|part| part.kind == MessagePartKind::ToolResult).unwrap();
+            assert_eq!(part.content, payload);
+            let stored = serde_json::to_string(&parts).unwrap();
+            let restored: Vec<super::MessagePart> = serde_json::from_str(&stored).unwrap();
+            let markup = MessagePartCodec::assistantMarkup(&restored);
+            assert_eq!(MessagePartCodec::parseAssistantMarkup(&markup).unwrap(), parts);
+        }
+    }
+
+    #[test]
+    fn legacy_import_unwraps_only_the_old_outer_content_envelope() {
+        let payload = "before</content>after<content>literal</content>";
+        let legacy = format!("<tool_result_old name=\"read_file\" status=\"success\"><content>{payload}</content></tool_result_old>");
+        let parts = MessagePartCodec::parseLegacyAssistantMarkupForImport(&legacy);
+        let part = parts.iter().find(|part| part.kind == MessagePartKind::ToolResult).unwrap();
+        assert_eq!(part.content, payload);
+        let current = MessagePartCodec::parseAssistantMarkupForHistory(&legacy);
+        let part = current.iter().find(|part| part.kind == MessagePartKind::ToolResult).unwrap();
+        assert_eq!(part.content, format!("<content>{payload}</content>"));
+    }
+
     /// Historical self-closing tags must survive import exactly, not reject a chat.
     #[test]
     fn import_preserves_self_closing_semantic_tags() {
@@ -722,7 +719,7 @@ mod tests {
             "<tool_result_NtfY name=\"read_file\"/>",
             "<think/>正文<thinking />",
         ] {
-            let parts = MessagePartCodec::parseAssistantMarkupForImport(source);
+            let parts = MessagePartCodec::parseAssistantMarkupForHistory(source);
             assert!(parts
                 .iter()
                 .all(|part| part.kind == MessagePartKind::Markdown));
@@ -733,7 +730,7 @@ mod tests {
     /// Invalid historical fragments must not suppress valid neighboring semantics.
     #[test]
     fn import_preserves_valid_parts_around_unsupported_tags() {
-        let parts = MessagePartCodec::parseAssistantMarkupForImport(
+        let parts = MessagePartCodec::parseAssistantMarkupForHistory(
             "before<tool_NtfY/><think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><status type=\"completion\"/>after",
         );
         assert_eq!(parts.len(), 4);
@@ -744,7 +741,7 @@ mod tests {
         assert_eq!(parts[2].kind, MessagePartKind::ToolCall);
         assert_eq!(parts[2].toolName.as_deref(), Some("read_file"));
         assert_eq!(
-            parts[2].attributes.get("path").map(String::as_str),
+            parts[2].arguments.as_ref().and_then(|args| args.string("path")),
             Some("README.md")
         );
         assert_eq!(parts[3].kind, MessagePartKind::Markdown);
@@ -766,7 +763,7 @@ mod tests {
             "text<unknown/>end",
             "",
         ] {
-            let parts = MessagePartCodec::parseAssistantMarkupForImport(source);
+            let parts = MessagePartCodec::parseAssistantMarkupForHistory(source);
             assert_eq!(MessagePartCodec::assistantMarkup(&parts), source);
         }
     }
@@ -774,21 +771,22 @@ mod tests {
     /// Valid historical markup retains the normal canonical representation.
     #[test]
     fn import_matches_strict_parser_for_valid_markup() {
-        let source = "answer<think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\"><content>done</content></tool_result><status type=\"warning\">careful</status>";
+        let source = "answer<think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\">done</tool_result><status type=\"warning\">careful</status>";
         assert_eq!(
-            MessagePartCodec::parseAssistantMarkupForImport(source),
+            MessagePartCodec::parseAssistantMarkupForHistory(source),
             MessagePartCodec::parseAssistantMarkup(source).unwrap(),
         );
     }
 
-    /// Leniency at the import boundary must not change validation of live output.
+    /// Invalid live output remains persistable while round validation blocks execution.
     #[test]
     fn import_does_not_relax_live_assistant_markup_validation() {
         let source = "<tool_NtfY/>";
-        assert!(MessagePartCodec::parseAssistantMarkup(source).is_err());
+        let live = MessagePartCodec::parseAssistantMarkup(source).unwrap();
+        assert!(live.iter().any(|part| part.kind == MessagePartKind::ToolCall && part.incomplete));
         let mut stream = AssistantMarkupStreamState::new();
-        assert!(stream.push(source).is_err());
-        let parts = MessagePartCodec::parseAssistantMarkupForImport(source);
+        stream.push(source).unwrap();
+        let parts = MessagePartCodec::parseAssistantMarkupForHistory(source);
         assert_eq!(MessagePartCodec::assistantMarkup(&parts), source);
     }
 
@@ -796,7 +794,7 @@ mod tests {
     #[test]
     fn parses_assistant_markup_into_semantic_parts() {
         let parts = MessagePartCodec::parseAssistantMarkup(
-            "Answer<think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\"><content>done</content></tool_result><status type=\"warning\">careful</status>",
+            "Answer<think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\">done</tool_result><status type=\"warning\">careful</status>",
         )
         .expect("complete assistant markup must parse");
 
@@ -808,8 +806,8 @@ mod tests {
         assert_eq!(parts[2].kind, MessagePartKind::ToolCall);
         assert_eq!(parts[2].toolName.as_deref(), Some("read_file"));
         assert_eq!(
-            parts[2].attributes.get("path"),
-            Some(&"README.md".to_string())
+            parts[2].arguments.as_ref().and_then(|args| args.string("path")),
+            Some("README.md")
         );
         assert_eq!(parts[3].kind, MessagePartKind::ToolResult);
         assert_eq!(parts[3].toolName.as_deref(), Some("read_file"));
@@ -825,13 +823,13 @@ mod tests {
     #[test]
     fn serializes_semantic_parts_for_provider_protocols() {
         let parts = MessagePartCodec::parseAssistantMarkup(
-            "Answer<think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\"><content>done</content></tool_result><status type=\"warning\">careful</status>",
+            "Answer<think>reasoning</think><tool name=\"read_file\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\">done</tool_result><status type=\"warning\">careful</status>",
         )
         .expect("complete assistant markup must parse");
 
         assert_eq!(
             MessagePartCodec::assistantMarkup(&parts),
-            "Answer<think>reasoning</think><tool name=\"read_file\" call_id=\"part-2\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\"><content>done</content></tool_result><status type=\"warning\">careful</status>",
+            "Answer<think>reasoning</think><tool name=\"read_file\" call_id=\"part-2\"><param name=\"path\">README.md</param></tool><tool_result name=\"read_file\" status=\"success\">done</tool_result><status type=\"warning\">careful</status>",
         );
     }
 
@@ -913,7 +911,7 @@ mod tests {
         assert_eq!(parts[1].kind, MessagePartKind::ToolCall);
         assert_eq!(parts[1].toolName.as_deref(), Some("read_file"));
         assert_eq!(
-            parts[1].attributes.get("path").map(String::as_str),
+            parts[1].arguments.as_ref().and_then(|args| args.string("path")),
             Some("a.txt")
         );
     }
@@ -943,7 +941,7 @@ mod tests {
                 assert_eq!(parts[0].content, "Before");
                 assert_eq!(parts[1].kind, MessagePartKind::Thinking);
                 assert_eq!(parts[1].content, content);
-                assert_eq!(MessagePartCodec::parseAssistantMarkupForImport(&source), parts);
+                assert_eq!(MessagePartCodec::parseAssistantMarkupForHistory(&source), parts);
             }
         }
     }
@@ -954,8 +952,7 @@ mod tests {
         let mut state = AssistantMarkupStreamState::new();
         state.push("Before<think>partial reasoning</thi").unwrap();
 
-        let mut snapshot = AssistantMarkupStreamState::new();
-        snapshot.resetToSnapshot(&state.source).unwrap();
+        let mut snapshot = state.clone();
         let parts = snapshot.finish().expect("unfinished snapshot must finish");
         assert_eq!(parts[1].kind, MessagePartKind::Thinking);
         assert_eq!(parts[1].content, "partial reasoning</thi");
@@ -973,17 +970,22 @@ mod tests {
     fn streaming_snapshots_do_not_finalize_pending_semantic_tags() {
         for markup in [
             "<tool_KtEh name=\"read_file\"><param name=\"path\">a.txt</param></tool_KtEh>",
-            "<tool_result name=\"read_file\" status=\"success\"><content>payload</content></tool_result>",
+            "<tool_KtEh name=read_file><param name=path>a.txt</param></tool_KtEh>",
+            "<tool_result name=\"read_file\" status=\"success\">payload</tool_result>",
+            "<tool_result name=read_file status=success call_id=call-1>payload</tool_result>",
             "<status type=\"warning\">careful</status>",
+            "<status type=warning>careful</status>",
         ] {
             let source = format!("Before{markup}");
             let expected = MessagePartCodec::parseAssistantMarkup(&source).unwrap();
             let mut live = AssistantMarkupStreamState::new();
+            let mut previous = "";
             for end in 0..=source.len() {
                 let content = &source[..end];
-                live.pushSnapshot(content).unwrap();
+                live.push(&content[previous.len()..]).unwrap();
+                previous = content;
                 let mut snapshot = AssistantMarkupStreamState::new();
-                snapshot.resetToSnapshot(content).unwrap();
+                snapshot.push(content).unwrap();
                 let persisted = snapshot.parts().to_vec();
                 assert_eq!(persisted, live.parts(), "{content}");
                 if end >= "Before<".len() && end < source.len() {
@@ -995,18 +997,57 @@ mod tests {
         }
     }
 
+    /// Bare attributes produce the same semantic parts through live, snapshot, and import entry points.
+    #[test]
+    fn bare_tool_attributes_preserve_semantics_at_every_character_boundary() {
+        let bare = concat!(
+            "Before<tool name=write_file><param name=path>文档/a.txt</param></tool>",
+            "<tool_result name=write_file status=success call_id=call-1>",
+            "done</tool_result>After",
+        );
+        let quoted = concat!(
+            "Before<tool name=\"write_file\"><param name=\"path\">文档/a.txt</param></tool>",
+            "<tool_result name=\"write_file\" status=\"success\" call_id=\"call-1\">",
+            "done</tool_result>After",
+        );
+        let expected = MessagePartCodec::parseAssistantMarkup(quoted).unwrap();
+        assert_eq!(MessagePartCodec::parseAssistantMarkup(bare).unwrap(), expected);
+        assert_eq!(MessagePartCodec::parseAssistantMarkupForHistory(bare), expected);
+
+        let mut live = AssistantMarkupStreamState::new();
+        let mut previous = "";
+        for end in bare
+            .char_indices()
+            .map(|(end, _)| end)
+            .chain(std::iter::once(bare.len()))
+        {
+            let prefix = &bare[..end];
+            live.push(&prefix[previous.len()..]).unwrap();
+            previous = prefix;
+            let mut snapshot = AssistantMarkupStreamState::new();
+            snapshot.push(prefix).unwrap();
+            assert_eq!(snapshot.parts(), live.parts(), "{prefix}");
+            snapshot
+                .finish()
+                .expect("interrupted bare attributes must remain persistable");
+        }
+        assert_eq!(live.finish().unwrap(), expected);
+    }
+
     /// Interrupted tool calls retain their semantic kind, received arguments, and exact source.
     #[test]
     fn preserves_unfinished_tool_calls_at_every_character_boundary() {
         let source = "Before<tool_G543 name=\"read_file\"><param name=\"path\">文档/a.txt</param></tool_G543>";
         let mut live = AssistantMarkupStreamState::new();
+        let mut previous = "";
         for end in source.char_indices().map(|(end, _)| end)
             .chain(std::iter::once(source.len()))
         {
             let prefix = &source[..end];
-            live.pushSnapshot(prefix).unwrap();
+            live.push(&prefix[previous.len()..]).unwrap();
+            previous = prefix;
             let mut snapshot = AssistantMarkupStreamState::new();
-            snapshot.resetToSnapshot(prefix).unwrap();
+            snapshot.push(prefix).unwrap();
             let parts = snapshot.finish().expect("interrupted tool snapshots must finish");
             assert_eq!(snapshot.finish().unwrap(), parts);
             if end >= "Before<tool".len() && end < source.len() {
@@ -1027,7 +1068,7 @@ mod tests {
         let parts = MessagePartCodec::parseAssistantMarkup(source).unwrap();
         assert_eq!(parts[1].toolName.as_deref(), Some("read_file"));
         assert_eq!(
-            parts[1].attributes.get("path").map(String::as_str), Some("文档/a.txt"),
+            parts[1].arguments.as_ref().and_then(|args| args.string("path")), Some("文档/a.txt"),
         );
         assert_eq!(MessagePartCodec::assistantMarkup(&parts), source);
         let encoded = serde_json::to_string(&parts).unwrap();
@@ -1035,17 +1076,17 @@ mod tests {
         assert_eq!(parts, restored);
     }
 
-    /// Inner parameter and content tags do not require closing delimiters either.
+    /// Inner parameters and result bodies do not require closing delimiters either.
     #[test]
     fn parses_unclosed_bodies_inside_completed_outer_tags() {
         let parts = MessagePartCodec::parseAssistantMarkup(
             "<tool name=\"read_file\"><param name=\"path\">文档/a.txt</tool>",
         ).unwrap();
         assert_eq!(
-            parts[1].attributes.get("path").map(String::as_str), Some("文档/a.txt"),
+            parts[1].arguments.as_ref().and_then(|args| args.string("path")), Some("文档/a.txt"),
         );
         let parts = MessagePartCodec::parseAssistantMarkup(
-            "<tool_result name=\"read_file\" status=\"success\"><content>payload</tool_result>",
+            "<tool_result name=\"read_file\" status=\"success\">payload</tool_result>",
         ).unwrap();
         assert_eq!(parts[1].content, "payload");
     }
@@ -1054,8 +1095,8 @@ mod tests {
     #[test]
     fn finishes_unclosed_results_and_statuses() {
         for source in [
-            "<tool_result name=\"read_file\" status=\"success\"><content>文档/a.txt",
-            "<tool_result name=\"read_file\" status=\"success\"><content>文档/a.txt</content>",
+            "<tool_result name=\"read_file\" status=\"success\">文档/a.txt",
+            "<tool_result_partial name=\"read_file\" status=\"success\">文档/a.txt",
         ] {
             let parts = MessagePartCodec::parseAssistantMarkup(source).unwrap();
             assert_eq!(parts[1].kind, MessagePartKind::ToolResult);
@@ -1067,20 +1108,27 @@ mod tests {
         assert_eq!(parts[1].content, "careful");
     }
 
-    /// Completed malformed tool markup still reports invalid fields.
+    /// Malformed calls retain their exact source and cannot commit an executable response round.
     #[test]
-    fn rejects_malformed_completed_tool_markup() {
-        for content in [
+    fn malformed_completed_tool_markup_is_preserved_without_execution() {
+        for source in [
             "Before<tool name=\"search\"><param name=\"various_search</param></tool>After",
-            "Before<tool_result name=\"search\" status=\"success\">PRIVATE-RESULT</tool_result>",
-        ] { assert!(MessagePartCodec::parseAssistantMarkup(content).is_err(), "{content}"); }
+            "Before<tool><param name=path>a.txt</param></tool>After",
+        ] {
+            let parts = MessagePartCodec::parseAssistantMarkup(source).unwrap();
+            assert_eq!(MessagePartCodec::assistantMarkup(&parts), source);
+            let mut state = crate::AiResponseStream::AiResponseState::default();
+            for part in parts { state.apply(&crate::AiResponseStream::AiResponseEvent::Part(part)).unwrap(); }
+            assert!(state.apply(&crate::AiResponseStream::AiResponseEvent::RoundCommitted).is_err());
+        }
+        assert!(MessagePartCodec::parseAssistantMarkup("<tool_result name=search>PRIVATE-RESULT</tool_result>").is_err());
     }
 
     /// Verifies that visible text excludes internal thinking and tool protocol payloads.
     #[test]
     fn visible_text_uses_only_directly_rendered_text_parts() {
         let parts = MessagePartCodec::parseAssistantMarkup(
-            "Answer<think>internal</think><tool name=\"read_file\"><param name=\"path\">a.txt</param></tool><tool_result name=\"read_file\" status=\"success\"><content>tool payload</content></tool_result><status type=\"warning\">careful</status>",
+            "Answer<think>internal</think><tool name=\"read_file\"><param name=\"path\">a.txt</param></tool><tool_result name=\"read_file\" status=\"success\">tool payload</tool_result><status type=\"warning\">careful</status>",
         )
         .expect("complete assistant markup must parse");
 

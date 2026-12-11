@@ -1,4 +1,4 @@
-import { characterModelBindingMode } from "./model-binding";
+import { characterModelBinding } from "./model-binding";
 import { parseChatSelection } from "./chat-bindings";
 import type { CharacterRepository } from "./canonical";
 import { configurationReadScope } from "./configuration-reads";
@@ -7,7 +7,7 @@ import { decodeChatMarker, encodeExecutionData, markerObject } from "./chat-mark
 import { resolveChatDisplay } from "./group-execution/display";
 import { modelParticipant } from "./model-participant";
 import { withGroupParticipantPrompt } from "./group-execution/prompts";
-import type { MemoryQueryRequest, JsonValue, ChatConfigurationExecutionResult, ChatConfigurationRequest, ChatConfigurationResult, ChatParticipantProfile, CharacterRecord, DomainInput, DomainOperation, DomainOutput } from "./api";
+import type { MemoryQueryRequest, JsonValue, ChatConfigurationExecutionResult, ChatConfigurationRequest, ChatConfigurationResult, ChatParticipantProfile, CharacterRecord, GroupRecord, DomainInput, DomainOperation, DomainOutput } from "./api";
 export type { DomainInput, DomainOperation, DomainOutput, DomainOperations } from "./api";
 
 type Validator = (value: unknown, path: string) => void;
@@ -126,7 +126,7 @@ const characterFields: Fields = {
   sharedMemoryId: optional(nullable(text)), sharedMemoryMounts: optional(array(mount)), toolAccessConfig: optional(toolAccess),
   createdAt: optional(integer), updatedAt: optional(integer),
 };
-const groupFields: Fields = { name: optional(nonblank), description: optional(text), themeConfigId: optional(nullable(text)), members: optional(array(member)), createdAt: optional(integer), updatedAt: optional(integer) };
+const groupFields: Fields = { name: optional(nonblank), description: optional(text), avatarUri: optional(nullable(text)), themeConfigId: optional(nullable(text)), members: optional(array(member)), createdAt: optional(integer), updatedAt: optional(integer) };
 const tagFields: Fields = { name: optional(nonblank), description: optional(text), promptContent: optional(text), tagType: optional(enumeration("TONE", "CHARACTER", "FUNCTION", "CUSTOM")), createdAt: optional(integer), updatedAt: optional(integer) };
 const memoryFields: Fields = {
   uuid: optional(text), title: optional(nonblank), content: optional(text), contentType: optional(text), source: optional(text),
@@ -138,6 +138,7 @@ const settings = shape({
   autoSaveIntervalMinutes: required(nonnegative), nextAutoSaveRunAtMs: required(integer), memoryExtractionCustomRules: required(text),
   profileAutoUpdateEnabled: required(boolean), profileAutoUpdateLocked: required(boolean), cloudEmbeddingEnabled: required(boolean),
   cloudEmbeddingEndpoint: required(text), cloudEmbeddingApiKey: required(text), cloudEmbeddingModel: required(text),
+  cloudEmbeddingBatchSize: required(integer), rebuildWindowMessageCount: required(integer),
 });
 const searchConfig = shape({ scoreMode: required(enumeration("BALANCED", "KEYWORD_FIRST", "SEMANTIC_FIRST")), keywordWeight: required(nonnegative), tagWeight: required(nonnegative), vectorWeight: required(nonnegative), edgeWeight: required(nonnegative) });
 const empty = shape({});
@@ -154,7 +155,7 @@ export function parseMemoryQueryRequest(payload: unknown): MemoryQueryRequest {
 }
 
 const validators: Record<DomainOperation, Validator> = {
-  "memory.chunks": shape({ ownerKey: required(owner), memoryId: required(nonblank), query: required(nonblank), count: required(nonnegativeInteger) }),
+  "memory.chunks": shape({ ownerKey: required(owner), memoryId: required(nonblank), query: required(nonblank), count: required(nonnegativeInteger), start: optional(nonnegativeInteger) }),
   "memory.searchWithOptions": shape({ limit: optional(integer), excludeIds: optional(strings), ownerKey: required(owner), query: required(nonblank), folderPath: required(nullable(text)), relevanceThreshold: required(nonnegative), createdAtStartMs: required(nullable(integer)), createdAtEndMs: required(nullable(integer)) }),
   "memory.chat.list": ownerOnly,
   "memory.chat.pruneMissing": ownerOnly,
@@ -171,6 +172,7 @@ const validators: Record<DomainOperation, Validator> = {
   "chat.configuration.binding.find": shape({ chatId: required(nonblank) }),
   "chat.configuration.binding.read": shape({ chatId: required(nonblank) }),
   "chat.configuration.binding.write": shape({ chatId: required(nonblank), selection: required(nonblank) }),
+  "chat.configuration.binding.applyActive": shape({ chatId: required(nonblank) }),
   "chat.configuration.binding.delete": shape({ chatId: required(nonblank) }),
   snapshot: empty,
   "character.list": empty,
@@ -220,8 +222,9 @@ const validators: Record<DomainOperation, Validator> = {
   "memory.settings.write": shape({ ownerKey: required(owner), settings: required(settings) }),
   "memory.searchConfig.read": ownerOnly,
   "memory.searchConfig.write": shape({ ownerKey: required(owner), config: required(searchConfig) }),
-  "memory.graph": ownerOnly,
-  "memory.list": ownerOnly,
+  "memory.graph": shape({ ownerKey: required(owner), after: optional(memoryIdentifier), offset: optional(number), limit: optional(number), folderPath: optional(nullable(text)), ids: optional(array(memoryIdentifier)), titles: optional(array(nonblank)) }),
+  "memory.list": shape({ ownerKey: required(owner), after: optional(memoryIdentifier), offset: optional(number), limit: optional(number), folderPath: optional(nullable(text)), ids: optional(array(memoryIdentifier)), titles: optional(array(nonblank)) }),
+  "memory.links": shape({ ownerKey: required(owner), linkId: optional(memoryIdentifier), sourceTitle: optional(nonblank), targetTitle: optional(nonblank), linkType: optional(nonblank), limit: required(number) }),
   "memory.search": shape({ ownerKey: required(owner), query: required(nonblank) }),
   "memory.get": shape({ ownerKey: required(owner), title: required(nonblank) }),
   "memory.create": shape({ ownerKey: required(owner), values: required(shape({ ...memoryFields, id: optional(memoryIdentifier), title: required(nonblank), content: required(text) })) }),
@@ -281,6 +284,10 @@ export function jsonValue(value: unknown, path = "result"): JsonValue {
 export interface ChatConfigurationService extends Pick<CharacterRepository,
   "getCharacter" | "getGroup" | "getTag" | "getStore" | "listModels" | "listTtsConfigs" | "readGlobalMemoryPreferences"
 > {
+  /** Reuses a runtime-only user profile for an exact conversation, participant and memory owner. */
+  readConversationUserPreferences(chatId: string | null, participantId: string, ownerKey: string): Promise<string>;
+  /** Resolves group portrait bytes through the main runtime's existing image services. */
+  groupAvatar(group: GroupRecord, cards: readonly CharacterRecord[]): Promise<string | null>;
   /** Calls a typed business operation without invoking another command. */
   dispatchDomain<K extends DomainOperation>(operation: K, input: DomainInput<K>): Promise<DomainOutput<K>>;
 }
@@ -323,24 +330,7 @@ async function chatParticipant(
 ): Promise<ChatParticipantProfile> {
   nonblank(card.name, "profile.name");
   const models = await service.listModels();
-  let modelBinding: ChatConfigurationRequest["defaultModelBinding"];
-  switch (characterModelBindingMode(card.chatModelBindingMode)) {
-    case "FOLLOW_GLOBAL": modelBinding = { ...request.defaultModelBinding }; break;
-    case "FIXED_MODEL": {
-      nonblank(card.chatModelId, "profile.fixedModelId");
-      nonblank(card.chatProviderId, "Fixed model provider must be explicitly selected");
-      const candidates = models.filter(
-        /** Resolves the exact provider-scoped model selected by the user. */
-        model => model.providerId === card.chatProviderId && model.modelId === card.chatModelId,
-      );
-      if (candidates.length !== 1) throw new Error(
-        candidates.length === 0 ? "Fixed model unavailable: " + card.chatModelId : "Fixed model ambiguous: " + card.chatModelId,
-      );
-      modelBinding = { providerId: candidates[0].providerId, modelId: candidates[0].modelId };
-      break;
-    }
-    default: throw new Error("角色卡“" + card.name + "”的模型绑定模式无效，请在角色卡设置中重新绑定模型：" + card.chatModelBindingMode);
-  }
+  const modelBinding = characterModelBinding(card, request.defaultModelBinding);
   const resolvedModels = models.filter(
     /** Requires the actual configured provider/model pair. */
     model => model.providerId === modelBinding.providerId && model.modelId === modelBinding.modelId,
@@ -369,7 +359,7 @@ async function chatParticipant(
   }
   const prompt = await combineCharacterPrompt(card, [], request.promptFunctionType, service);
   const userPreferencesText = (await service.readGlobalMemoryPreferences()).userDescriptionEnabled
-    ? (await service.dispatchDomain("memory.user.read", { ownerKey: primary })).content : "";
+    ? await service.readConversationUserPreferences(request.chatId, card.id, primary) : "";
   return {
     id: card.id, name: card.name, avatarUri: card.avatarUri,
     introPrompt: prompt, userPreferencesText,
@@ -382,11 +372,20 @@ async function chatParticipant(
   };
 }
 
-/** Resolves an explicit execution participant without moving domain selection rules into Core. */
+/** Resolves chat profiles through shared reads and reapplies live privacy after execution preparation. */
 export async function resolveChatConfiguration(request: ChatConfigurationRequest, service: ChatConfigurationService): Promise<ChatConfigurationResult> {
   const reads = configurationReadScope(service);
   if (request.purpose === "display") return resolveChatDisplay(request, reads);
-  return resolveChatExecution(request, reads);
+  const result = await resolveChatExecution(request, reads);
+  if ((await service.readGlobalMemoryPreferences()).userDescriptionEnabled) return result;
+  return {
+    ...result,
+    profile: { ...result.profile, userPreferencesText: "" },
+    participants: result.participants.map(
+      /** Masks every participant when privacy changes during asynchronous profile reads. */
+      profile => ({ ...profile, userPreferencesText: "" }),
+    ),
+  };
 }
 
 /** Resolves only an explicitly requested execution from current configuration. */

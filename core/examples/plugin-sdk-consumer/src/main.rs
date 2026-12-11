@@ -72,7 +72,7 @@ impl JsExecutionEngine for ExampleExecutionEngine {
         _script: &str,
         _function_name: &str,
         _params: &BTreeMap<String, Value>,
-        _text_resources: Option<Arc<BTreeMap<String, String>>>,
+        _text_resources: Option<Arc<dyn operit_plugin_sdk::javascript::ToolPkgTextResourceHost>>,
     ) -> JsExecutionResult<ToolPkgMainRegistrationCapture> {
         Ok(ToolPkgMainRegistrationCapture::default())
     }
@@ -81,7 +81,7 @@ impl JsExecutionEngine for ExampleExecutionEngine {
     fn execute_compose_dsl_script_stream_async(
         &self, _script: String, _runtime_options: BTreeMap<String, Value>,
         _env_overrides: BTreeMap<String, String>, _text_resources: Arc<BTreeMap<String, String>>,
-        _on_response: Arc<dyn Fn(Value) + Send + Sync>,
+        _on_response: Arc<dyn Fn(operit_host_api::HostJavaScriptValue) + Send + Sync>,
     ) -> operit_plugin_sdk::javascript::JsExecutionFuture<JsExecutionResult<Option<Value>>> {
         Box::pin(async { Err(operit_plugin_sdk::execution_result::JsExecutionError::invalid_request("This recording engine does not execute live Compose sessions")) })
     }
@@ -93,7 +93,7 @@ impl JsExecutionEngine for ExampleExecutionEngine {
         _payload: Option<Value>,
         _runtime_options: BTreeMap<String, Value>,
         _env_overrides: BTreeMap<String, String>,
-        _on_intermediate_result: Arc<dyn Fn(Value) + Send + Sync>,
+        _on_intermediate_result: Arc<dyn Fn(operit_host_api::HostJavaScriptValue) + Send + Sync>,
     ) -> JsExecutionFuture<JsExecutionResult<Option<Value>>> {
         Box::pin(async move { Ok(Some(Value::String(format!("action:{action_id}")))) })
     }
@@ -151,6 +151,7 @@ impl ExampleFileSystemHost {
     }
 }
 
+#[operit_host_api::async_trait]
 impl FileSystemHost for ExampleFileSystemHost {
     /// Returns the host label displayed in diagnostics.
     fn envLabel(&self) -> &str {
@@ -248,12 +249,12 @@ impl FileSystemHost for ExampleFileSystemHost {
     }
 
     /// Rejects host file opening because the example does not expose files.
-    fn openFile(&self, _path: &str) -> HostResult<()> {
+    async fn openFile(&self, _path: &str) -> HostResult<()> {
         Self::unsupported()
     }
 
     /// Rejects host file sharing because the example does not expose files.
-    fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
+    async fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
         Self::unsupported()
     }
 }
@@ -299,7 +300,7 @@ fn main() {
     let mut manager = PluginPackageManager::new(
         Arc::new(ExampleExecutionEngineFactory),
         Arc::new(ExampleAssetSource),
-        Arc::new(ExampleFileSystemHost),
+        Arc::new(operit_vfs::VisualFileSystem::VisualFileSystem::builtinOnly(Arc::new(ExampleFileSystemHost), "/".into(), "/workspaces".into())),
         Arc::new(ExamplePackageStateResolver),
     );
     manager.registerPackage(package);

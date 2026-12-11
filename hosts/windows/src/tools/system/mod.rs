@@ -1,5 +1,6 @@
 mod packages;
 mod application_update;
+mod update_msi;
 use crate::process::background_command;
 
 use std::collections::BTreeMap;
@@ -30,9 +31,40 @@ impl WindowsSystemOperationHost {
     pub fn new() -> Self {
         Self
     }
+
+    /// Reads the Windows computer name used to identify this device to peers.
+    pub fn deviceName() -> HostResult<String> {
+        use windows_sys::Win32::System::WindowsProgramming::{GetComputerNameW, MAX_COMPUTERNAME_LENGTH};
+
+        let mut value = [0u16; MAX_COMPUTERNAME_LENGTH as usize + 1];
+        let mut length = value.len() as u32;
+        // SAFETY: The buffer holds the advertised number of UTF-16 code units.
+        if unsafe { GetComputerNameW(value.as_mut_ptr(), &mut length) } == 0 {
+            return Err(HostError::new(format!(
+                "Failed to read Windows computer name: {}",
+                std::io::Error::last_os_error(),
+            )));
+        }
+        String::from_utf16(&value[..length as usize])
+            .map_err(|error| HostError::new(format!("Invalid Windows computer name: {error}")))
+    }
 }
 
+#[operit_host_api::async_trait]
 impl SystemOperationHost for WindowsSystemOperationHost {
+    /// Reversibly exposes embedded CAB data to the shared package delta decoder.
+    fn transformApplicationUpdate(
+        &self,
+        source: &dyn operit_host_api::FileSource,
+        target: &dyn operit_host_api::FileTarget,
+        transform: operit_host_api::ApplicationUpdateTransform,
+        control: &operit_host_api::HttpDownloadControl,
+        onProgress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> HostResult<()> {
+        update_msi::transform(
+            Path::new(&source.nativePath()?), Path::new(&target.nativePath()?), transform, control, onProgress,
+        ).map_err(|error| HostError::new(error.to_string()))
+    }
     /// Selects MSI or ZIP from the running copy's registered installation identity.
     fn applicationUpdateTarget(
         &self,
@@ -44,11 +76,13 @@ impl SystemOperationHost for WindowsSystemOperationHost {
         get_windows_system_language_code()
     }
 
-    fn sendNotification(&self, request: &SystemNotificationRequest) -> HostResult<()> {
-        show_windows_notification(request)
+    fn sendNotification(&self, request: SystemNotificationRequest) -> operit_host_api::SystemNotificationFuture<'_> {
+        Box::pin(operit_host_native_common::runNativeBlockingOperation("system-notification", move || {
+            show_windows_notification(&request)
+        }))
     }
 
-    fn modifySystemSetting(
+    async fn modifySystemSetting(
         &self,
         namespace: &str,
         setting: &str,
@@ -57,12 +91,12 @@ impl SystemOperationHost for WindowsSystemOperationHost {
         modify_windows_system_setting(namespace, setting, value)
     }
 
-    fn getSystemSetting(&self, namespace: &str, setting: &str) -> HostResult<SystemSettingData> {
+    async fn getSystemSetting(&self, namespace: &str, setting: &str) -> HostResult<SystemSettingData> {
         get_windows_system_setting(namespace, setting)
     }
 
     /// Installs a VFS file reference using the requested platform execution timing.
-    fn installApp(&self, source: &dyn operit_host_api::FileSource, timing: operit_host_api::AppInstallTiming) -> HostResult<AppOperationData> {
+    async fn installApp(&self, source: &dyn operit_host_api::FileSource, timing: operit_host_api::AppInstallTiming) -> HostResult<AppOperationData> {
         let path = source.nativePath()?;
         match timing {
             operit_host_api::AppInstallTiming::Immediate => request_windows_install_app(&path),
@@ -70,27 +104,27 @@ impl SystemOperationHost for WindowsSystemOperationHost {
         }
     }
 
-    fn uninstallApp(&self, packageName: &str) -> HostResult<AppOperationData> {
+    async fn uninstallApp(&self, packageName: &str) -> HostResult<AppOperationData> {
         packages::operation(packageName, "uninstall")
     }
 
-    fn listInstalledApps(&self, includeSystemApps: bool) -> HostResult<AppListData> {
+    async fn listInstalledApps(&self, includeSystemApps: bool) -> HostResult<AppListData> {
         packages::list(includeSystemApps)
     }
 
-    fn startApp(&self, packageName: &str) -> HostResult<AppOperationData> {
+    async fn startApp(&self, packageName: &str) -> HostResult<AppOperationData> {
         packages::operation(packageName, "start")
     }
 
-    fn stopApp(&self, packageName: &str) -> HostResult<AppOperationData> {
+    async fn stopApp(&self, packageName: &str) -> HostResult<AppOperationData> {
         packages::operation(packageName, "stop")
     }
 
-    fn getNotifications(&self, limit: i32, _includeOngoing: bool) -> HostResult<NotificationData> {
+    async fn getNotifications(&self, limit: i32, _includeOngoing: bool) -> HostResult<NotificationData> {
         get_windows_notifications(limit)
     }
 
-    fn getAppUsageTime(
+    async fn getAppUsageTime(
         &self,
         packageName: &str,
         sinceHours: i32,
@@ -100,7 +134,7 @@ impl SystemOperationHost for WindowsSystemOperationHost {
         get_windows_app_usage_time(packageName, sinceHours, limit, includeSystemApps)
     }
 
-    fn getDeviceLocation(
+    async fn getDeviceLocation(
         &self,
         timeout: i32,
         highAccuracy: bool,
@@ -109,24 +143,24 @@ impl SystemOperationHost for WindowsSystemOperationHost {
         get_windows_device_location(timeout, highAccuracy, includeAddress)
     }
 
-    fn getDeviceInfo(&self) -> HostResult<DeviceInfoData> {
+    async fn getDeviceInfo(&self) -> HostResult<DeviceInfoData> {
         get_windows_device_info()
     }
 
     /// Writes image bytes through the selected VFS capability and removes native staging.
-    fn captureScreenshotTo(&self, target: &dyn operit_host_api::FileTarget) -> HostResult<()> {
-        let path = self.captureScreenshot()?;
+    async fn captureScreenshotTo(&self, target: &dyn operit_host_api::FileTarget) -> HostResult<()> {
+        let path = self.captureScreenshot().await?;
         let bytes = std::fs::read(&path).map_err(|error| operit_host_api::HostError::new(error.to_string()))?;
         let written = target.writeBytes(&bytes);
         std::fs::remove_file(&path).map_err(|error| operit_host_api::HostError::new(error.to_string()))?;
         written
     }
 
-    fn captureScreenshot(&self) -> HostResult<String> {
+    async fn captureScreenshot(&self) -> HostResult<String> {
         capture_windows_screenshot()
     }
 
-    fn recognizeText(
+    async fn recognizeText(
         &self,
         imagePath: &dyn operit_host_api::FileSource,
         language: OCRLanguage,
@@ -138,7 +172,12 @@ impl SystemOperationHost for WindowsSystemOperationHost {
 
 /// Displays one native Windows toast notification through the WinRT notification manager.
 fn show_windows_notification(request: &SystemNotificationRequest) -> HostResult<()> {
-    let launch_uri = windows_notification_launch_uri(&request.activation);
+    let (app_id, scheme) = if super::storage::is_debug_variant() {
+        ("app.operit.operit2.debug", "operit2-debug")
+    } else {
+        ("app.operit.operit2", "operit2")
+    };
+    let launch_uri = windows_notification_launch_uri(scheme, &request.activation);
     let xml = format!(
         "<toast activationType=\"protocol\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
         escape_windows_toast_xml_attribute(&launch_uri),
@@ -156,7 +195,7 @@ fn show_windows_notification(request: &SystemNotificationRequest) -> HostResult<
         ))
     })?;
     let notifier =
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("app.operit.operit2"))
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))
             .map_err(|error| {
             HostError::new(format!("Failed to create Windows toast notifier: {error}"))
         })?;
@@ -168,15 +207,18 @@ fn show_windows_notification(request: &SystemNotificationRequest) -> HostResult<
 }
 
 /// Builds the app protocol URI selected when a Windows notification is activated.
-fn windows_notification_launch_uri(activation: &SystemNotificationActivation) -> String {
+fn windows_notification_launch_uri(
+    scheme: &str,
+    activation: &SystemNotificationActivation,
+) -> String {
     match activation {
         SystemNotificationActivation::OpenApplication => {
-            "operit2://notification/open-app".to_string()
+            format!("{scheme}://notification/open-app")
         }
         SystemNotificationActivation::OpenChat { chatId } => {
             let encoded_chat_id: String =
                 url::form_urlencoded::byte_serialize(chatId.as_bytes()).collect();
-            format!("operit2://notification/open-chat?chatId={encoded_chat_id}")
+            format!("{scheme}://notification/open-chat?chatId={encoded_chat_id}")
         }
     }
 }
@@ -546,15 +588,16 @@ struct WindowsSettingTarget {
 }
 
 #[allow(non_snake_case)]
+/// Resolves an application setting within this variant's registry namespace.
 fn windows_setting_target(namespace: &str, setting: &str) -> HostResult<WindowsSettingTarget> {
     let valueName = setting.trim();
     if valueName.is_empty() {
         return Err(HostError::new("setting is required"));
     }
     let base = match namespace {
-        "system" => "HKCU:\\Software\\Operit2\\System",
-        "secure" => "HKCU:\\Software\\Operit2\\Secure",
-        "global" => "HKCU:\\Software\\Operit2\\Global",
+        "system" => "System",
+        "secure" => "Secure",
+        "global" => "Global",
         _ => {
             return Err(HostError::new(format!(
                 "Unsupported Windows setting namespace: {namespace}"
@@ -562,7 +605,7 @@ fn windows_setting_target(namespace: &str, setting: &str) -> HostResult<WindowsS
         }
     };
     Ok(WindowsSettingTarget {
-        registryPath: base.to_string(),
+        registryPath: format!("HKCU:\\Software\\{}\\{base}", super::storage::app_storage_name()),
         valueName: valueName.to_string(),
     })
 }

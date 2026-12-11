@@ -17,6 +17,7 @@ struct RecordingStorageHost {
 }
 
 impl RuntimeStorageHost for RecordingStorageHost {
+    /// Opens the transaction database through the real recording host's storage.
     fn openTransactionDatabase(&self, path: &str) -> HostResult<Box<dyn operit_host_api::RuntimeSqliteConnection>> {
         self.inner.openTransactionDatabase(path)
     }
@@ -153,7 +154,7 @@ fn complete_snapshot_round_trips_all_ordinary_keys() {
         "untouched".to_string(),
     );
     let value = snapshot();
-    assert_eq!(value.len(), 77);
+    assert_eq!(value.len(), 78);
     validateThemePreferenceSnapshot(&value).unwrap();
     writeThemePreferenceSnapshot(&mut preferences, &value).unwrap();
     assertThemePreferenceSnapshot(&preferences, &value).unwrap();
@@ -213,7 +214,7 @@ fn invalid_types_enums_and_ranges_are_rejected() {
         ("systemFontName", json!("unregistered-font")),
         ("backgroundImageOpacity", json!(1.01)),
         ("backgroundBlurRadius", json!(40.1)),
-        ("fontScale", json!(0.84)),
+        ("fontScale", json!(0.79)),
         ("bubbleUserImageCropRight", json!(0.46)),
         ("bubbleAiImageRepeatStart", json!(0.01)),
         ("bubbleUserImageRepeatEnd", json!(0.96)),
@@ -233,6 +234,7 @@ fn invalid_types_enums_and_ranges_are_rejected() {
 fn device_fonts_require_the_selected_family_and_persisted_face() {
     for (font_type, name, path) in [
         ("fontType", "systemFontName", "customFontPath"),
+        ("codeFontType", "codeFontSystemName", "codeFontPath"),
         ("bubbleUserFontType", "bubbleUserSystemFontName", "bubbleUserCustomFontPath"),
         ("bubbleAiFontType", "bubbleAiSystemFontName", "bubbleAiCustomFontPath"),
     ] {
@@ -893,10 +895,6 @@ impl operit_host_api::HostRuntimeTaskSchedulerHost for ThemeObserverScheduler {
             ))
         })
     }
-    /// Finishes the explicitly synchronous observer turn.
-    fn waitForHostRuntimeTaskTurn(&self) -> operit_host_api::HostRuntimeTurnFuture {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 /// Migrates known user values in version one while preserving ordinary strings exactly.
@@ -1013,7 +1011,9 @@ fn released_named_theme_clears_previous_template_input_preferences() {
     use super::super::ThemePreferenceSnapshot::{EXTENDED_SNAPSHOT_FIELDS, FieldKind};
     let fixture = StoreFixture::new();
     let manager = fixture.manager();
-    let released = manager.create("Released appearance".into(), snapshot()).unwrap();
+    let mut released_snapshot = snapshot();
+    released_snapshot.remove("chatContentHorizontalPadding");
+    let released = manager.create("Released appearance".into(), released_snapshot).unwrap();
     let visual: Value = serde_json::from_slice(&operit_plugin_theme::normalize_draft(b"{}").unwrap().canonical_bytes()).unwrap();
     let mut extended_values = BTreeMap::new();
     for field in EXTENDED_SNAPSHOT_FIELDS {

@@ -12,7 +12,7 @@ const sourceRoot = fileURLToPath(new URL("../src/", import.meta.url));
 /** Executes actual package TypeScript as isolated CommonJS modules, with explicit host boundaries supplied by each test. */
 export function modules(globals = {}, prepareModule = /** Preserves ordinary source modules before their test execution. */ source => source) {
   const cache = new Map();
-  const sandbox = vm.createContext({ console, setTimeout, clearTimeout, AbortController, ...globals });
+  const sandbox = vm.createContext({ console, setTimeout, clearTimeout, AbortController, getLang: () => "zh-CN", ...globals });
   /** Loads one exact relative source path without reading stale production dist artifacts. */
   function load(name, parent = resolve(sourceRoot, "entry.ts")) {
     const file = resolve(dirname(parent), name.replace(/\.js$/, "") + ".ts");
@@ -111,6 +111,12 @@ export class TestChat {
   sends = [];
   cancellations = [];
   processing = new Set();
+  idleTerminalCloses = [];
+  terminalCloseFailures = new Set();
+  async closeIdleTerminal(sessionId, sessionName) {
+    this.idleTerminalCloses.push({sessionId, sessionName});
+    if (this.terminalCloseFailures.has(sessionId)) throw new Error("busy or unsupported");
+  }
   automaticAdmission = true;
   automaticCancellation = false;
   createGate = null;
@@ -157,6 +163,12 @@ export class TestChat {
 export class TestRepository {
   records = new Map();
   writes = [];
+  limit = 8;
+  settings = { defaultWaitMs: 30000, allowNested: true, expandPanel: false };
+  async loadLimit() { return this.limit; }
+  async saveLimit(limit) { this.limit = limit; }
+  async loadSettings() { return copy(this.settings); }
+  async saveSettings(settings) { this.settings = copy(settings); }
   /** Reads explicitly seeded durable records. */
   async load() { return [...this.records.values()].map(copy); }
   /** Saves immutable snapshots exactly once per requested transition. */

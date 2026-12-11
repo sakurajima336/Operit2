@@ -5,6 +5,7 @@ use super::ApiPreferences::ApiPreferences;
 use super::OnboardingPreferences::OnboardingPreferences;
 use super::RemoteAnnouncementPreferences::RemoteAnnouncementPreferences;
 use super::SidebarDockPreferences::SidebarDockPreferences;
+use super::ProviderQuotaPreferences::ProviderQuotaPreferences;
 use operit_host_api::PluginStorage::{
     StoragePreferencesMergeCatalog, StoragePreferencesMergeDescriptor, StoragePreferencesMergeKey,
     StoragePreferencesMergePathSegment, StoragePreferencesMergeProjection,
@@ -155,6 +156,9 @@ pub(crate) fn schema() -> PreferenceMergeSchema {
             {
                 operit_store::PreferenceMerge::PreferenceMergeStore::values(operit_util::RuntimeStorageLayout::SIDEBAR_DOCK_PREFERENCES_PATH, false, |storage, _| SidebarDockPreferences::store(storage))
             },
+            {
+                operit_store::PreferenceMerge::PreferenceMergeStore::values(operit_util::RuntimeStorageLayout::PROVIDER_QUOTA_PREFERENCES_PATH, false, |storage, _| ProviderQuotaPreferences::store(storage))
+            },
             PreferenceMergeStore::values(
             operit_util::RuntimeStorageLayout::WORKSPACES_PREFERENCES_PATH, false,
             operit_store::repository::WorkspacePreferenceStore::WorkspacePreferenceStore::openStore),
@@ -288,6 +292,53 @@ mod tests {
         fn drop(&mut self) {
             assert_eq!(self.root.parent().unwrap(), std::env::temp_dir());
             std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    /// Keeps language persistent per device while accepting historical shared language writes.
+    #[test]
+    fn app_language_stays_local_across_space_replay() {
+        use super::super::UserPreferencesManager::UserPreferencesManager;
+        use operit_store::PreferenceMerge::applyOperations;
+
+        let devices = [Fixture::new(), Fixture::new()];
+        let key = stringPreferencesKey("app_language");
+        let path = RuntimeStorageLayout::APP_LANGUAGE_PREFERENCES_PATH;
+        assert!(!schema().stores.iter().any(|store| store.path == path));
+        for (device, language) in devices.iter().zip(["fr", "en"]) {
+            let manager = UserPreferencesManager::languageStore(device.host.clone());
+            manager.edit(|values| values.set(&key, language)).unwrap();
+            assert!(!device
+                .host
+                .exists(RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH)
+                .unwrap());
+
+            let incoming = [
+                historical(
+                    RuntimeStorageLayout::USER_PREFERENCES_PATH,
+                    "app_language",
+                    json!("zh"),
+                    5,
+                    false,
+                    10,
+                ),
+                historical(path, "app_language", json!("zh"), 0, false, 11),
+            ];
+            applyOperations(device.host.clone(), &schema(), &[], &incoming, |_, _| true)
+                .unwrap();
+            assert_eq!(
+                UserPreferencesManager::languageStore(device.host.clone())
+                    .data()
+                    .unwrap()
+                    .get(&key),
+                Some(&json!(language)),
+            );
+            assert!(operit_store::RuntimeFileSyncStore::RuntimeFileSyncStore::new(
+                device.host.clone(),
+                RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH,
+            )
+            .writeBytes(path, b"remote language")
+            .is_err());
         }
     }
 
@@ -674,7 +725,7 @@ mod tests {
         .unwrap();
         assert!(operations
             .iter()
-            .all(|operation| operation.payload["schemaVersion"] == 2));
+            .all(|operation| operation.payload["schemaVersion"] == 3));
         for _ in 0..2 {
             let outcomes = applyIndependentOperations(
                 target.host.clone(),
@@ -702,6 +753,26 @@ mod tests {
         }
     }
 
+    /// Old business originals cannot overwrite leased topology already imported by live projection.
+    #[test]
+    fn historical_topology_is_receipted_without_replay_or_file_correction() {
+        let fixture = Fixture::new();
+        let path = format!("{}/old-peer.preferences.json", RuntimeStorageLayout::RUNTIME_SPACE_TOPOLOGY_DIR_PATH);
+        let bytes = serde_json::to_vec(&json!({"__operit_preferences_schema_version":3,
+            "record":{"nodeId":"old-peer","peers":[],"links":[],"updatedAt":20}})).unwrap();
+        fixture.host.writeBytesAtomically(&path, &bytes).unwrap();
+        let operation = historical(&path, "record", json!({"nodeId":"old-peer","updatedAt":1}), 0, false, 1);
+        let journal = operit_store::SyncOperationStore::SyncOperationStore::new(
+            fixture.host.clone(), RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH);
+        journal.receiveOperations(std::slice::from_ref(&operation)).unwrap();
+        assert!(prepare(fixture.host.clone()).is_empty());
+        assert_eq!(journal.pendingOperationCount().unwrap(), 0);
+        assert!(operit_store::SyncOperationStore::SyncOperationKnowledge::containsSequence(
+            &journal.receipt().unwrap(), &operation.originDeviceId, operation.sequence));
+        assert_eq!(fixture.host.readBytes(&path).unwrap(), bytes);
+        assert!(schema().owner(&path).unwrap().is_none());
+    }
+
     /// Released Space journals omitted schemaVersion and stored record as encoded JSON.
     #[test]
     fn historical_space_records_stay_typed_after_replay_and_reopen() {
@@ -714,7 +785,6 @@ mod tests {
             RuntimeStorageLayout::RUNTIME_SPACE_MEMBERS_DIR_PATH,
             RuntimeStorageLayout::RUNTIME_SPACE_DEVICE_PROFILES_DIR_PATH,
             RuntimeStorageLayout::RUNTIME_SPACE_DEVICE_PRESENCE_DIR_PATH,
-            RuntimeStorageLayout::RUNTIME_SPACE_TOPOLOGY_DIR_PATH,
         ]
         .iter()
         .enumerate()
@@ -1091,7 +1161,7 @@ mod tests {
         let source = Fixture::new();
         let incoming = retired_extension_operations(&source);
         let target = Fixture::new();
-        let broken = &format!("{}/package-broken.json", operit_store::ExtensionStore::SPACE_EXTENSION_RECORDS);
+        let broken = &format!("{}/package-{}.json", operit_store::ExtensionStore::SPACE_EXTENSION_RECORDS, "a".repeat(64));
         target
             .host
             .writeBytesAtomically(broken, b"invalid record")
@@ -1191,7 +1261,12 @@ fn installTestHostSecrets() {
         }
     }
     static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| operit_store::setDefaultHostSecretStore(Arc::new(TestSecrets)));
+    INSTALL.call_once(|| {
+        operit_store::setDefaultHostSecretStore(Arc::new(TestSecrets));
+        operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+    });
 }
 
 #[cfg(test)]

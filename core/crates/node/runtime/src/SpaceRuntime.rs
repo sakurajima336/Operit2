@@ -69,6 +69,13 @@ impl SpaceRuntime {
                     };
                     return operit_tools::tools::packTool::ToolPkgRouteRuntime::dispatch(handler, &request.methodName, request.args).await;
                 }
+                if crate::generated_space_call_is_owned(&request.methodName) {
+                    let pending = {
+                        let mut holder = holder.lock().await;
+                        crate::generated_space_capture_call(holder.getCore(ChatRuntimeSlot::MAIN), request)
+                    };
+                    return pending.await;
+                }
                 let mut holder = holder.lock().await;
                 let core = holder.getCore(ChatRuntimeSlot::MAIN);
                 crate::generated_space_call_on_chat_core(core, request).await
@@ -217,12 +224,12 @@ impl operit_link::CoreLinkSharedClient for SpaceRuntime {
             return crate::generated_space_push_on_chat_core(self.chatRuntimeHolder.clone(), request);
         }
         let args = operit_tools::tools::packTool::ToolPkgRouteRuntime::decode(request.args)?;
-        operit_tools::tools::packTool::ToolPkgRouteRuntime::requireSpacePackage(&args.package_name).map_err(CoreLinkError::internal)?;
-        let input = args.input_index.ok_or_else(|| CoreLinkError::new("INVALID_ARGS", "Push input index is required"))?;
         let handler = {
             let mut holder = self.chatRuntimeHolder.lock().await;
             holder.getCore(ChatRuntimeSlot::MAIN).toolPkgRouteHost()
         };
+        operit_tools::tools::packTool::ToolPkgRouteRuntime::requireSpacePackage(&handler, &args.package_name).map_err(CoreLinkError::internal)?;
+        let input = args.input_index.ok_or_else(|| CoreLinkError::new("INVALID_ARGS", "Push input index is required"))?;
         let (sender, values) = operit_rslink_runtime::core_reverse_stream_channel::<serde_json::Value>();
         let (mut completion, result) = tokio::sync::oneshot::channel();
         let payload = serde_json::json!({ "op":"pushOpen", "bindingKey":args.binding_key, "methodName":args.method_name, "arguments":args.arguments, "inputIndex":input });

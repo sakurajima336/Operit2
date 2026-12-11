@@ -51,6 +51,11 @@ endfunction()
 
 # Flutter library and tool build rules.
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
+if(CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64")
+  set(OPERIT_WINDOWS_RUST_ARCH "aarch64")
+else()
+  set(OPERIT_WINDOWS_RUST_ARCH "x86_64")
+endif()
 find_program(OPERIT_CARGO_EXECUTABLE
   NAMES cargo cargo.exe
   HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{CARGO_HOME}/bin"
@@ -80,7 +85,7 @@ if(OPERIT_CARGO_EXECUTABLE)
   if(DEFINED ENV{RUSTUP_TOOLCHAIN} AND NOT "$ENV{RUSTUP_TOOLCHAIN}" STREQUAL "")
     list(APPEND FLUTTER_TOOL_ENVIRONMENT "RUSTUP_TOOLCHAIN=$ENV{RUSTUP_TOOLCHAIN}")
   else()
-    list(APPEND FLUTTER_TOOL_ENVIRONMENT "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc")
+    list(APPEND FLUTTER_TOOL_ENVIRONMENT "RUSTUP_TOOLCHAIN=stable-${OPERIT_WINDOWS_RUST_ARCH}-pc-windows-msvc")
   endif()
   if(DEFINED ENV{JAVA_HOME} AND NOT "$ENV{JAVA_HOME}" STREQUAL "")
     list(APPEND FLUTTER_TOOL_ENVIRONMENT "JAVA_HOME=$ENV{JAVA_HOME}")
@@ -101,15 +106,24 @@ include(flutter/generated_plugins.cmake)
 # Support files are copied into place next to the executable, so that it can
 # run in place. This is done instead of making a separate bundle (as on Linux)
 # so that building and running from within Visual Studio will work.
-set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+set(BUILD_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/runner")
 # Make the "install" step default, as it's required to run.
 set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT OR
+   CMAKE_INSTALL_PREFIX STREQUAL "$<TARGET_FILE_DIR:${BINARY_NAME}>")
   set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
 endif()
+# The install prefix cannot evaluate generator expressions. Resolve the default
+# runner directory at install time; explicit packaging prefixes stay exact.
+install(CODE "
+  if(\"\${CMAKE_INSTALL_PREFIX}\" STREQUAL \"${BUILD_BUNDLE_DIR}\")
+    set(CMAKE_INSTALL_PREFIX \"${BUILD_BUNDLE_DIR}/\${CMAKE_INSTALL_CONFIG_NAME}\")
+  endif()
+  " COMPONENT Runtime)
 
-set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
-set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
+# Keep destinations relative so release packaging can install into a fresh tree.
+set(INSTALL_BUNDLE_DATA_DIR "data")
+set(INSTALL_BUNDLE_LIB_DIR ".")
 
 # Install Bash after the bundle prefix is configured so its target expression is
 # evaluated in the destination, alongside the other application runtime files.
@@ -122,8 +136,12 @@ include(InstallRequiredSystemLibraries)
 install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
 
-install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "."
   COMPONENT Runtime)
+install(TARGETS operit2-cli operit-core RUNTIME DESTINATION "." COMPONENT Runtime)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/runner/desktop-cli-launcher/operit2-cli.runtime"
+  "${CMAKE_CURRENT_BINARY_DIR}/runner/desktop-cli-launcher/operit-core.runtime"
+  DESTINATION "." COMPONENT Runtime)
 
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
@@ -158,11 +176,16 @@ set(FLUTTER_ASSET_DIR_NAME "flutter_assets")
 install(CODE "
   if(NOT \"\${CMAKE_INSTALL_CONFIG_NAME}\" STREQUAL \"Debug\" AND
      NOT \"\${CMAKE_INSTALL_CONFIG_NAME}\" STREQUAL \"Profile\")
-    file(REMOVE_RECURSE \"${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}\")
+    file(REMOVE_RECURSE \"\${CMAKE_INSTALL_PREFIX}/${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}\")
   endif()
   " COMPONENT Runtime)
 install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
-  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)
+  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" CONFIGURATIONS Debug COMPONENT Runtime)
+# Flutter shares its asset output across build modes and leaves the debug kernel
+# behind. AOT bundles must not include those JIT-only files.
+install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
+  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" CONFIGURATIONS Profile Release COMPONENT Runtime
+  REGEX "/flutter_assets/(kernel_blob[.]bin|vm_snapshot_data|isolate_snapshot_data)$" EXCLUDE)
 
 # Install the AOT library on non-Debug builds only.
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

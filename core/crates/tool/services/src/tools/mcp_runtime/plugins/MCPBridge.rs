@@ -10,12 +10,22 @@ use serde_json::{json, Value};
 use url::Url;
 
 use operit_host_api::HostManager::HostManager;
+use crate::tools::mcp_runtime::MCPLocalServer::RemoteTransport;
 
 #[path = "MCPStreamableHttp.rs"]
 mod streamable_http;
 
 const REQUEST_TIMEOUT_MS: u64 = 180_000;
 const SPAWN_TIMEOUT_MS: u64 = 180_000;
+const REMOTE_RESULT_TIMEOUT_MS: u64 = 60_000;
+const REMOTE_CONNECT_TIMEOUT_SECONDS: u64 = 15;
+const LATEST_REMOTE_PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_REMOTE_PROTOCOL_VERSIONS: &[&str] = &[
+    LATEST_REMOTE_PROTOCOL_VERSION,
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 /// Size cap for one service's in-memory diagnostics log.
 const MAX_SERVICE_LOG_BYTES: usize = 256 * 1024;
 /// Newest bytes kept after one service log eviction pass.
@@ -62,16 +72,27 @@ impl StartupDeadline {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct MCPBridge;
+#[derive(Clone)]
+pub struct MCPBridge { state: Arc<Mutex<MCPBridgeState>> }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ServiceInfo {
     pub name: String,
     pub active: bool,
     pub ready: bool,
+    pub lastError: Option<String>,
     pub toolCount: usize,
     pub toolNames: Vec<String>,
+}
+
+impl ServiceInfo {
+    /// Projects current runtime state identically for CLI and Flutter catalog consumers.
+    pub fn runtimeState(&self) -> String {
+        if self.ready { "running".into() }
+        else if let Some(error) = &self.lastError { format!("error:{error}") }
+        else if self.active { "starting".into() }
+        else { "stopped".into() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +103,7 @@ struct RegisteredService {
     args: Vec<String>,
     cwd: Option<String>,
     endpoint: Option<String>,
-    connectionType: Option<String>,
+    remoteTransport: Option<RemoteTransport>,
     bearerToken: Option<String>,
     headers: BTreeMap<String, String>,
     description: String,
@@ -104,12 +125,29 @@ struct RemoteMcpSession {
     scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
     httpHost: Arc<dyn HttpHost>,
     endpoint: String,
-    connectionType: String,
+    transport: RemoteTransport,
     headers: BTreeMap<String, String>,
     sessionId: Option<String>,
-    protocolVersion: String,
+    protocolVersion: Option<String>,
     sseEndpoint: Option<String>,
     sseReader: Option<RemoteSseReader>,
+    pendingServerEvents: Option<Result<streamable_http::ResponseStream, String>>,
+}
+
+struct RemoteSseFrame {
+    name: String,
+    data: String,
+    id: Option<String>,
+}
+
+enum RemoteSseEvent {
+    Frame(RemoteSseFrame),
+    Closed(String),
+}
+
+enum RemoteSseResult {
+    Response(Value),
+    Closed(String),
 }
 
 /// Bridges the host's live byte callbacks to the incremental SSE parser.
@@ -119,22 +157,28 @@ struct RemoteSseReader {
     buffer: Vec<u8>,
     eventName: String,
     eventData: String,
+    eventId: Option<String>,
+    lastEventId: Option<String>,
     skipLf: bool,
-    frames: std::collections::VecDeque<(String, String)>,
+    frames: std::collections::VecDeque<RemoteSseFrame>,
 }
 
 impl RemoteSseReader {
+    /// Creates an event reader for an opened HTTP stream.
     fn new(stream: streamable_http::ResponseStream) -> Self {
         Self {
             stream,
             buffer: Vec::new(),
             eventName: String::new(),
             eventData: String::new(),
+            eventId: None,
+            lastEventId: None,
             skipLf: false,
             frames: std::collections::VecDeque::new(),
         }
     }
 
+    /// Parses complete SSE frames, including MCP priming frames with an ID and no data.
     fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
         let bytes = if self.skipLf && !bytes.is_empty() {
             self.skipLf = false;
@@ -172,8 +216,9 @@ impl RemoteSseReader {
             if line.is_empty() {
                 let data = std::mem::take(&mut self.eventData);
                 let name = std::mem::take(&mut self.eventName);
-                if !data.is_empty() {
-                    self.frames.push_back((name, data));
+                let id = self.eventId.take();
+                if !data.is_empty() || id.is_some() {
+                    self.frames.push_back(RemoteSseFrame { name, data, id });
                 }
             } else if let Some(data) = line.strip_prefix("data:") {
                 if !self.eventData.is_empty() {
@@ -183,24 +228,33 @@ impl RemoteSseReader {
                     .push_str(data.strip_prefix(' ').unwrap_or(data));
             } else if let Some(name) = line.strip_prefix("event:") {
                 self.eventName = name.strip_prefix(' ').unwrap_or(name).to_string();
+            } else if let Some(id) = line.strip_prefix("id:") {
+                let id = id.strip_prefix(' ').unwrap_or(id);
+                if !id.contains('\0') {
+                    self.eventId = Some(id.to_string());
+                }
             }
         }
         self.buffer.drain(..consumed);
         Ok(())
     }
 
-    async fn next(&mut self, deadline: &StartupDeadline) -> Result<(String, String), String> {
+    /// Returns the next frame or terminal transport event within the caller's deadline.
+    async fn next(&mut self, deadline: &StartupDeadline) -> Result<RemoteSseEvent, String> {
         loop {
             deadline.remainingMs()?;
             if let Some(frame) = self.frames.pop_front() {
-                return Ok(frame);
+                if let Some(id) = &frame.id {
+                    self.lastEventId = (!id.is_empty()).then(|| id.clone());
+                }
+                return Ok(RemoteSseEvent::Frame(frame));
             }
             match self.stream.next(deadline).await? {
                 streamable_http::ResponseEvent::Bytes(bytes) => self.push(&bytes)?,
                 streamable_http::ResponseEvent::Closed(result) => {
-                    return Err(result
+                    return Ok(RemoteSseEvent::Closed(result
                         .err()
-                        .unwrap_or_else(|| "Remote MCP SSE stream closed".into()))
+                        .unwrap_or_else(|| "Remote MCP SSE stream closed".into())));
                 }
                 streamable_http::ResponseEvent::Head(_) => {
                     return Err("Remote MCP SSE sent duplicate response headers".into())
@@ -266,6 +320,7 @@ impl ActiveServiceHandle {
 
 /// A cancelled/dropped startup must not leave an initializing service or process registered.
 struct StartupLease {
+    state: Arc<Mutex<MCPBridgeState>>,
     name: String,
     handle: Arc<ActiveServiceHandle>,
     committed: bool,
@@ -276,7 +331,7 @@ impl Drop for StartupLease {
             return;
         }
         self.handle.cancel();
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
         if state
             .active
             .get(&self.name)
@@ -295,12 +350,21 @@ struct MCPBridgeState {
     errors: BTreeMap<String, String>,
 }
 
-static STATE: OnceLock<Mutex<MCPBridgeState>> = OnceLock::new();
+type RuntimeBridges = Vec<(std::sync::Weak<dyn operit_host_api::RuntimeStorageHost>, Arc<Mutex<MCPBridgeState>>)>;
+static STATES: OnceLock<Mutex<RuntimeBridges>> = OnceLock::new();
 
 impl MCPBridge {
+    /// Shares protocol sessions only between callers with the same explicit storage owner.
     #[allow(non_snake_case)]
-    pub fn getInstance(_context: &HostManager) -> Self {
-        Self
+    pub fn getInstance(context: &HostManager) -> Self {
+        let owner = Arc::downgrade(context.runtimeStorageHost.as_ref().expect("MCP bridge requires runtime storage"));
+        let mut states = STATES.get_or_init(Default::default).lock().expect("MCP bridge registry poisoned");
+        if let Some((_, state)) = states.iter().find(|(key, _)| std::sync::Weak::ptr_eq(key, &owner)) {
+            return Self { state: state.clone() };
+        }
+        let state = Arc::new(Mutex::new(MCPBridgeState::default()));
+        states.push((owner, state.clone()));
+        Self { state }
     }
 
     /// Registers a local MCP service process with command, arguments, environment, and working directory.
@@ -317,7 +381,16 @@ impl MCPBridge {
         if name.trim().is_empty() || command.trim().is_empty() {
             return errorResponse("register", -32602, "Invalid local MCP service registration");
         }
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
+        state.errors.remove(&name);
+        if let Some(current) = state.services.get_mut(&name) {
+            if current.serviceType == "local" && current.command == command
+                && current.args == args && current.env == env && current.cwd == cwd
+            {
+                current.description = description.unwrap_or_else(|| format!("MCP Service: {name}"));
+                return successResponse("register", json!({ "name": name }));
+            }
+        }
         if let Some(previous) = state.active.remove(&name) {
             previous.cancel();
         }
@@ -331,7 +404,7 @@ impl MCPBridge {
                 args,
                 cwd,
                 endpoint: None,
-                connectionType: None,
+                remoteTransport: None,
                 bearerToken: None,
                 headers: BTreeMap::new(),
                 description: description.unwrap_or_else(|| format!("MCP Service: {name}")),
@@ -341,7 +414,7 @@ impl MCPBridge {
         successResponse("register", json!({ "name": name }))
     }
 
-    /// Registers a remote MCP service endpoint with optional authentication headers.
+    /// Registers remote configuration without cancelling an identical session or startup.
     #[allow(non_snake_case)]
     pub fn registerRemoteMcpService(
         &self,
@@ -359,7 +432,27 @@ impl MCPBridge {
                 "Invalid remote MCP service registration",
             );
         }
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let transport = match RemoteTransport::parse(connectionType.as_deref()) {
+            Ok(transport) => transport,
+            Err(error) => {
+                self.recordError(&name, error.clone());
+                return errorResponse("register", -32602, &error);
+            }
+        };
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
+        state.errors.remove(&name);
+        if let Some(current) = state.services.get_mut(&name) {
+            if current.serviceType == "remote"
+                && current.endpoint.as_ref() == Some(&endpoint)
+                && current.remoteTransport == Some(transport)
+                && current.bearerToken == bearerToken
+                && current.headers == headers
+            {
+                current.description =
+                    description.unwrap_or_else(|| format!("Remote MCP Service: {name}"));
+                return successResponse("register", json!({ "name": name }));
+            }
+        }
         if let Some(previous) = state.active.remove(&name) {
             previous.cancel();
         }
@@ -373,7 +466,7 @@ impl MCPBridge {
                 args: Vec::new(),
                 cwd: None,
                 endpoint: Some(endpoint),
-                connectionType,
+                remoteTransport: Some(transport),
                 bearerToken,
                 headers,
                 description: description.unwrap_or_else(|| format!("Remote MCP Service: {name}")),
@@ -386,7 +479,7 @@ impl MCPBridge {
     /// Unregisters an MCP service and stops its active process or session.
     #[allow(non_snake_case)]
     pub fn unregisterMcpService(&self, name: &str) -> Value {
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
         state.services.remove(name);
         if let Some(active) = state.active.remove(name) {
             active.cancel();
@@ -399,7 +492,7 @@ impl MCPBridge {
     /// Lists registered MCP services with active state and discovered tools.
     #[allow(non_snake_case)]
     pub fn listMcpServices(&self, serviceName: Option<&str>) -> Value {
-        let state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let state = self.state.lock().expect("mcp bridge mutex poisoned");
         let mut services = Vec::new();
         for (name, registered) in &state.services {
             if serviceName.map(|target| target != name).unwrap_or(false) {
@@ -427,26 +520,28 @@ impl MCPBridge {
     /// Returns compact runtime information for one MCP service.
     #[allow(non_snake_case)]
     pub fn getServiceInfo(&self, serviceName: &str) -> Option<ServiceInfo> {
-        let state = bridgeState().lock().expect("mcp bridge mutex poisoned");
-        let registered = state.services.get(serviceName)?;
+        let state = self.state.lock().expect("mcp bridge mutex poisoned");
+        if !state.services.contains_key(serviceName) && !state.errors.contains_key(serviceName) { return None; }
         let active = state.active.get(serviceName);
-        let tools = active
-            .map(|service| service.snapshot().tools)
-            .or_else(|| state.cachedTools.get(serviceName).cloned())
-            .unwrap_or_default();
+        let snapshot = active.map(|service| service.snapshot()).unwrap_or_default();
+        let tools = &snapshot.tools;
         let toolNames = tools
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
             .collect::<Vec<_>>();
         Some(ServiceInfo {
-            name: registered.name.clone(),
+            name: serviceName.into(),
             active: active.is_some(),
-            ready: active
-                .map(|service| service.snapshot().ready)
-                .unwrap_or(false),
+            ready: snapshot.ready,
+            lastError: state.errors.get(serviceName).cloned(),
             toolCount: toolNames.len(),
             toolNames,
         })
+    }
+
+    /// Stores the current operation failure without discarding a working session.
+    pub fn recordError(&self, serviceName: &str, error: String) {
+        self.state.lock().expect("mcp bridge mutex poisoned").errors.insert(serviceName.into(), error);
     }
 
     /// Starts a registered MCP service and initializes its tool list.
@@ -458,7 +553,7 @@ impl MCPBridge {
         timeoutMs: Option<u64>,
     ) -> Value {
         let registered = {
-            let state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+            let state = self.state.lock().expect("mcp bridge mutex poisoned");
             match state.services.get(name).cloned() {
                 Some(service) => service,
                 None => return errorResponse("spawn", -32602, "Service is not registered"),
@@ -488,7 +583,7 @@ impl MCPBridge {
             }
         };
         {
-            let state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+            let state = self.state.lock().expect("mcp bridge mutex poisoned");
             if !state
                 .services
                 .get(name)
@@ -523,7 +618,7 @@ impl MCPBridge {
         let active = match startResult {
             Ok(active) => active,
             Err(message) => {
-                bridgeState()
+                self.state
                     .lock()
                     .expect("mcp bridge mutex poisoned")
                     .errors
@@ -533,7 +628,7 @@ impl MCPBridge {
         };
         let handle = Arc::new(ActiveServiceHandle::new(active));
         {
-            let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+            let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
             if !state
                 .services
                 .get(name)
@@ -546,6 +641,7 @@ impl MCPBridge {
             }
         }
         let mut lease = StartupLease {
+            state: self.state.clone(),
             name: name.into(),
             handle: handle.clone(),
             committed: false,
@@ -565,7 +661,7 @@ impl MCPBridge {
             }
         };
         handle.publish(&active);
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
         if !state
             .active
             .get(name)
@@ -594,7 +690,7 @@ impl MCPBridge {
     /// Stops an active MCP service without removing its registration.
     #[allow(non_snake_case)]
     pub fn unspawnMcpService(&self, name: &str) -> Value {
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
         if let Some(service) = state.services.get_mut(name) {
             service.startupGate = Arc::new(tokio::sync::Mutex::new(()));
         }
@@ -607,7 +703,7 @@ impl MCPBridge {
     /// Stores a tool list for a service when it is not currently active.
     #[allow(non_snake_case)]
     pub fn cacheTools(&self, serviceName: String, tools: Vec<Value>) -> Value {
-        bridgeState()
+        self.state
             .lock()
             .expect("mcp bridge mutex poisoned")
             .cachedTools
@@ -618,7 +714,7 @@ impl MCPBridge {
     /// Lists tools from an active service or its cached tool metadata.
     #[allow(non_snake_case)]
     pub fn listTools(&self, serviceName: &str) -> Value {
-        let state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let state = self.state.lock().expect("mcp bridge mutex poisoned");
         let tools = state
             .active
             .get(serviceName)
@@ -632,7 +728,7 @@ impl MCPBridge {
     #[allow(non_snake_case)]
     pub async fn callTool(&self, serviceName: &str, method: &str, params: Value) -> Value {
         let handle = {
-            bridgeState()
+            self.state
                 .lock()
                 .expect("mcp bridge mutex poisoned")
                 .active
@@ -658,21 +754,24 @@ impl MCPBridge {
             biased;
             _ = cancelled.changed() => Err("MCP service stopped".into()),
             result = async {
-                if active.remote.is_some() { callRemoteMcpTool(&mut active, method, params, REQUEST_TIMEOUT_MS).await }
+                if active.remote.is_some() { callRemoteMcpTool(&mut active, method, params, REMOTE_RESULT_TIMEOUT_MS).await }
                 else { callMcpTool(&mut active, method, params, REQUEST_TIMEOUT_MS).await }
             } => result,
         };
         handle.publish(&active);
         match result {
             Ok(result) => successResponse("toolcall", result),
-            Err(message) => errorResponse("toolcall", -32603, &message),
+            Err(message) => {
+                if !active.ready { self.recordError(serviceName, message.clone()); }
+                errorResponse("toolcall", -32603, &message)
+            }
         }
     }
 
     /// Returns logs or the latest startup error for an MCP service.
     #[allow(non_snake_case)]
     pub fn getServiceLogs(&self, serviceName: &str) -> Value {
-        let state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let state = self.state.lock().expect("mcp bridge mutex poisoned");
         let logs = state
             .active
             .get(serviceName)
@@ -685,7 +784,7 @@ impl MCPBridge {
     /// Stops all active MCP services and clears bridge registrations and cached tools.
     #[allow(non_snake_case)]
     pub fn resetBridge(&self) -> Value {
-        let mut state = bridgeState().lock().expect("mcp bridge mutex poisoned");
+        let mut state = self.state.lock().expect("mcp bridge mutex poisoned");
         for (_, active) in std::mem::take(&mut state.active) {
             active.cancel();
         }
@@ -694,11 +793,6 @@ impl MCPBridge {
         state.errors.clear();
         successResponse("reset", json!({ "status": "reset" }))
     }
-}
-
-#[allow(non_snake_case)]
-fn bridgeState() -> &'static Mutex<MCPBridgeState> {
-    STATE.get_or_init(|| Mutex::new(MCPBridgeState::default()))
 }
 
 #[allow(non_snake_case)]
@@ -781,38 +875,41 @@ fn createRemoteServiceSession(
     service: &RegisteredService,
     deadline: &StartupDeadline,
 ) -> Result<ActiveService, String> {
-    let connectionType = service.connectionType.as_deref().unwrap_or("httpStream");
+    let transport = service.remoteTransport.ok_or("Remote MCP transport is missing")?;
     let endpoint = service
         .endpoint
         .clone()
         .ok_or_else(|| "Remote MCP service endpoint is empty".to_string())?;
-    let mut headers = service.headers.clone();
+    let mut headers = BTreeMap::new();
     if let Some(token) = &service.bearerToken {
-        headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+        headers.insert("authorization".to_string(), format!("Bearer {token}"));
     }
-    let mut active = ActiveService {
+    for (name, value) in &service.headers {
+        headers.insert(name.to_ascii_lowercase(), value.clone());
+    }
+    Ok(ActiveService {
         scheduler: deadline.scheduler.clone(),
         process: None,
         remote: Some(RemoteMcpSession {
             scheduler: deadline.scheduler.clone(),
             httpHost,
             endpoint,
-            connectionType: connectionType.to_string(),
+            transport,
             headers,
             sessionId: None,
-            protocolVersion: "2024-11-05".to_string(),
+            protocolVersion: None,
             sseEndpoint: None,
             sseReader: None,
+            pendingServerEvents: None,
         }),
         requestId: 0,
         tools: Vec::new(),
         ready: false,
         logs: String::new(),
-    };
-
-    Ok(active)
+    })
 }
 
+/// Opens the legacy SSE channel and validates its advertised POST endpoint.
 #[allow(non_snake_case)]
 async fn connectRemoteSse(session: &mut RemoteMcpSession, timeoutMs: u64) -> Result<(), String> {
     let deadline = StartupDeadline::new(session.scheduler.clone(), timeoutMs)?;
@@ -836,10 +933,13 @@ async fn connectRemoteSse(session: &mut RemoteMcpSession, timeoutMs: u64) -> Res
     }
     let mut reader = RemoteSseReader::new(stream);
     loop {
-        let (eventName, data) = reader.next(&deadline).await?;
-        if eventName == "endpoint" {
+        let frame = match reader.next(&deadline).await? {
+            RemoteSseEvent::Frame(frame) => frame,
+            RemoteSseEvent::Closed(error) => return Err(error),
+        };
+        if frame.name == "endpoint" {
             let base = Url::parse(&session.endpoint).map_err(|error| error.to_string())?;
-            let endpoint = base.join(data.trim()).map_err(|error| error.to_string())?;
+            let endpoint = base.join(frame.data.trim()).map_err(|error| error.to_string())?;
             if endpoint.origin() != base.origin() {
                 return Err(format!(
                     "Endpoint origin does not match connection origin: {}",
@@ -862,7 +962,7 @@ async fn initializeRemoteService(
     if active
         .remote
         .as_ref()
-        .is_some_and(|session| session.connectionType.eq_ignore_ascii_case("sse"))
+        .is_some_and(|session| session.transport == RemoteTransport::Sse)
     {
         connectRemoteSse(active.remote.as_mut().unwrap(), deadline.remainingMs()?).await?;
     }
@@ -877,7 +977,7 @@ async fn initializeRemoteService(
             "id": initializeId,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": LATEST_REMOTE_PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": { "name": "operit2", "version": "1.0.0" }
             }
@@ -885,31 +985,25 @@ async fn initializeRemoteService(
         Some(initializeId),
         deadline.remainingMs()?,
     )
-    .await?
+    .await.map_err(|error| format!("MCP initialize: {error}"))?
     .ok_or_else(|| "Remote MCP initialize returned an empty response".to_string())?;
     if initializeResponse.get("error").is_some() {
         return Err(format!("MCP initialize failed: {initializeResponse}"));
     }
 
-    if let Some(version) = initializeResponse
+    let version = initializeResponse
         .get("result")
         .and_then(|result| result.get("protocolVersion"))
         .and_then(Value::as_str)
-    {
-        if !version.trim().is_empty() {
-            active
-                .remote
-                .as_mut()
-                .expect("remote session attached")
-                .protocolVersion = version.to_string();
-        }
+        .ok_or("Remote MCP initialize response is missing protocolVersion")?;
+    if !SUPPORTED_REMOTE_PROTOCOL_VERSIONS.contains(&version) {
+        return Err(format!("Unsupported remote MCP protocol version: {version}"));
     }
+    let session = active.remote.as_mut().expect("remote session attached");
+    session.protocolVersion = Some(version.to_string());
 
     let _ = sendRemoteJsonRpc(
-        active
-            .remote
-            .as_mut()
-            .ok_or_else(|| "Remote MCP session is not attached".to_string())?,
+        session,
         json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -918,11 +1012,7 @@ async fn initializeRemoteService(
         None,
         deadline.remainingMs()?,
     )
-    .await?;
-
-    if active.remote.as_ref().is_some_and(|session| session.connectionType.eq_ignore_ascii_case("httpStream")) {
-        streamable_http::connectServerEvents(active.remote.as_mut().unwrap(), deadline).await?;
-    }
+    .await.map_err(|error| format!("MCP notifications/initialized: {error}"))?;
 
     let mut cursor = None;
     let mut seen_cursors = BTreeSet::new();
@@ -932,7 +1022,7 @@ async fn initializeRemoteService(
         let params = match &cursor { Some(cursor) => json!({"cursor": cursor}), None => json!({}) };
         let response = sendRemoteJsonRpc(active.remote.as_mut().unwrap(),
             json!({"jsonrpc": "2.0", "id": list_id, "method": "tools/list", "params": params}),
-            Some(list_id), deadline.remainingMs()?).await?
+            Some(list_id), deadline.remainingMs()?).await.map_err(|error| format!("MCP tools/list: {error}"))?
             .ok_or("Remote MCP tools/list returned an empty response")?;
         let (tools, next) = decodeToolPage(&response)?;
         active.tools.extend(tools);
@@ -1101,7 +1191,11 @@ async fn callRemoteMcpTool(
         Some(id),
         timeoutMs,
     )
-    .await?
+    .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => { active.ready = false; return Err(error); }
+    }
     .ok_or_else(|| format!("Remote MCP tools/call returned an empty response for {method}"))?;
     if let Some(error) = response.get("error") {
         return Err(format!("{error}"));
@@ -1117,6 +1211,7 @@ async fn callRemoteMcpTool(
     Ok(result)
 }
 
+/// Sends JSON-RPC over the configured remote transport.
 #[allow(non_snake_case)]
 async fn sendRemoteJsonRpc(
     session: &mut RemoteMcpSession,
@@ -1124,7 +1219,7 @@ async fn sendRemoteJsonRpc(
     expectedId: Option<u64>,
     _timeoutMs: u64,
 ) -> Result<Option<Value>, String> {
-    if session.connectionType.eq_ignore_ascii_case("sse") {
+    if session.transport == RemoteTransport::Sse {
         return sendRemoteSseJsonRpc(session, payload, expectedId, _timeoutMs).await;
     }
     streamable_http::sendJsonRpc(session, payload, expectedId, _timeoutMs).await
@@ -1147,66 +1242,71 @@ async fn sendRemoteSseJsonRpc(
     let Some(expectedId) = expectedId else {
         return Ok(None);
     };
-    readRemoteSseResponse(session, expectedId, &deadline).await.map(Some)
+    let reader = session.sseReader.as_mut().ok_or("Remote MCP SSE reader is not attached")?;
+    match readRemoteSseResponse(reader, expectedId, &deadline).await? {
+        RemoteSseResult::Response(response) => Ok(Some(response)),
+        RemoteSseResult::Closed(error) => Err(error),
+    }
 }
 
-/// Matches a delayed result on the existing event channel without replaying the request.
+/// Matches a response and reports a disconnected event stream separately from malformed data.
 #[allow(non_snake_case)]
 async fn readRemoteSseResponse(
-    session: &mut RemoteMcpSession,
+    reader: &mut RemoteSseReader,
     expectedId: u64,
     deadline: &StartupDeadline,
-) -> Result<Value, String> {
-    let reader = session
-        .sseReader
-        .as_mut()
-        .ok_or("Remote MCP SSE reader is not attached")?;
+) -> Result<RemoteSseResult, String> {
     loop {
-        let (event, data) = reader.next(deadline).await?;
-        if !event.is_empty() && event != "message" {
+        let frame = match reader.next(deadline).await? {
+            RemoteSseEvent::Frame(frame) => frame,
+            RemoteSseEvent::Closed(error) => return Ok(RemoteSseResult::Closed(error)),
+        };
+        if (!frame.name.is_empty() && frame.name != "message")
+            || frame.data.is_empty() || frame.data.trim() == "[DONE]"
+        {
             continue;
         }
-        if data.trim() == "[DONE]" {
-            continue;
-        }
-        let parsed: Value = serde_json::from_str(&data).map_err(|error| error.to_string())?;
+        let parsed: Value = serde_json::from_str(&frame.data)
+            .map_err(|error| format!("Invalid remote MCP SSE response: {error}"))?;
         if parsed.get("id").and_then(Value::as_u64) == Some(expectedId)
             && (parsed.get("result").is_some() || parsed.get("error").is_some())
         {
-            return Ok(parsed);
+            return Ok(RemoteSseResult::Response(parsed));
         }
     }
 }
 
+/// Builds one case-insensitive set of protocol and configured HTTP headers.
 #[allow(non_snake_case)]
 fn buildRemoteHeaders(
     session: &RemoteMcpSession,
     jsonBody: bool,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut headers = Vec::new();
+    let mut headers = BTreeMap::new();
     if jsonBody {
-        headers.push(("Content-Type".to_string(), "application/json".to_string()));
-        headers.push((
-            "Accept".to_string(),
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert(
+            "accept".to_string(),
             "application/json, text/event-stream".to_string(),
-        ));
+        );
     } else {
-        headers.push(("Accept".to_string(), "text/event-stream".to_string()));
+        headers.insert("accept".to_string(), "text/event-stream".to_string());
     }
-    headers.push((
-        "mcp-protocol-version".to_string(),
-        session.protocolVersion.clone(),
-    ));
+    if session.transport == RemoteTransport::StreamableHttp {
+        if let Some(version) = &session.protocolVersion {
+            headers.insert("mcp-protocol-version".to_string(), version.clone());
+        }
+    }
     if let Some(sessionId) = &session.sessionId {
-        headers.push(("mcp-session-id".to_string(), sessionId.to_string()));
+        headers.insert("mcp-session-id".to_string(), sessionId.to_string());
     }
     for (name, value) in &session.headers {
         if name.trim().is_empty() {
             return Err("Invalid MCP remote header: empty name".to_string());
         }
-        headers.push((name.clone(), value.clone()));
+        headers.insert(name.clone(), value.clone());
     }
-    Ok(headers)
+    Ok(headers.into_iter().collect())
 }
 
 #[allow(non_snake_case)]
@@ -1236,13 +1336,14 @@ fn remoteHttpRequest(
 ) -> HttpRequestData {
     let timeoutSeconds = timeoutMs.div_ceil(1000).max(1);
     HttpRequestData {
+        tlsProfile: None,
         url: endpoint.to_string(),
         method: method.to_string(),
         headers,
         body,
         formFields: Vec::new(),
         fileParts: Vec::new(),
-        connectTimeoutSeconds: timeoutSeconds,
+        connectTimeoutSeconds: timeoutSeconds.min(REMOTE_CONNECT_TIMEOUT_SECONDS),
         readTimeoutSeconds: timeoutSeconds,
         followRedirects: true,
         ignoreSsl: false,
@@ -1296,7 +1397,6 @@ async fn readJsonResponse(
     timeoutMs: u64,
 ) -> Result<Value, String> {
     let deadline = StartupDeadline::new(active.scheduler.clone(), timeoutMs)?;
-    let mut seenIds = BTreeSet::new();
     loop {
         let remaining = deadline.remainingMs();
         if remaining.is_err() {
@@ -1349,7 +1449,6 @@ async fn readJsonResponse(
         let Some(id) = parsed.get("id").and_then(Value::as_u64) else {
             continue;
         };
-        seenIds.insert(id);
         if id == targetId {
             let stderr = active
                 .process
@@ -1388,6 +1487,14 @@ fn errorResponse(id: &str, code: i64, message: &str) -> Value {
 
 #[cfg(test)]
 mod startup_tests {
+    /// Creates an explicit owner without opening a database or starting a process.
+    pub(super) fn testOwnerContext() -> operit_host_api::HostManager::HostManager {
+        let root = std::env::temp_dir().join(format!("operit-mcp-bridge-{}", uuid::Uuid::new_v4()));
+        operit_host_api::HostManager::HostManager::new().withRuntimeStorageHost(std::sync::Arc::new(
+            operit_host_native_storage::NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces")),
+        ))
+    }
+
     use super::*;
     use crate::tools::mcp_runtime::plugins::MCPBridgeClient::MCPBridgeClient;
     use operit_host_api::{HostError, HostResult};
@@ -1491,9 +1598,6 @@ mod startup_tests {
         ) -> HostResult<()> {
             unreachable!()
         }
-        fn waitForHostRuntimeTaskTurn(&self) -> operit_host_api::HostRuntimeTurnFuture {
-            unreachable!()
-        }
         fn waitForHostRuntimeDelay(&self, _: u64) -> operit_host_api::HostRuntimeTurnFuture {
             unreachable!()
         }
@@ -1538,7 +1642,7 @@ mod startup_tests {
 
     #[tokio::test]
     async fn spawnWithoutSchedulerFailsBeforeLaunchingAProcess() {
-        let context = HostManager::default();
+        let context = testOwnerContext();
         let bridge = MCPBridge::getInstance(&context);
         let name = format!("test-no-clock-{}", uuid::Uuid::new_v4());
         bridge.registerMcpService(
@@ -1653,7 +1757,7 @@ mod startup_tests {
             running: true,
         });
         active.ready = true;
-        let context = HostManager::default().withHostRuntimeTaskSchedulerHost(testScheduler());
+        let context = testOwnerContext().withHostRuntimeTaskSchedulerHost(testScheduler());
         let bridge = MCPBridge::getInstance(&context);
         let name = format!("test-no-replay-{}", uuid::Uuid::new_v4());
         bridge.registerMcpService(
@@ -1664,7 +1768,7 @@ mod startup_tests {
             BTreeMap::new(),
             None,
         );
-        bridgeState()
+        bridge.state
             .lock()
             .unwrap()
             .active
@@ -1742,7 +1846,7 @@ mod startup_tests {
             args: Vec::new(),
             cwd: None,
             endpoint: None,
-            connectionType: None,
+            remoteTransport: None,
             bearerToken: None,
             headers: BTreeMap::new(),
             description: String::new(),

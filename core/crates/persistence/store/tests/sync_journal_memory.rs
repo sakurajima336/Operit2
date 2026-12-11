@@ -50,6 +50,10 @@ static ALLOCATOR: MeasuredAllocator = MeasuredAllocator;
 // This binary intentionally has one test, so measurements do not include other tests.
 #[test]
 fn small_pages_and_metadata_queries_do_not_materialize_or_pin_business_history() {
+    operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(Arc::new(
+        operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+    ));
+    token_counter_sync_does_not_retain_growing_replay_history();
     production_sync_memory_budget();
     let root = std::env::temp_dir().join(format!("operit-journal-memory-{}", uuid::Uuid::new_v4()));
     let runtime = root.join("runtime");
@@ -148,6 +152,63 @@ fn small_pages_and_metadata_queries_do_not_materialize_or_pin_business_history()
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Repeated real counter commits and bidirectional replication must release their replay worksets.
+fn token_counter_sync_does_not_retain_growing_replay_history() {
+    use operit_store::PreferenceMerge::{applyOperations, PreferenceMergeSchema, PreferenceMergeStore};
+    use operit_store::PreferencesDataStore::{stringPreferencesKey, PreferencesDataStore};
+
+    let root = std::env::temp_dir().join(format!("operit-counter-memory-{}", uuid::Uuid::new_v4()));
+    let hosts = ["phone", "server"].map(|node| Arc::new(NativeRuntimeStorageHost::new(
+        root.join(node).join("runtime"), root.join(node).join("workspaces"))));
+    let path = "runtime/config/preferences/api_settings.json";
+    let schema = PreferenceMergeSchema { stores: vec![PreferenceMergeStore::values(path, false,
+        |host, path| PreferencesDataStore::newWithStorage(host, path).withSchema(1, |_, _| Ok(())))] };
+    let stores = hosts.each_ref().map(|host| (schema.stores[0].open)(host.clone(), path));
+    let journals = hosts.each_ref().map(|host| SyncOperationStore::new(host.clone(), "runtime/sync"));
+    let keys = ["token_input_test", "token_cached_input_test", "token_output_test"].map(stringPreferencesKey);
+    let mut samples = Vec::new();
+    let mut completed = 0;
+    for target in [64, 256, 512] {
+        for round in completed..target {
+            for store in &stores {
+                store.try_edit_result(|values| {
+                    for key in &keys { values.incrementInteger(key, 1)?; }
+                    Ok::<_, operit_store::PreferencesDataStore::PreferencesDataStoreError>(())
+                }).unwrap();
+            }
+            if (round + 1) % 8 != 0 { continue; }
+            for (source, destination) in [(0, 1), (1, 0)] {
+                loop {
+                    let operations = journals[source].operationsSinceWithBudget(
+                        &journals[destination].receipt().unwrap(), &["preferences".into()],
+                        32, 64 * 1024, |_| true).unwrap();
+                    if operations.is_empty() { break; }
+                    // Duplicate transport delivery must neither increase counts nor retain another workset.
+                    for _ in 0..2 {
+                        applyOperations(hosts[destination].clone(), &schema, &[], &operations, |_, _| true).unwrap();
+                    }
+                }
+            }
+        }
+        completed = target;
+        for (store, journal) in stores.iter().zip(&journals) {
+            let values = store.data().unwrap();
+            for key in &keys { assert_eq!(values.get(key), Some(&serde_json::json!(target * 2))); }
+            assert_eq!(journal.pendingOperationCount().unwrap(), 0);
+        }
+        let live = LIVE.load(Ordering::SeqCst);
+        println!("SYNC_MEMORY counter_rounds={target} live_bytes={live}");
+        samples.push(live);
+    }
+    let growth = samples[2].saturating_sub(samples[0]);
+    assert!(growth < 128 * 1024,
+        "settled counter sync retained {growth} bytes of growing history: {samples:?}");
+    drop(stores);
+    drop(journals);
+    drop(hosts);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn measured<T>(label: &str, action: impl FnOnce() -> T) -> (T, usize) {
     let baseline = LIVE.load(Ordering::SeqCst);
     PEAK.store(baseline, Ordering::SeqCst);
@@ -180,14 +241,14 @@ fn production_sync_memory_budget() {
         journal.appendOperations(&[op]).unwrap();
     }
     let registry = new_registry(journal.clone());
-    let (page, export_peak) = measured("registry_export_32MiB", || registry.export(&SyncReceipt::default(), &[], 512).unwrap().0);
+    let (page, export_peak) = measured("registry_export_32MiB", || registry.export(&SyncReceipt::default(), &[], 512, None, Ok).unwrap().0);
     println!("SYNC_MEMORY registry_export returned_records={}", page.len());
     drop(page);
     drop(registry);
 
     let files = RuntimeFileSyncStore::new(host.clone(), "runtime/sync");
     let ((wire, expected), encode_peak) = measured("initialization_export_from_snapshot", || {
-        let original = Initialization::from_snapshot(&snapshot("runtime/config/preferences/memory.preferences.json", mib * 1024 * 1024)).operation("preferences", false).unwrap();
+        let original = Initialization::from_snapshot(snapshot("runtime/config/preferences/memory.preferences.json", mib * 1024 * 1024)).operation("preferences", false).unwrap();
         let expected = operit_store::Transaction::digest(&original).unwrap();
         (files.prepareTransactionForTransport(original).unwrap(), expected)
     });
@@ -207,7 +268,7 @@ fn production_sync_memory_budget() {
     }).unwrap();
     let dataset = |store| operit_store::Transaction::SqlDataset { store, owner: Owner { backend: Backend::Sql,
         path: operit_util::RuntimeStorageLayout::SQLITE_DATABASE_PATH.into(), format: 1, layout: 1 }, node: "probe".into(), tables: &["probe"],
-        revisions: "SELECT CAST(id AS TEXT),0,'probe',id FROM probe", cleanup: "", restore_schema: None };
+        revisions: "SELECT CAST(id AS TEXT),0,'probe',id FROM probe", cleanup: "", migrations: &[], restore_schema: None };
     println!("SYNC_MEMORY sql_fixture_mib={sql_mib}");
     let ((wire, source_digest), snapshot_peak) = measured("sql_initialization_export_from_database", || {
         let source_data = dataset(&source).snapshot().unwrap();
@@ -237,8 +298,11 @@ fn production_sync_memory_budget() {
     for owner in 0..16 {
         let path = format!("runtime/config/preferences/probe-{owner}.json");
         let source = path.clone();
+        let manifest_source = path.clone();
         registry.register(Participant { path, prepare: Box::new(||Ok(())), validate:None, apply:Box::new(|_,_|Ok(BTreeMap::new())), project:None,
-            snapshot:Some(Box::new(move || Ok(snapshot(&source, 2 * 1024 * 1024)))), definition:None, coverage:Box::new(||Ok(BTreeSet::new())), content_digest:Snapshot::content_digest, repair:None }).unwrap();
+            snapshot:Some(Box::new(move || Ok(snapshot(&source, 2 * 1024 * 1024)))),
+            manifest:Some(Box::new(move || snapshot(&manifest_source, 2 * 1024 * 1024).manifest())),
+            definition:None, coverage:Box::new(||Ok(BTreeSet::new())), content_summary:Snapshot::content_summary, repair:None }).unwrap();
     }
     let ((manifests, _, errors), manifest_peak) = measured("sixteen_2MiB_manifests", || registry.manifests().unwrap());
     assert_eq!(manifests.len(), 16); assert!(errors.is_empty());
@@ -253,7 +317,7 @@ fn production_sync_memory_budget() {
     if !observe {
         for (stage, peak) in [("source initialization", encode_peak), ("hydrate", decode_peak),
             ("SQL export", snapshot_peak), ("SQL receive", apply_peak), ("SQL verify", verify_peak)] {
-            assert!(peak <= 128 * 1024 * 1024, "{stage}: preferences={mib} MiB SQL={sql_mib} MiB exceeded the fixed 128 MiB sync budget: {peak} bytes");
+            assert!(peak <= 64 * 1024 * 1024, "{stage}: preferences={mib} MiB SQL={sql_mib} MiB exceeded the fixed 64 MiB sync budget: {peak} bytes");
         }
     }
 }

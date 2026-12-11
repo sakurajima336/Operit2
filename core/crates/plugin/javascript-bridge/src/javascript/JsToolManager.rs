@@ -153,31 +153,13 @@ impl JsToolManager {
             );
         }
 
-        for key in [
-            "__operit_package_caller_name",
-            "__operit_package_chat_id",
-            "__operit_package_caller_participant_id",
-            "__operit_package_caller_owner",
-        ] {
-            let value = runtimeParams
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            match value {
-                Some(value) => {
-                    runtimeParams.insert(key.to_string(), Value::String(value));
-                }
-                None => {
-                    runtimeParams.remove(key);
-                }
-            }
-        }
-
         runtimeParams.insert(
             "__operit_package_name".to_string(),
             Value::String(packageName.to_string()),
+        );
+        runtimeParams.insert(
+            "__operit_package_api_version".to_string(),
+            Value::String(selection.api_version.clone()),
         );
         runtimeParams.insert(
             "__operit_toolpkg_runtime_kind".to_string(),
@@ -219,6 +201,7 @@ impl JsToolManager {
         Ok(runtimeParams)
     }
 
+    /// Validates declared parameters before adding private runtime arguments.
     #[allow(non_snake_case)]
     fn convertToolParameters(
         &self,
@@ -253,21 +236,17 @@ impl JsToolManager {
                 .find(|item| item.name == *parameterName)
             {
                 Some(parameter) => parameter.parameter_type.as_str(),
-                None if matches!(
-                    parameterName.as_str(),
-                    "__operit_package_caller_name"
-                        | "__operit_package_chat_id"
-                        | "__operit_package_caller_participant_id"
-                        | "__operit_package_caller_owner"
-                ) =>
-                {
-                    "string"
-                }
                 None => {
+                    let allowed = definition.parameters.iter().map(|parameter| parameter.name.as_str())
+                        .collect::<Vec<_>>();
+                    let hint = if parameterName == "timeout_ms" {
+                        " timeout_ms controls the package_proxy wait budget; pass it at the top level of package_proxy and remove it from params."
+                    } else { "" };
                     return Err(ToolParameterConversionException {
                         message: format!(
-                            "Unknown tool parameter: {}:{parameterName}",
-                            request.tool_name
+                            "Unknown tool parameter: {}:{parameterName}. Allowed parameters: {}.{hint}",
+                            request.tool_name,
+                            if allowed.is_empty() { "(none)".to_string() } else { allowed.join(", ") }
                         ),
                     })
                 }
@@ -387,6 +366,14 @@ impl JsToolManager {
         &self,
         request: &JsPackageToolCallRequest,
     ) -> JsPackageToolCallResult {
+        self.executeScriptWithOutput(request, None).await
+    }
+
+    /// Keeps the intermediate sink attached until the actual package function completes.
+    async fn executeScriptWithOutput(
+        &self, request: &JsPackageToolCallRequest,
+        onIntermediateResult: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> JsPackageToolCallResult {
         let Some((packageName, functionName)) = Self::parsePackageToolName(&request.tool_name)
         else {
             return Self::failure(
@@ -406,8 +393,8 @@ impl JsToolManager {
 
         let result = self
             .withExecutionEngineForPackage(selection.toolpkg_runtime.as_ref(), |engine| {
-                engine.execute_script_function_owned(
-                    selection.definition.script, functionName, runtimeParams, BTreeMap::new(),
+                engine.execute_script_function_owned_with_output(
+                    selection.definition.script, functionName, runtimeParams, BTreeMap::new(), onIntermediateResult,
                 )
             })
             .await;
@@ -425,15 +412,32 @@ impl JsToolManager {
     }
 }
 
+impl operit_plugin_sdk::javascript::ToolPkgRegistrationExecutor for JsToolManager {
+    /// Shares the existing four-slot engine pool with package registration.
+    fn register_toolpkg(
+        &self, script: &str, function: &str, params: &BTreeMap<String, Value>,
+        resources: Option<Arc<dyn operit_plugin_sdk::javascript::ToolPkgTextResourceHost>>,
+    ) -> JsExecutionCompletion<JsExecutionResult<operit_plugin_sdk::javascript::ToolPkgMainRegistrationCapture>> {
+        let manager = self.clone();
+        let (script, function, params) = (script.to_owned(), function.to_owned(), params.clone());
+        Box::pin(async move {
+            manager.withEngine(move |engine| engine.execute_toolpkg_main_registration_function_with_text_resources(
+                &script, &function, &params, resources,
+            )).await
+        })
+    }
+}
+
 impl JsPackageExecutor for JsToolManager {
     /// Executes one package tool through this manager's bound runtime context.
-    fn execute_package_tool(
+    fn execute_package_tool_streaming(
         &self,
         request: &JsPackageToolCallRequest,
+        on_intermediate_result: Option<Arc<dyn Fn(String) + Send + Sync>>,
     ) -> JsExecutionCompletion<JsPackageToolCallResult> {
         let manager = self.clone();
         let request = request.clone();
-        Box::pin(async move { manager.executeScript(&request).await })
+        Box::pin(async move { manager.executeScriptWithOutput(&request, on_intermediate_result).await })
     }
 }
 
@@ -448,7 +452,7 @@ mod tests {
     };
     use operit_plugin_sdk::javascript::{
         JsExecutionEngine, JsExecutionHost, JsPackageRuntime, JsPackageToolSelection, JsToolCallRequest, JsToolCallResult,
-        JsToolNameResolutionRequest, JsToolPkgIpcCompletion, JsToolPkgIpcRequest,
+        JsToolNameResolutionRequest, JsToolPkgIpcRequest,
         JsToolPkgResourceRequest, JsToolPkgWasmRequest, JsToolPkgWasmResult, ToolPkgConfigScope,
         ToolPkgExecutionContext,
     };
@@ -605,22 +609,22 @@ mod tests {
         /// Rejects Compose DSL controller commands in manager tests.
         fn handle_compose_webview_controller_command(
             &self,
-            _payload: &serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
-            Err("Compose DSL WebView control is not part of this test".to_string())
+            _payload: serde_json::Value,
+        ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Err("Compose DSL WebView control is not part of this test".to_string()) })
         }
 
         /// Rejects Compose DSL file-picker requests in manager tests.
         fn open_compose_file_picker(
             &self,
-            _payload: &serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
-            Err("Compose DSL file picking is not part of this test".to_string())
+            _payload: serde_json::Value,
+        ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Err("Compose DSL file picking is not part of this test".to_string()) })
         }
 
         /// Rejects Compose DSL file-save requests in manager tests.
-        fn save_compose_file(&self, _payload: &serde_json::Value) -> Result<serde_json::Value, String> {
-            Err("Compose DSL file saving is not part of this test".to_string())
+        fn save_compose_file(&self, _payload: serde_json::Value) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Err("Compose DSL file saving is not part of this test".to_string()) })
         }
 
         /// Reports no imported packages in manager tests.
@@ -629,8 +633,8 @@ mod tests {
         }
 
         /// Rejects package import in manager tests.
-        fn import_package(&self, _package_name: &str) -> Result<String, String> {
-            Err("Package import is not part of this test".to_string())
+        fn import_package(&self, _package_name: &str) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<String, String>> {
+            Box::pin(async { Err("Package import is not part of this test".to_string()) })
         }
 
         /// Rejects package removal in manager tests.
@@ -657,19 +661,13 @@ mod tests {
         }
 
         /// Rejects ToolPkg IPC in manager tests.
-        fn invoke_toolpkg_ipc_async(
+        fn invoke_toolpkg_ipc(
             &self,
             _request: JsToolPkgIpcRequest,
-            completion: JsToolPkgIpcCompletion,
-        ) -> Result<(), String> {
-            completion(Err("ToolPkg IPC is not part of this test".to_string()));
-            Ok(())
+        ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<Value, String>> {
+            Box::pin(async { Err("ToolPkg IPC is not part of this test".to_string()) })
         }
 
-        /// Completes one JavaScript runtime turn immediately in manager tests.
-        fn wait_for_javascript_runtime_turn(&self) -> operit_host_api::HostRuntimeTurnFuture {
-            Box::pin(async { Ok(()) })
-        }
     }
 
     #[derive(Clone, Copy)]
@@ -679,6 +677,8 @@ mod tests {
         /// Creates a generic isolated JavaScript engine for manager tests.
         #[allow(non_snake_case)]
         fn createExecutionEngine(&self) -> Result<Arc<dyn JsExecutionEngine>, String> {
+            operit_host_api::HostManager::setDefaultHostJavaScriptRuntimeHost(Arc::new(operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new()));
+            operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(Arc::new(operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new()));
             JsEngine::new(Arc::new(TestJsExecutionHost)).map(|engine| Arc::new(engine) as Arc<dyn JsExecutionEngine>).map_err(|error| error.to_string())
         }
 
@@ -727,6 +727,7 @@ mod tests {
         }
     }
 
+    #[operit_host_api::async_trait]
     impl FileSystemHost for RejectingFileSystemHost {
         /// Returns the test host label.
         fn envLabel(&self) -> &str {
@@ -824,12 +825,12 @@ mod tests {
         }
 
         /// Rejects host file opening.
-        fn openFile(&self, _path: &str) -> HostResult<()> {
+        async fn openFile(&self, _path: &str) -> HostResult<()> {
             Self::unsupported()
         }
 
         /// Rejects host file sharing.
-        fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
+        async fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
             Self::unsupported()
         }
     }
@@ -857,6 +858,7 @@ mod tests {
         }
     }
 
+    #[operit_host_api::async_trait]
     impl FileSystemHost for DownloadedToolPkgFileSystemHost {
         /// Returns the test host label.
         fn envLabel(&self) -> &str {
@@ -962,12 +964,12 @@ mod tests {
         }
 
         /// Rejects host file opening.
-        fn openFile(&self, _path: &str) -> HostResult<()> {
+        async fn openFile(&self, _path: &str) -> HostResult<()> {
             Self::unsupported()
         }
 
         /// Rejects host file sharing.
-        fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
+        async fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
             Self::unsupported()
         }
     }
@@ -995,6 +997,7 @@ mod tests {
         }
     }
 
+    #[operit_host_api::async_trait]
     impl FileSystemHost for DownloadedStandaloneJsFileSystemHost {
         /// Returns the test host label.
         fn envLabel(&self) -> &str {
@@ -1100,12 +1103,12 @@ mod tests {
         }
 
         /// Rejects host file opening.
-        fn openFile(&self, _path: &str) -> HostResult<()> {
+        async fn openFile(&self, _path: &str) -> HostResult<()> {
             Self::unsupported()
         }
 
         /// Rejects host file sharing.
-        fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
+        async fn shareFile(&self, _path: &str, _title: &str) -> HostResult<()> {
             Self::unsupported()
         }
     }
@@ -1171,7 +1174,7 @@ mod tests {
     }
   ]
 }
-*/"use strict";exports.inspect=function(t){return"protected-flow:"+t.text+"|"+t.__operit_toolpkg_subpackage_id+"|"+t.__operit_script_screen};"#;
+*/"use strict";exports.inspect=function(t){return"protected-flow:"+t.text+"|"+Object.keys(t).sort().join(",")};"#;
         let asset_payload = b"asset-secret-value";
 
         let mut source_bytes = Vec::new();
@@ -1227,17 +1230,26 @@ mod tests {
     }
 
     /// Loads a downloaded ToolPkg through the standard external-file path.
-    fn load_downloaded_toolpkg(downloaded_bytes: Vec<u8>) -> ToolPkgLoadResult {
+    async fn load_downloaded_toolpkg(downloaded_bytes: Vec<u8>) -> ToolPkgLoadResult {
         let source_path = "/marketplace/downloaded/market_flow_toolpkg.toolpkg";
         let host = DownloadedToolPkgFileSystemHost::new(source_path, downloaded_bytes);
         let filesystem = test_filesystem(Arc::new(host));
         let registration_engine = JsEngine::new(Arc::new(TestJsExecutionHost)).expect("registration fixture must initialize");
         let load_errors = Mutex::new(Vec::<String>::new());
-        let load_result = ToolPkgLoader::loadToolPkgFromExternalFile(
-            &filesystem,
+        let bytes = filesystem.readFileBytes("/operitapp/data/marketplace/downloaded/market_flow_toolpkg.toolpkg").unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let index = operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgArchiveParser::buildZipEntryIndex(&mut archive);
+        let resources = index.entryNames.iter().filter_map(|name| {
+            operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgArchiveParser::readZipEntryText(&mut archive, &index, name)
+                .map(|text| (name.to_ascii_lowercase(), text))
+        }).collect::<BTreeMap<_, _>>();
+        let load_result = ToolPkgLoader::loadToolPkgFromArchiveBytes(
+            &bytes, operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgSourceType::EXTERNAL,
             "/operitapp/data/marketplace/downloaded/market_flow_toolpkg.toolpkg",
+            false,
             ToolPkgConfigScope::Device,
             &registration_engine,
+            Arc::new(resources),
             |package_name, error| {
                 load_errors
                     .lock()
@@ -1245,7 +1257,7 @@ mod tests {
                     .push(format!("{package_name}: {error}"));
             },
         )
-        .expect("installed market ToolPkg should load");
+        .await.expect("installed market ToolPkg should load");
         let load_errors = load_errors.lock().expect("load error mutex poisoned");
         assert!(
             load_errors.is_empty(),
@@ -1332,6 +1344,7 @@ mod tests {
                 .package(package_name)
                 .ok_or_else(|| format!("Package not registered: {package_name}"))?;
             Ok(JsPackageToolSelection {
+                api_version: package.api_version.clone(),
                 definition: operit_plugin_sdk::javascript::select_registered_package_tool(
                     package,
                     function_name,
@@ -1395,6 +1408,69 @@ mod tests {
             Arc::new(TestExecutionEngineFactory),
         );
         (manager, package_runtime)
+    }
+
+    /// Reports the registered schema and proxy wait placement before running an invalid tool call.
+    #[test]
+    fn unknown_parameter_lists_allowed_names_and_proxy_timeout_location() {
+        use operit_plugin_sdk::javascript::JsPackageToolCallRequest;
+        use operit_plugin_sdk::package::PackageToolParameter;
+        let (manager, _) = toolpkg_manager("return 'unused';");
+        let mut selection = JsPackageToolSelection {
+            api_version: "2.0".into(), active_state_id: None, toolpkg_runtime: None,
+            definition: PackageTool {
+                name: "terminal".into(),
+                parameters: vec![PackageToolParameter {
+                    name: "command".into(), required: true, parameter_type: "string".into(),
+                    ..Default::default()
+                }], ..Default::default()
+            },
+        };
+        for parameter in ["timeout_ms", "typo"] {
+            let request = JsPackageToolCallRequest {
+                tool_name: "super_admin:terminal".into(),
+                parameters: BTreeMap::from([("command".into(), "echo ok".into()), (parameter.into(), "20".into())]),
+            };
+            let error = manager.convertToolParameters(&request, "super_admin", &selection).unwrap_err().message;
+            assert!(error.contains("Allowed parameters: command."), "{error}");
+            assert_eq!(error.contains("remove it from params"), parameter == "timeout_ms");
+        }
+        // A tool that actually declares timeout_ms owns that parameter itself.
+        selection.definition.parameters.push(PackageToolParameter {
+            name: "timeout_ms".into(), parameter_type: "integer".into(), ..Default::default()
+        });
+        let request = JsPackageToolCallRequest {
+            tool_name: "super_admin:terminal".into(),
+            parameters: BTreeMap::from([("command".into(), "echo ok".into()), ("timeout_ms".into(), "20".into())]),
+        };
+        assert_eq!(manager.convertToolParameters(&request, "super_admin", &selection).unwrap()["timeout_ms"], 20);
+    }
+
+    /// Registers many owners through one pooled engine and clears captures after failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn registration_reuses_bounded_pool_without_cross_package_capture() {
+        use operit_plugin_sdk::javascript::ToolPkgRegistrationExecutor;
+        use operit_host_api::HostManager::{setDefaultHostJavaScriptRuntimeHost, setDefaultHostRuntimeTaskSchedulerHost};
+        setDefaultHostJavaScriptRuntimeHost(Arc::new(operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new()));
+        setDefaultHostRuntimeTaskSchedulerHost(Arc::new(operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new()));
+        register_test_runtime_storage("registration-pool");
+        let (manager, _) = toolpkg_manager("exports.run = () => true;");
+        let first = manager.withEngine(|engine| Box::pin(async move { Ok(engine) })).await.unwrap();
+        for index in 0..24 {
+            let params = BTreeMap::from([
+                ("toolPkgId".into(), serde_json::json!(format!("test.owner{index}"))),
+                ("__operit_registration_config_scope".into(), serde_json::json!("device")),
+            ]);
+            let script = if index == 12 { "exports.registerToolPkg = () => { throw Error('expected'); };" }
+                else { "if (typeof ToolPkg.route !== 'function') throw Error('Missing route API'); exports.probe = () => true; exports.registerToolPkg = () => { ToolPkg.registerApi({name:'probe', function:exports.probe}); };" };
+            let result = manager.register_toolpkg(script, "registerToolPkg", &params, None).await;
+            if index == 12 { assert!(result.is_err()); }
+            else { assert_eq!(result.unwrap().publicApis.len(), 1); }
+            let pool = manager.enginePool.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert!(Arc::ptr_eq(&first, &pool[0]));
+        }
+        manager.destroy();
     }
 
     /// Idle and in-flight engines must both leave the pool when its manager closes.
@@ -1470,7 +1546,7 @@ mod tests {
         ));
         assert_eq!(asset_bytes, b"asset-secret-value");
 
-        let load_result = load_downloaded_toolpkg(downloaded_bytes);
+        let load_result = load_downloaded_toolpkg(downloaded_bytes).await;
         assert_eq!(
             load_result.containerRuntime.sourceType,
             ToolPkgSourceType::EXTERNAL
@@ -1505,13 +1581,15 @@ mod tests {
 
         assert_eq!(
             output,
-            "\"protected-flow:downloaded|market_flow_sub|dist/sub.js\""
+            "\"protected-flow:downloaded|text\""
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
     /// Verifies a minified standalone script downloads and executes without encryption.
     async fn minified_standalone_download_executes_registered_tool() {
+        operit_host_api::HostManager::setDefaultHostJavaScriptRuntimeHost(Arc::new(operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new()));
+        operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(Arc::new(operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new()));
         register_test_runtime_storage("js-tool-manager-standalone-marketplace-flow");
         let upload_source_bytes = build_standalone_js_bytes();
         assert!(contains_bytes(
@@ -1549,18 +1627,38 @@ mod tests {
         assert_eq!(output, "\"standalone-protected:downloaded\"");
     }
 
+    /// Reuses one engine across contracts and checks actual SDK adapter dispatch for both call routes.
     #[tokio::test(flavor = "current_thread")]
-    async fn subpackage_runtime_params_match_toolpkg_context() {
+    async fn standalone_package_api_versions_select_compatibility_on_pooled_engines() {
+        register_test_runtime_storage("standalone-package-api-versions");
+        let runtime = TestPackageRuntime::new_with_package(ToolPackage::default());
+        let manager = JsToolManager::new(runtime.clone(), Arc::new(TestExecutionEngineFactory));
+        for (declaration, expected) in [("", "1.0.0"), (r#", api_version: "2.0.0""#, "2.0.0"), (r#", api_version: "1.0.1""#, "1.0.1"), ("", "1.0.0")] {
+            // HJSON packages can hold scripts without an embedded METADATA block.
+            let package = JsPackageLoader::parse_metadata(
+                &format!("{{name: versions{declaration}, tools: [{{name: inspect}}]}}"),
+                "exports.inspect = async function() { await Promise.resolve(); return {version: __operitToolPkgApi.currentVersion(), ffmpeg: typeof Tools.FFmpeg}; };",
+            ).unwrap();
+            runtime.package_manager.lock().unwrap().registerPackage(package);
+            let output = manager.executeScriptByName("versions.inspect", BTreeMap::new()).await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(value["version"], expected);
+            assert_eq!(value["ffmpeg"], if expected == "2.0.0" { "undefined" } else { "object" });
+            let result = manager.executeScript(&operit_plugin_sdk::javascript::JsPackageToolCallRequest {
+                tool_name: "versions:inspect".into(), parameters: BTreeMap::new(),
+            }).await;
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(serde_json::from_str::<Value>(&result.result).unwrap(), value);
+        }
+        manager.destroy();
+    }
+
+    /// Separates subpackage metadata before invoking the exported business tool.
+    #[tokio::test(flavor = "current_thread")]
+    async fn subpackage_runtime_context_is_detached_from_business_params() {
         let script = r#"
             exports.inspect = function(params) {
-                return [
-                    params.__operit_execution_context_key,
-                    params.__operit_toolpkg_subpackage_id,
-                    params.containerPackageName,
-                    params.toolPkgId,
-                    params.__operit_ui_package_name,
-                    params.__operit_script_screen
-                ].join('|');
+                return { params: params, language: getLang(), context: globalThis.__operitGetCallState(globalThis.__operitCurrentCallId).params.__operit_execution_context_key };
             };
         "#;
         let (manager, _) = toolpkg_manager(script);
@@ -1572,10 +1670,10 @@ mod tests {
             "subpackage runtime params execution",
         );
 
-        assert_eq!(
-            output,
-            "\"toolpkg_main:test_toolpkg|sub|test_toolpkg|test_toolpkg|test_toolpkg|dist/sub.js\""
-        );
+        let output: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["params"], serde_json::json!({}));
+        assert_eq!(output["language"], "en");
+        assert_eq!(output["context"], "toolpkg_main:test_toolpkg");
     }
 
     #[tokio::test(flavor = "current_thread")]

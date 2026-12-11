@@ -1,16 +1,18 @@
 import type { ActivePrompt } from "./model";
 import type { PresentationCancel, PresentationComplete, SelectScreen } from "./presentation";
 import { createUiScreenSession, chatIdentity, type UiPresentation, type UiScreenSession, callMainDomain, encodeSelection } from "./ui-contributions";
-import { requireChatSelection } from "./chat-bindings";
-import type { ToolPkg as ToolPkgTypes } from "../../../../types/toolpkg";
-import type { ComposeDslContext, ComposeNode } from "../../../../types/compose-dsl";
+import { resolveChatSelection } from "./chat-bindings";
+import type { ToolPkg as ToolPkgTypes } from "../../../../types/v201/toolpkg";
+import type { ComposeDslContext, ComposeNode } from "../../../../types/v201/compose-dsl";
+import { groupPortrait, renderGroupAvatar, type GroupPortrait } from "./group-avatar";
+import { text, format } from "./lang.js";
 
 /** Distinguishes an explicitly global choice from a real existing chat, never a missing target. */
 export interface SelectorInput extends SelectScreen { readonly chatId: string | null }
 /** Projects a persisted record into one native row without changing its identity, description or avatar. */
 export interface SelectorOption {
   key: string; kind: "card" | "group" | "model"; id: string; title: string; description: string;
-  selection: ActivePrompt; token: string; avatar: { type: "uri"; uri: string } | { type: "resource"; path: string | null } | { type: "group" } | { type: "model" };
+  selection: ActivePrompt; token: string; avatar: { type: "uri"; uri: string } | { type: "resource"; path: string | null } | { type: "group"; portrait: GroupPortrait; defaultAvatar: string | null } | { type: "model" };
 }
 /** Returns real list records and the freshly read authoritative target selection, not the caller's stale check mark. */
 export interface SelectorData { options: SelectorOption[]; selected: string | null }
@@ -47,9 +49,9 @@ export async function readSelectorData(input: SelectorInput): Promise<SelectorDa
     const binding = await callMainDomain("chat.configuration.binding.find", { chatId: input.chatId });
     selected = binding === null ? "model:chat" : binding.selection;
   }
-  if (selected !== null) requireChatSelection(selected, cards, groups);
+  selected = resolveChatSelection(selected, cards, groups);
   const options: SelectorOption[] = [];
-  if (input.kind === "card" || input.kind === "all") options.push({ key: "model:chat", token: "model:chat", kind: "model", id: "chat", title: "仅使用模型", description: "不使用角色卡提示词和角色记忆", selection: { Model: { id: "chat" } }, avatar: { type: "model" } });
+  if (input.kind === "card" || input.kind === "all") options.push({ key: "model:chat", token: "model:chat", kind: "model", id: "chat", title: text("modelOnly"), description: text("usesNoCharacterPromptOrCharacterMemory"), selection: { Model: { id: "chat" } }, avatar: { type: "model" } });
   if (input.kind === "card" || input.kind === "all") {
     for (const card of cards) {
       let avatar: SelectorOption["avatar"];
@@ -61,7 +63,7 @@ export async function readSelectorData(input: SelectorInput): Promise<SelectorDa
   }
   if (input.kind === "group" || input.kind === "all") for (const group of groups) options.push({
     key: "group:" + group.id, token: "group:" + group.id, kind: "group", id: group.id, title: group.name, description: group.description,
-    selection: { CharacterGroup: { id: group.id } }, avatar: { type: "group" },
+    selection: { CharacterGroup: { id: group.id } }, avatar: { type: "group", portrait: groupPortrait(group, cards), defaultAvatar: null },
   });
   const keys = new Set<string>();
   for (const option of options) { if (keys.has(option.key)) throw new Error("Duplicate selector row identity: " + option.key); keys.add(option.key); }
@@ -70,11 +72,11 @@ export async function readSelectorData(input: SelectorInput): Promise<SelectorDa
 
 /** Resolves image references separately from the authoritative selector records. */
 export async function loadSelectorAvatars(data: SelectorData): Promise<SelectorData> {
-  if (!data.options.some(option => option.avatar.type === "resource" && option.avatar.path === null)) return data;
+  if (!data.options.some(option => option.avatar.type === "resource" && option.avatar.path === null || option.avatar.type === "group" && option.avatar.portrait.uri === null && option.avatar.portrait.members.some(member => member.avatarUri === null))) return data;
   const path = await ToolPkg.readResource("character_default_avatar", "operit-avatar.png");
   if (path.trim() === "") throw new Error("Declared character default-avatar resource did not resolve");
   return { ...data, options: data.options.map(option => option.avatar.type === "resource" && option.avatar.path === null
-    ? { ...option, avatar: { type: "resource", path } } : option) };
+    ? { ...option, avatar: { type: "resource", path } } : option.avatar.type === "group" ? { ...option, avatar: { ...option.avatar, defaultAvatar: path } } : option) };
 }
 
 /** Owns one pure-DSL modal request and uses the existing single-write presentation session for every real switch. */
@@ -148,7 +150,7 @@ export function selectorAvatar(ctx: ComposeDslContext, option: SelectorOption): 
       ? ctx.UI.Box({ width: 28, height: 28, contentAlignment: "center" }, ctx.UI.Icon({ name: "Person", size: 22, tint: "onSurfaceVariant", contentDescription: option.title }))
       : ctx.UI.Image({ ...props, path: option.avatar.path });
     case "model": return ctx.UI.Box({ width: 28, height: 28, contentAlignment: "center" }, ctx.UI.Icon({ name: "SmartToy", size: 22, tint: "onSurfaceVariant", contentDescription: option.title }));
-    case "group": return ctx.UI.Box({ width: 28, height: 28, contentAlignment: "center" }, ctx.UI.Icon({ name: "Groups", size: 22, tint: "onSurfaceVariant", contentDescription: option.title }));
+    case "group": return renderGroupAvatar(ctx, option.avatar.portrait, option.avatar.defaultAvatar, 28);
   }
 }
 
@@ -168,7 +170,7 @@ export function selectorRow(ctx: ComposeDslContext, option: SelectorOption, stat
     ]),
     ctx.UI.Box({ width: 20, height: 20, contentAlignment: "center" }, switching
       ? ctx.UI.CircularProgressIndicator({ width: 16, height: 16, strokeWidth: 2 })
-      : ctx.UI.Icon({ name: active ? "Check" : "CircleOutlined", size: active ? 18 : 16, tint: active ? colors.primary : colors.onSurfaceVariant.copy({ alpha: 0.45 }), contentDescription: active ? "当前选中" : "未选中" })),
+      : ctx.UI.Icon({ name: active ? "Check" : "CircleOutlined", size: active ? 18 : 16, tint: active ? colors.primary : colors.onSurfaceVariant.copy({ alpha: 0.45 }), contentDescription: active ? (text("selected")) : (text("notSelected")) })),
   ];
   if (!enabled) return ctx.UI.Row(props, contents);
   return ctx.UI.Row({ ...props,
@@ -179,20 +181,20 @@ export function selectorRow(ctx: ComposeDslContext, option: SelectorOption, stat
 
 /** Reproduces the original fixed-height, width-bounded popup while keeping loading, errors and close inside this modal. */
 export function selectorView(ctx: ComposeDslContext, input: SelectorInput, state: SelectorState, controller: SelectorController): ComposeNode {
-  const title = input.kind === "card" ? "切换角色卡" : input.kind === "group" ? "切换群组" : "切换角色卡或群组";
+  const title = input.kind === "card" ? (text("switchCharacterCard")) : input.kind === "group" ? (text("switchGroup")) : (text("switchCharacterCardOrGroup"));
   const colors = ctx.MaterialTheme.colorScheme;
   const header = ctx.UI.Row({ fillMaxWidth: true, paddingStart: 16, paddingTop: 8, paddingEnd: 8, paddingBottom: 4, verticalAlignment: "center" }, [
     ctx.UI.Text({ text: title, style: "titleSmall", fontWeight: "700", weight: 1 }),
-    ...(state.data === null ? [] : [ctx.UI.Text({ text: state.data.options.length + " 个", style: "labelSmall", color: colors.onSurfaceVariant }), ctx.UI.Spacer({ width: 2 })]),
+    ...(state.data === null ? [] : [ctx.UI.Text({ text: format("items", state.data.options.length), style: "labelSmall", color: colors.onSurfaceVariant }), ctx.UI.Spacer({ width: 2 })]),
     ctx.UI.IconButton({ key: "selector-close", enabled: state.switchingKey === null && !state.finished, width: 32, height: 32,
       /** Emits the explicit cancellation discriminator, not a route pop that bypasses the plugin session. */
       onClick: () => selectorResultJson(controller.cancel()),
-    }, ctx.UI.Icon({ name: "Close", size: 18, contentDescription: "关闭" })),
+    }, ctx.UI.Icon({ name: "Close", size: 18, contentDescription: text("close") })),
   ]);
   let body: ComposeNode;
   if (state.loading) body = ctx.UI.Box({ weight: 1, fillMaxWidth: true, contentAlignment: "center" }, ctx.UI.CircularProgressIndicator({ width: 20, height: 20, strokeWidth: 2 }));
   else if (state.data === null) body = ctx.UI.Text({ key: "selector-load-error", text: state.error, color: colors.error, paddingHorizontal: 16, paddingVertical: 18, weight: 1 });
-  else if (state.data.options.length === 0) body = ctx.UI.Text({ text: input.kind === "group" ? "暂无群组" : "暂无角色卡", style: "bodySmall", color: colors.onSurfaceVariant, paddingStart: 16, paddingTop: 18, paddingEnd: 16, paddingBottom: 20, weight: 1 });
+  else if (state.data.options.length === 0) body = ctx.UI.Text({ text: input.kind === "group" ? (text("noGroupsYet")) : (text("noCharacterCardsYet")), style: "bodySmall", color: colors.onSurfaceVariant, paddingStart: 16, paddingTop: 18, paddingEnd: 16, paddingBottom: 20, weight: 1 });
   else {
     const options = state.data.options;
     const items = ctx.lazyItems({ key: "selector-records", itemCount: options.length, itemExtent: 56, initialItemCount: 24 },

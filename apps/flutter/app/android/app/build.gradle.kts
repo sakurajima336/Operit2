@@ -20,16 +20,16 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// Release builds resolve the patched Android engine from the static Maven
-// repository published by flutter-ohos-engine-maven.
+// Resolve patched Android embeddings and arm64 engines from our Maven repository.
 repositories {
-    maven { url = uri("https://h4rm00n.github.io/flutter-ohos-engine-maven") }
+    maven { url = uri("https://aaswordman.github.io/flutter-ohos-engine-maven") }
 }
 configurations.configureEach {
-    if (!name.contains("release", ignoreCase = true)) return@configureEach
     resolutionStrategy.eachDependency {
-        if (requested.group == "io.flutter") {
-            useVersion("1.0.0-42d3d75a-operit.9.2")
+        if (requested.group == "io.flutter" &&
+            (requested.name.startsWith("flutter_embedding_") ||
+                requested.name.startsWith("arm64_v8a_"))) {
+            useVersion("1.0.0-42d3d75a-operit.16-8d20ffc7c")
         }
     }
 }
@@ -82,14 +82,24 @@ abstract class StageOperitAndroidJniLibraries : Sync() {
     abstract val outputDirectory: DirectoryProperty
 }
 
+/** Embeds Android APK payloads produced by the matching build variant. */
+abstract class StageOperitAndroidPayload : Sync() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val apkDirectory: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+}
+
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
 localProperties.load(FileInputStream(localPropertiesFile))
-
-// Reads a required signing property from local.properties.
-fun requiredLocalProperty(name: String): String =
-    localProperties.getProperty(name)
-        ?: throw GradleException("Missing Android release signing property: $name")
+val accessibilityProviderVersion = Properties().apply {
+    layout.projectDirectory.file("../../../../../tools/apps/builtin/android-accessibility/version.properties")
+        .asFile.inputStream().use { load(it) }
+}
 
 data class OperitRustTarget(
     val flutterPlatform: String,
@@ -140,7 +150,8 @@ android {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
     buildFeatures { buildConfig = true; aidl = true }
-    sourceSets.getByName("main").aidl.srcDir("../../../../../tools/android-accessibility/contract/src/main/aidl")
+    sourceSets.getByName("main").aidl.srcDir("../../../../../tools/apps/builtin/android-accessibility/contract/src/main/aidl")
+    sourceSets.getByName("main").aidl.srcDir("../../../../../tools/apps/builtin/android-ui-server/contract/src/main/aidl")
 
     signingConfigs {
         // Debug and release use separate keys so a debug build can never be
@@ -153,10 +164,11 @@ android {
         }
 
         create("release") {
-            storeFile = file(requiredLocalProperty("RELEASE_STORE_FILE"))
-            storePassword = requiredLocalProperty("RELEASE_STORE_PASSWORD")
-            keyAlias = requiredLocalProperty("RELEASE_KEY_ALIAS")
-            keyPassword = requiredLocalProperty("RELEASE_KEY_PASSWORD")
+            // Debug builds do not require release credentials during project configuration.
+            storeFile = localProperties.getProperty("RELEASE_STORE_FILE")?.let { file(it) }
+            storePassword = localProperties.getProperty("RELEASE_STORE_PASSWORD")
+            keyAlias = localProperties.getProperty("RELEASE_KEY_ALIAS")
+            keyPassword = localProperties.getProperty("RELEASE_KEY_PASSWORD")
         }
     }
 
@@ -173,7 +185,10 @@ android {
         applicationId = if (operitExternalRuntime) "app.operit.module" else "app.operit"
         manifestPlaceholders["operitAppLabel"] = if (operitExternalRuntime) "Operit2 (Module)" else "Operit2"
         manifestPlaceholders["operitShortcuts"] = if (operitExternalRuntime) "@xml/module_shortcuts" else "@xml/shortcuts"
+        manifestPlaceholders["operitAccessibilityPackage"] = "app.operit.accessibility"
+        buildConfigField("String", "OPERIT_ACCESSIBILITY_PACKAGE", "\"app.operit.accessibility\"")
         buildConfigField("boolean", "OPERIT_EXTERNAL_RUNTIME", operitExternalRuntime.toString())
+        buildConfigField("int", "OPERIT_ACCESSIBILITY_VERSION_CODE", accessibilityProviderVersion.getProperty("versionCode"))
         manifestPlaceholders["operitAppCoreEnabled"] = (!operitExternalRuntime).toString()
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
@@ -181,6 +196,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Empty keeps Impeller's automatic backend selection (including its
         // driver blacklist); set the operitImpellerBackend Gradle property to
         // "vulkan" or "opengles" to force one.
@@ -202,6 +218,18 @@ android {
                 ndk.abiFilters.clear()
                 ndk.abiFilters.addAll(selectedOperitRustTargets.map { it.abi })
             }
+            if (name in setOf("debug", "profile")) {
+                manifestPlaceholders["operitAccessibilityPackage"] = "app.operit.accessibility.debug"
+                buildConfigField("String", "OPERIT_ACCESSIBILITY_PACKAGE", "\"app.operit.accessibility.debug\"")
+            }
+        }
+
+        debug {
+            if (!operitExternalRuntime) {
+                applicationIdSuffix = ".debug"
+                manifestPlaceholders["operitAppLabel"] = "Operit2 Debug"
+                manifestPlaceholders["operitShortcuts"] = "@xml/debug_shortcuts"
+            }
         }
 
         debug {
@@ -221,7 +249,11 @@ android {
     }
 
     packaging {
+        resources.excludes += "META-INF/versions/**/OSGI-INF/MANIFEST.MF"
         jniLibs {
+            // Runtime executables (BusyBox, Bash, proot, loader and Shizuku) need
+            // real files in nativeLibraryDir. Compress and extract the libraries
+            // during installation so those executable paths exist.
             useLegacyPackaging = true
         }
     }
@@ -241,6 +273,50 @@ androidComponents {
         val assets = variant.sources.assets
             ?: throw GradleException("Android variant ${variant.name} has no asset sources")
         assets.addGeneratedSourceDirectory(stagedAssets) { it.outputDirectory }
+        val companionBuildType = mapOf<String?, String>("debug" to "debug", "profile" to "debug", "release" to "release")
+            .getValue(variant.buildType)
+        val companionApk = configurations.create("${variant.name}AccessibilityApk") {
+            isCanBeConsumed = false
+            isCanBeResolved = true
+        }
+        dependencies.add(companionApk.name, dependencies.project(mapOf(
+            "path" to ":accessibilityCompanion",
+            "configuration" to "${companionBuildType}Apk",
+        )))
+        val stagedCompanion = tasks.register<StageOperitAndroidPayload>(
+            "stageOperitAccessibilityApk" + variant.name.replaceFirstChar { it.uppercase() },
+        ) {
+            dependsOn(companionApk)
+            apkDirectory.set(layout.dir(provider { companionApk.singleFile }))
+            from(apkDirectory) {
+                include("*.apk")
+                into("companions")
+                rename { "operit-accessibility.apk" }
+            }
+            into(outputDirectory)
+        }
+        assets.addGeneratedSourceDirectory(stagedCompanion) { it.outputDirectory }
+        val uiServerApk = configurations.create("${variant.name}UiServerApk") {
+            isCanBeConsumed = false
+            isCanBeResolved = true
+        }
+        dependencies.add(uiServerApk.name, dependencies.project(mapOf(
+            "path" to ":windowServer",
+            "configuration" to "${companionBuildType}Apk",
+        )))
+        val stagedUiServer = tasks.register<StageOperitAndroidPayload>(
+            "stageOperitUiServer" + variant.name.replaceFirstChar { it.uppercase() },
+        ) {
+            dependsOn(uiServerApk)
+            apkDirectory.set(layout.dir(provider { uiServerApk.singleFile }))
+            from(apkDirectory) {
+                include("*.apk")
+                into("companions")
+                rename { "operit-ui-server.jar" }
+            }
+            into(outputDirectory)
+        }
+        assets.addGeneratedSourceDirectory(stagedUiServer) { it.outputDirectory }
     }
 }
 
@@ -249,20 +325,25 @@ flutter {
 }
 
 dependencies {
-    implementation("com.google.mlkit:text-recognition:16.0.0")
-    implementation("com.google.mlkit:text-recognition-chinese:16.0.0")
-    implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
-    implementation("com.google.mlkit:text-recognition-korean:16.0.0")
+    // 16.0.1 bundles the OCR pipeline built for Android's 16 KB pages.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
+    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("com.github.topjohnwu.libsu:core:6.0.0")
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation(project(":embeddedShizuku"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.mockito:mockito-core:5.23.0")
     // Real org.json for JVM unit tests; shadows the "not mocked" android.jar stubs.
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
+
+// Shizuku's AppCompat fork provides the same classes and its original theme integration.
+configurations.configureEach { exclude(group = "androidx.appcompat", module = "appcompat") }
 
 val operitBridgeCrate = project.layout.projectDirectory
     .dir("../../../native/operit-flutter-bridge")
@@ -293,9 +374,8 @@ val operitLibclangDir = when {
 // Converts a file path into the clang-compatible slash format.
 fun File.clangPath(): String = absolutePath.replace('\\', '/')
 
-// Android has no prebuilt rusty_v8 artifacts; the crate's default GitHub
-// download 404s for every Android target. Prepare a source-built V8 library,
-// snapshot and bindings instead, and feed them to Cargo via RUSTY_V8_* values.
+// Upstream has no Android rusty_v8 artifacts. Prepare Operit's pinned library,
+// snapshot and matching bindings, and feed them to Cargo via RUSTY_V8_* values.
 val operitV8PrepareScript = operitRepoRoot
     .resolve("tools/build_scripts/prepare_android_v8.py")
 val operitV8BridgeLock = operitBridgeCrate.resolve("Cargo.lock")
@@ -320,10 +400,14 @@ fun parseOperitV8EnvFile(file: File): Map<String, String> = file.readLines()
 val prepareOperitAndroidV8Tasks = selectedOperitRustTargets.associateWith { target ->
     val abiTaskSuffix = target.abi.replace("-", "").replace("_", "")
     tasks.register<Exec>("prepareOperitAndroidV8$abiTaskSuffix") {
-        description = "Builds the source-built V8 library and bindings required by the Rust bridge"
+        description = "Prepares the verified V8 prebuilt and bindings required by the Rust bridge"
         group = "operit"
         val envFile = operitV8EnvFile(target.rustTarget)
-        inputs.files(operitV8PrepareScript, operitV8BridgeLock)
+        inputs.files(
+            operitV8PrepareScript, operitV8BridgeLock,
+            operitRepoRoot.resolve("tools/build_scripts/v8_prebuilt.py"),
+            operitRepoRoot.resolve("tools/build_scripts/v8_prebuilts.json"),
+        )
         inputs.property("androidNdkDirectory", android.ndkDirectory.absolutePath)
         outputs.file(envFile)
         workingDir = operitRepoRoot
@@ -350,6 +434,7 @@ val syncOperitPlugins = tasks.register<Exec>("syncOperitPlugins") {
         "--source",
         "runtime",
         "--no-hot-reload",
+        "--flutter-assets",
     )
 }
 
@@ -403,17 +488,27 @@ androidComponents {
                 val ccEnvTarget = target.rustTarget.replace("-", "_")
                 // CMake's Ninja generator needs the SDK's build tools in the Cargo process.
                 environment("CMAKE", operitCmakeBin.resolve("cmake${if (operitIsWindows) ".exe" else ""}").absolutePath)
+                environment("CMAKE_GENERATOR_$ccEnvTarget", "Ninja")
                 environment("PATH", "${operitCmakeBin.absolutePath}${File.pathSeparator}${System.getenv("PATH")}")
                 environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
-                environment("CC_$ccEnvTarget", linker.absolutePath)
-                environment("CXX_$ccEnvTarget", ndkToolchain.resolve("${linkerPrefix}${apiLevel}-clang++${if (operitIsWindows) ".cmd" else ""}").absolutePath)
+                // The NDK's CMake toolchain rewrites the compiler it is given to its generic clang with
+                // its own --target, and boring-sys (BoringSSL) configures once per library: the second
+                // configure saw the API-level wrapper again, reset its cache against the rewritten one
+                // and failed BoringSSL's C++ checks. So cargo gets the generic clang carrying the
+                // wrapper's target flag; the linker keeps the wrapper.
+                val clangSuffix = if (operitIsWindows) ".exe" else ""
+                val targetFlag = "--target=${linkerPrefix}${apiLevel}"
+                environment("CC_$ccEnvTarget", ndkToolchain.resolve("clang$clangSuffix").absolutePath)
+                environment("CXX_$ccEnvTarget", ndkToolchain.resolve("clang++$clangSuffix").absolutePath)
+                environment("CFLAGS_$ccEnvTarget", targetFlag)
+                environment("CXXFLAGS_$ccEnvTarget", targetFlag)
                 environment("AR_$ccEnvTarget", ar.absolutePath)
                 environment("CARGO_TARGET_${target.envTarget}_LINKER", linker.absolutePath)
                 environment("CARGO_TARGET_${target.envTarget}_AR", ar.absolutePath)
                 environment("LIBCLANG_PATH", operitLibclangDir.absolutePath)
                 environment("BINDGEN_EXTRA_CLANG_ARGS_$ccEnvTarget", bindgenClangArgs)
                 environment("RUSTFLAGS", "-Awarnings")
-                // Applies the source-built V8 library and bindings prepared by
+                // Applies the verified V8 library and bindings prepared by
                 // prepareOperitAndroidV8; upstream publishes no Android artifacts.
                 doFirst {
                     parseOperitV8EnvFile(operitV8EnvFile(target.rustTarget)).forEach { (name, value) ->
@@ -433,6 +528,8 @@ androidComponents {
                 )
                 if (rustProfile == "release") {
                     cargoArguments.add("--release")
+                    // Cargo profiles are workspace-wide; scope symbol stripping to Android tasks.
+                    environment("CARGO_PROFILE_RELEASE_STRIP", "symbols")
                 }
                 if (operitExternalRuntime) {
                     cargoArguments.addAll(listOf("--features", "android-module-app"))
@@ -442,6 +539,8 @@ androidComponents {
                     "--",
                     "-C", "link-arg=${compilerRuntime.absolutePath}",
                     "-C", "link-arg=-Wl,--no-undefined",
+                    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+                    "-C", "link-arg=-Wl,-z,common-page-size=16384",
                 ))
                 commandLine(cargoArguments)
                 doLast {
@@ -456,6 +555,10 @@ androidComponents {
                     }
                 }
             }
+        }
+        // Rust's build script generates the Dart proxy contract consumed by Flutter.
+        tasks.matching { it.name == "compileFlutterBuild$variantTaskSuffix" }.configureEach {
+            dependsOn(cargoBuildOperitFlutterBridgeTasks)
         }
         val stagedJniLibraries = tasks.register<StageOperitAndroidJniLibraries>(
             "stageOperitAndroidJniLibraries$variantTaskSuffix",
@@ -478,6 +581,22 @@ androidComponents {
         val jniLibraries = variant.sources.jniLibs
             ?: throw GradleException("Android variant ${variant.name} has no JNI library sources")
         jniLibraries.addGeneratedSourceDirectory(stagedJniLibraries) { it.outputDirectory }
+
+        // Inspect every merged dependency, including prebuilt SDK and engine libraries.
+        val mergeTaskName = "merge${variantTaskSuffix}NativeLibs"
+        val verifyNativePages = tasks.register<Exec>("verifyOperit${variantTaskSuffix}NativePages") {
+            dependsOn(mergeTaskName)
+            val verifier = operitRepoRoot.resolve("tools/build_scripts/android_native_pages.py")
+            inputs.file(verifier)
+            inputs.files(provider { tasks.named(mergeTaskName).get().outputs.files })
+            doFirst {
+                commandLine(listOf(operitPluginSyncPython.absolutePath, verifier.absolutePath) +
+                    tasks.named(mergeTaskName).get().outputs.files.files.map { it.absolutePath })
+            }
+        }
+        tasks.matching { it.name == "strip${variantTaskSuffix}DebugSymbols" }.configureEach {
+            dependsOn(verifyNativePages)
+        }
     }
 }
 

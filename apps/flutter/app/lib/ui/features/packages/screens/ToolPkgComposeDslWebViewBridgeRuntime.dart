@@ -2,6 +2,8 @@
 
 import 'dart:convert';
 
+import 'ComposeWebViewScrollBridge.dart';
+
 const String composeDslWebViewInternalBridgeName =
     '__ComposeDslWebViewHostBridge__';
 const String composeDslWebViewBridgeChannelName =
@@ -13,12 +15,14 @@ const String _composeDslWebViewBridgeHtmlMarker =
 String injectComposeDslWebViewBridgeRuntimeIntoHtml(
   String html, {
   required Map<String, List<String>> javascriptInterfaces,
+  bool scrollChaining = false,
 }) {
   if (html.contains(_composeDslWebViewBridgeHtmlMarker)) {
     return html;
   }
   final scriptTag = buildComposeDslWebViewBridgeRuntimeScriptTag(
     javascriptInterfaces: javascriptInterfaces,
+    scrollChaining: scrollChaining,
   );
   final headClose = RegExp('</head>', caseSensitive: false);
   if (headClose.hasMatch(html)) {
@@ -42,9 +46,11 @@ String injectComposeDslWebViewBridgeRuntimeIntoHtml(
 /// Escapes the generated runtime for use inside an HTML script element.
 String buildComposeDslWebViewBridgeRuntimeScriptTag({
   required Map<String, List<String>> javascriptInterfaces,
+  bool scrollChaining = false,
 }) {
   final scriptBody = buildComposeDslWebViewBridgeRuntimeScript(
     javascriptInterfaces: javascriptInterfaces,
+    scrollChaining: scrollChaining,
   ).replaceAll('</script>', '<\\/script>');
   return '<script $_composeDslWebViewBridgeHtmlMarker>$scriptBody</script>';
 }
@@ -52,12 +58,14 @@ String buildComposeDslWebViewBridgeRuntimeScriptTag({
 /// Creates interfaces synchronously while keeping host invocations asynchronous.
 String buildComposeDslWebViewBridgeRuntimeScript({
   required Map<String, List<String>> javascriptInterfaces,
+  bool scrollChaining = false,
 }) {
   final interfacesJson = jsonEncode(
     javascriptInterfaces,
   ).replaceAll('<', r'\u003c');
   final hiddenBridgeNameJson = jsonEncode(composeDslWebViewInternalBridgeName);
   final channelNameJson = jsonEncode(composeDslWebViewBridgeChannelName);
+  final scrollScript = scrollChaining ? composeWebViewScrollBridgeScript : '';
   return '''
     (function() {
       var hiddenBridgeName = $hiddenBridgeNameJson;
@@ -67,24 +75,40 @@ String buildComposeDslWebViewBridgeRuntimeScript({
         window.__operitInstallComposeDslJavascriptInterfaces(initialInterfaces);
         return;
       }
-      var channel = window[channelName];
-      if (!channel || typeof channel.postMessage !== 'function') {
-        return;
-      }
       var sequence = 0;
       var pending = {};
       var installed = {};
+      var queued = [];
+      // Drain startup calls when invoked by a call or the host's interface refresh.
+      function flushQueuedMessages() {
+        var channel = window[channelName];
+        if (!channel || typeof channel.postMessage !== 'function') {
+          return;
+        }
+        while (queued.length > 0) {
+          var message = queued.shift();
+          try {
+            channel.postMessage(message.raw);
+          } catch (error) {
+            var failed = pending[message.id];
+            delete pending[message.id];
+            failed.reject(error);
+          }
+        }
+      }
       // Correlate asynchronous host messages with their page-side promises.
       function send(type, payload) {
         sequence += 1;
         var id = String(Date.now()) + ':' + String(sequence);
         return new Promise(function(resolve, reject) {
-          pending[id] = { resolve: resolve, reject: reject };
-          channel.postMessage(JSON.stringify({
+          var raw = JSON.stringify({
             id: id,
             type: type,
             payload: payload === undefined ? null : payload
-          }));
+          });
+          pending[id] = { resolve: resolve, reject: reject };
+          queued.push({ id: id, raw: raw });
+          flushQueuedMessages();
         });
       }
       // Resolve only the request identified by the native response envelope.
@@ -174,10 +198,13 @@ String buildComposeDslWebViewBridgeRuntimeScript({
           }
           window.__operitComposeDslInstalledJavascriptInterfaces[interfaceName] = true;
         }
+        // Host lifecycle refreshes resume queued calls without timers or deadlines.
+        flushQueuedMessages();
         window.dispatchEvent(new Event('operitComposeDslInterfacesReady'));
       }
       window.__operitInstallComposeDslJavascriptInterfaces = installInterfaces;
       installInterfaces(initialInterfaces);
     })();
+    $scrollScript
   ''';
 }

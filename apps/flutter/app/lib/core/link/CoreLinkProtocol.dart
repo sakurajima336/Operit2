@@ -1,8 +1,6 @@
 // ignore_for_file: file_names
 
 import 'dart:async';
-import 'dart:typed_data';
-
 class CoreCallRequest {
   const CoreCallRequest({
     required this.requestId,
@@ -70,8 +68,8 @@ class CoreEvent {
     required this.target,
     required this.propertyName,
     required this.kind,
-    required Uint8List valueBytes,
-    required Object? Function(Uint8List bytes) decodeValue,
+    required Object valueBytes,
+    required Object? Function(Object bytes) decodeValue,
   }) : _value = null,
        _valueBytes = valueBytes,
        _decodeValue = decodeValue;
@@ -80,8 +78,8 @@ class CoreEvent {
   final String target;
   final String propertyName;
   final String kind;
-  final Uint8List? _valueBytes;
-  final Object? Function(Uint8List bytes)? _decodeValue;
+  final Object? _valueBytes;
+  final Object? Function(Object bytes)? _decodeValue;
   Object? _value;
   var _hasDecodedValue = false;
 
@@ -98,7 +96,7 @@ class CoreEvent {
   }
 
   /// Exposes the untouched MessagePack payload for typed generated consumers.
-  Uint8List? get valueBytes => _valueBytes;
+  Object? get valueBytes => _valueBytes;
 }
 
 class CoreLinkErrorLocation {
@@ -156,6 +154,10 @@ class CoreLinkError implements Exception {
 
   /// Reports whether the route was rejected because its target lacks a capability.
   bool get isRoutePermissionDenied => code == 'ROUTE_PERMISSION_DENIED';
+
+  /// Reports whether pairing or peer connection establishment timed out.
+  bool get isPairingTimeout =>
+      code == 'PAIRING_TIMEOUT' || code == 'PEER_CONNECT_TIMEOUT';
 
   /// Returns the capability required by a route permission denial.
   String? get requiredCapability => _detailString('requiredCapability');

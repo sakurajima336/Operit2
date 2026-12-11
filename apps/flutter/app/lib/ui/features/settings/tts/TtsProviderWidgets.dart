@@ -92,8 +92,12 @@ class _TtsProviderManager extends StatelessWidget {
   final ValueChanged<String> onToggleProviderExpanded;
   final void Function(_TtsProviderGroup group) onAddVoice;
   final void Function(_TtsProviderGroup group) onEditProvider;
-  final void Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config) onEditConfig;
-  final Future<void> Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config) onTestConfig;
+  final void Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config)
+  onEditConfig;
+  final Future<void> Function(
+    core_proxy.CoreOperitModelTtsConfigTtsConfig config,
+  )
+  onTestConfig;
   final Future<void> Function(String id) onSetCurrent;
 
   @override
@@ -142,12 +146,17 @@ class _TtsProviderGroupTile extends StatelessWidget {
   final VoidCallback onToggleExpanded;
   final VoidCallback onAddVoice;
   final VoidCallback onEditProvider;
-  final void Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config) onEditConfig;
-  final Future<void> Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config) onTestConfig;
+  final void Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config)
+  onEditConfig;
+  final Future<void> Function(
+    core_proxy.CoreOperitModelTtsConfigTtsConfig config,
+  )
+  onTestConfig;
   final Future<void> Function(String id) onSetCurrent;
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final currentProvider = group.configs.any(
       (config) => config.id == currentConfigId,
@@ -201,7 +210,7 @@ class _TtsProviderGroupTile extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.titleSmall
-                                ?.copyWith(fontWeight: FontWeight.w700),
+                                ?.copyWith(fontWeight: OperitFontWeight.bold),
                           ),
                           const SizedBox(height: 2),
                           Text(
@@ -219,10 +228,10 @@ class _TtsProviderGroupTile extends StatelessWidget {
                         onPressed: onAddVoice,
                         style: SettingsControlStyles.sectionTextButton(),
                         icon: const Icon(Icons.playlist_add, size: 18),
-                        label: const Text('添加'),
+                        label: Text(l10n.settingsModelAddModelShort),
                       ),
                       SettingsEntityIconButton(
-                        tooltip: '编辑供应商',
+                        tooltip: l10n.speechEditProvider,
                         icon: Icons.edit_outlined,
                         onPressed: onEditProvider,
                       ),
@@ -278,8 +287,12 @@ class _TtsVoiceList extends StatelessWidget {
   final List<core_proxy.CoreOperitModelTtsConfigTtsConfig> configs;
   final String currentConfigId;
   final String? testingConfigId;
-  final void Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config) onEditConfig;
-  final Future<void> Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config) onTestConfig;
+  final void Function(core_proxy.CoreOperitModelTtsConfigTtsConfig config)
+  onEditConfig;
+  final Future<void> Function(
+    core_proxy.CoreOperitModelTtsConfigTtsConfig config,
+  )
+  onTestConfig;
   final Future<void> Function(String id) onSetCurrent;
 
   @override
@@ -324,6 +337,7 @@ class _TtsVoiceTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     return Material(
       color: current
@@ -358,7 +372,7 @@ class _TtsVoiceTile extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
+                        fontWeight: OperitFontWeight.bold,
                       ),
                     ),
                     const SizedBox(height: 3),
@@ -374,7 +388,7 @@ class _TtsVoiceTile extends StatelessWidget {
                 )
               else
                 SettingsEntityIconButton(
-                  tooltip: '试听',
+                  tooltip: l10n.speechPreview,
                   icon: Icons.volume_up_outlined,
                   onPressed: () {
                     onTest();
@@ -382,9 +396,12 @@ class _TtsVoiceTile extends StatelessWidget {
                 ),
               const SizedBox(width: 4),
               if (current)
-                const SettingsActivePill(label: '全局当前')
+                SettingsActivePill(label: l10n.speechGlobalActive)
               else
-                SettingsSetActiveButton(label: '设为全局', onPressed: onSetCurrent),
+                SettingsSetActiveButton(
+                  label: l10n.speechSetGlobal,
+                  onPressed: onSetCurrent,
+                ),
             ],
           ),
         ),
@@ -449,7 +466,7 @@ class _TtsMetaIcon extends StatelessWidget {
             tooltip,
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
               color: color,
-              fontWeight: FontWeight.w600,
+              fontWeight: OperitFontWeight.bold,
             ),
           ),
         ],

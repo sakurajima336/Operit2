@@ -1,8 +1,10 @@
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
+import '../../../../l10n/generated/app_localizations.dart';
 import '../../settings/components/SettingsControlStyles.dart';
 import 'ExtensionMotion.dart';
 import 'StoreDetailKit.dart';
@@ -87,15 +89,21 @@ class CreatorAccountCard extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(18, 18, 14, 14),
               child: _Identity(user: user, onLogout: requestConfirm),
             ),
-            message: '退出后将无法发布或管理市场内容。已安装的扩展不受影响，随时可以重新登录。',
-            confirmLabel: '退出登录',
+            message: AppLocalizations.of(context)!.creatorSignOutDescription,
+            confirmLabel: AppLocalizations.of(
+              context,
+            )!.settingsUserProfileLogout,
             onConfirm: onLogout,
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             child: Row(
               children: <Widget>[
-                for (var index = 0; index < stats.length; index += 1) ...<Widget>[
+                for (
+                  var index = 0;
+                  index < stats.length;
+                  index += 1
+                ) ...<Widget>[
                   if (index > 0) const SizedBox(width: 8),
                   Expanded(child: _StatTile(stat: stats[index])),
                 ],
@@ -136,7 +144,7 @@ class _Identity extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -152,7 +160,9 @@ class _Identity extends StatelessWidget {
                         ),
                       ),
                       StoreBadge(
-                        label: 'GitHub 已连接',
+                        label: AppLocalizations.of(
+                          context,
+                        )!.creatorGithubConnected,
                         icon: Icons.verified_user_outlined,
                         color: colorScheme.primaryContainer.withValues(
                           alpha: 0.7,
@@ -167,7 +177,9 @@ class _Identity extends StatelessWidget {
             const SizedBox(width: 8),
             if (compact)
               IconButton(
-                tooltip: '退出登录',
+                tooltip: AppLocalizations.of(
+                  context,
+                )!.settingsUserProfileLogout,
                 onPressed: onLogout,
                 icon: const Icon(Icons.logout_rounded),
               )
@@ -181,7 +193,9 @@ class _Identity extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                 ),
                 icon: const Icon(Icons.logout_rounded, size: 18),
-                label: const Text('退出'),
+                label: Text(
+                  AppLocalizations.of(context)!.settingsUserProfileLogout,
+                ),
               ),
           ],
         );
@@ -282,7 +296,7 @@ class _StatTile extends StatelessWidget {
         ? colorScheme.onSurfaceVariant
         : colorScheme.onSurface;
     final valueStyle = theme.textTheme.titleLarge?.copyWith(
-      fontWeight: FontWeight.w700,
+      fontWeight: OperitFontWeight.bold,
       color: valueColor,
     );
     return DecoratedBox(
@@ -362,14 +376,14 @@ class _SignedOut extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         Text(
-          '登录 GitHub，开始创作',
+          AppLocalizations.of(context)!.creatorSignInHeading,
           style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w700,
+            fontWeight: OperitFontWeight.bold,
           ),
         ),
         const SizedBox(height: 4),
         Text(
-          '发布插件、技能和 MCP，跟踪审核进度，接收评论与审核通知。',
+          AppLocalizations.of(context)!.creatorSignInDescription,
           style: theme.textTheme.bodySmall?.copyWith(
             color: colorScheme.onSurfaceVariant,
             height: 1.45,
@@ -381,7 +395,7 @@ class _SignedOut extends StatelessWidget {
       onPressed: onLogin,
       style: SettingsControlStyles.sectionFilledButton(),
       icon: const Icon(Icons.login_rounded, size: 18),
-      label: const Text('登录 GitHub'),
+      label: Text(AppLocalizations.of(context)!.creatorSignInGithub),
     );
     return DecoratedBox(
       decoration: storeHeroDecoration(theme),

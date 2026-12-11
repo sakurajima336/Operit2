@@ -111,6 +111,14 @@ fn render_reverse_stream_dispatch(objects: &[SourceObject]) -> String {
                 continue;
             };
             let construct_object = match &object.access {
+                ObjectAccess::RuntimeStorageConstruct => format!(
+                    "                let object = hostManager.runtimeStorageHost.clone().ok_or_else(|| operit_link::CoreLinkError::internal(\"Runtime storage host is required\")).map({}::withStorage);\n",
+                    object.full_type
+                ),
+                ObjectAccess::StorePathsRuntimeStorageConstruct => format!(
+                    "                let object = hostManager.runtimeStorageHost.clone().ok_or_else(|| operit_link::CoreLinkError::internal(\"Runtime storage host is required\")).map(|storage| {}::newWithStorage(operit_store::RuntimeStorePaths::RuntimeStorePaths::default(), storage));\n",
+                    object.full_type
+                ),
                 ObjectAccess::NewConstruct => format!(
                     "                let object = Ok::<{}, operit_link::CoreLinkError>({}::new());\n",
                     object.full_type, object.full_type
@@ -159,9 +167,17 @@ fn render_reverse_stream_dispatch(objects: &[SourceObject]) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let invoke = if method.returns_owned_future {
+                format!("                    let pending = {{\n{construct_object}                        object.map(|object| object.{}({call_args}))\n                    }};\n                    match pending {{\n                        Ok(pending) => pending.await.map_err(|error| operit_link::CoreLinkError::internal(error.to_string())),\n                        Err(error) => Err(error),\n                    }}\n", method.name)
+            } else {
+                format!("{construct_object}                match object {{\n                    Ok(object) => object.{}({call_args}).await.map_err(|error| operit_link::CoreLinkError::internal(error.to_string())),\n                    Err(error) => Err(error),\n                }}\n", method.name)
+            };
+            let session = if reverse.item_type.replace(' ', "") == "Vec<u8>" {
+                "operit_rslink_runtime::CoreReverseStreamSession::newWithDecoder(sender, completionReceiver, |value| match value { operit_link::CoreValue::Bytes(bytes) => Ok(bytes.to_vec()), other => operit_link::fromCoreValue(other) })"
+            } else { "operit_rslink_runtime::CoreReverseStreamSession::new(sender, completionReceiver)" };
             // Quote the raw target once. Debug-formatting an already formatted
             // string embeds literal quotes and disagrees with the recognizer.
-            output.push_str(&format!("        ({:?}, {:?}) => {{\n            let mut __core_args = operit_rslink_runtime::object_args(request.args.clone())?;\n{}            let (sender, input) = operit_rslink_runtime::core_reverse_stream_channel::<{}>();\n            let (completionSender, completionReceiver) = tokio::sync::oneshot::channel();\n            let hostManager = proxy.hostManager.clone();\n            let proxy = proxy.clone();\n            operit_host_api::HostRuntimeTaskSchedulerHost::scheduleHostRuntimeAsyncTask(operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost().as_ref(), \"core-rslinkrs-reverse-stream\", Box::new(move || Box::pin(async move {{\n                let result = async {{\n{}                match object {{\n                    Ok(object) => object.{}({}).await.map_err(|error| operit_link::CoreLinkError::internal(error.to_string())),\n                    Err(error) => Err(error),\n                }}\n                }}.await;\n                let _ = completionSender.send(result);\n            }}))).map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))?;\n            Ok(operit_rslink_runtime::CoreReverseStreamSession::new(sender, completionReceiver))\n        }}\n", object.object_id, method.name, decode_args, reverse.item_type, construct_object, method.name, call_args));
+            output.push_str(&format!("        ({:?}, {:?}) => {{\n            let mut __core_args = operit_rslink_runtime::object_args(request.args.clone())?;\n{}            let (sender, input) = operit_rslink_runtime::core_reverse_stream_channel::<{}>();\n            let (completionSender, completionReceiver) = tokio::sync::oneshot::channel();\n            let hostManager = proxy.hostManager.clone();\n            let proxy = proxy.clone();\n            operit_host_api::HostRuntimeTaskSchedulerHost::scheduleHostRuntimeAsyncTask(operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost().as_ref(), \"core-rslinkrs-reverse-stream\", Box::new(move || Box::pin(async move {{\n                let result = async {{\n{}                }}.await;\n                let _ = completionSender.send(result);\n            }}))).map_err(|error| operit_link::CoreLinkError::internal(error.to_string()))?;\n            Ok({session})\n        }}\n", object.object_id, method.name, decode_args, reverse.item_type, invoke));
         }
     }
     output.push_str("        _ => Err(operit_link::CoreLinkError::new(\"REVERSE_STREAM_NOT_FOUND\", \"reverse stream method is not declared by this proxy\")),\n    }\n}\n\n");
@@ -360,7 +376,7 @@ mod reverse_stream_target_tests {
     #[test]
     fn reverse_stream_recognition_and_dispatch_use_same_unquoted_target() {
         for (schema, method, access) in [
-            ("repository.runtimeStorageRepository", "writeBytesStream", ObjectAccess::NewConstruct),
+            ("repository.runtimeStorageRepository", "writeBytesStream", ObjectAccess::RuntimeStorageConstruct),
             ("services.syncBlobTransferManager", "syncReceiveBlob", ObjectAccess::ResultContextRefGetInstanceConstruct),
             ("services.archiveTransferManager", "writeArchiveUpload", ObjectAccess::ResultContextRefGetInstanceConstruct),
             ("services.runtimeBrowserService", "submitBrowserInteractions", ObjectAccess::ContextRefGetInstanceConstruct),
@@ -384,9 +400,11 @@ mod reverse_stream_target_tests {
                 }],
             };
             let generated = render_reverse_stream_dispatch(&[object]);
+            assert!(generated.contains("CoreValue::Bytes(bytes) => Ok(bytes.to_vec())"));
             let pattern = format!("({target:?}, {method:?})");
             if schema == "repository.runtimeStorageRepository" {
-                assert!(generated.contains("Ok::<TestService, operit_link::CoreLinkError>(TestService::new())"));
+                assert!(generated.contains("hostManager.runtimeStorageHost.clone().ok_or_else"));
+                assert!(generated.contains(".map(TestService::withStorage)"));
             }
             if schema == "chatRuntimeHolderMain" {
                 assert!(generated.contains("proxy.chatRuntimeHolderMain.lock().await"));

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::sqliteParams;
 use crate::PluginExtensions::{decodePluginExtensions, encodePluginExtensions};
 use crate::PreferencesDataStore::StateFlow;
@@ -36,10 +38,51 @@ impl ChatDao {
         )
     }
 
+    /// Observes per-conversation message counts, so metadata-only views can
+    /// recognize empty conversations without hydrating message rows.
+    pub fn getMessageCountsByChatId(
+        &self,
+    ) -> Result<StateFlow<HashMap<String, i64>>, SqliteStoreError> {
+        let sql = "SELECT chatId, COUNT(*) AS messageCount FROM messages GROUP BY chatId".to_string();
+        let stateFlow = StateFlow::new(self.selectMessageCounts(&sql)?);
+        let stateFlowForObserver = stateFlow.clone();
+        self.store.addInvalidationObserver(move |store| {
+            stateFlowForObserver.set_value(ChatDao::new(store.clone()).selectMessageCounts(&sql)?);
+            Ok(())
+        })?;
+        Ok(stateFlow)
+    }
+
+    /// Loads per-conversation message counts directly from persistent storage.
+    pub fn getMessageCountsByChatIdDirectly(
+        &self,
+    ) -> Result<HashMap<String, i64>, SqliteStoreError> {
+        self.selectMessageCounts("SELECT chatId, COUNT(*) AS messageCount FROM messages GROUP BY chatId")
+    }
+
+    fn selectMessageCounts(&self, sql: &str) -> Result<HashMap<String, i64>, SqliteStoreError> {
+        let mut messageCounts = HashMap::new();
+        for row in self.store.queryRows(sql, sqliteParams![])? {
+            messageCounts.insert(row.get("chatId")?, row.get("messageCount")?);
+        }
+        Ok(messageCounts)
+    }
+
     pub fn getChatById(&self, chatId: &str) -> Result<Option<ChatEntity>, SqliteStoreError> {
         self.store
             .queryOne("SELECT * FROM chats WHERE id = ?1", sqliteParams![chatId])?
             .map(|row| mapChatEntity(&row))
+            .transpose()
+    }
+
+    /// Selects the latest active history by activity, using sidebar order to break ties.
+    pub fn getMostRecentChatId(&self) -> Result<Option<String>, SqliteStoreError> {
+        self.store
+            .queryOne(
+                "SELECT id FROM chats ORDER BY updatedAt DESC, pinned DESC, displayOrder ASC, id ASC LIMIT 1",
+                sqliteParams![],
+            )?
+            .map(|row| row.get("id"))
             .transpose()
     }
 

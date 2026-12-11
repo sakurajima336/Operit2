@@ -64,18 +64,10 @@ pub(crate) fn send_request(chat_history: Vec<PromptTurn>) -> SendMessageRequest 
 }
 
 pub(crate) fn tool_image_request(image: &TestImage) -> SendMessageRequest {
+    use operit_model::MessagePart::MessagePart;
     let mut request = send_request(vec![
-        PromptTurn::new(
-            PromptTurnKind::TOOL_CALL,
-            "<tool name=\"read_file\"><param name=\"path\">/tmp/image.png</param></tool>",
-        ),
-        PromptTurn::new(
-            PromptTurnKind::TOOL_RESULT,
-            format!(
-                "<tool_result name=\"read_file\"><content>tool text{}</content></tool_result>",
-                image.link()
-            ),
-        ),
+        PromptTurn::from_parts(PromptTurnKind::ASSISTANT, vec![MessagePart::nativeToolCall("call".into(), "call-id".into(), "read_file".into(), operit_model::MessagePartData::ToolCallArguments::from_provider(serde_json::json!({"path":"/tmp/image.png"})).unwrap())]),
+        PromptTurn::from_parts(PromptTurnKind::TOOL_RESULT, vec![MessagePart::toolResult("result".into(), 0, Some("call-id".into()), "read_file".into(), "success".into(), format!("tool text{}", image.link()))]),
     ]);
     request.available_tools = vec![ToolPrompt::new(
         "read_file".to_string(),
@@ -135,6 +127,15 @@ impl ProviderRuntimeSupport for TestRuntimeSupport {
         Err("test runtime does not expose model bindings".to_string())
     }
 
+    /// Uses the fixture's functional binding for conversations without persisted overrides.
+    fn modelBindingForChat(
+        &self,
+        _chatId: Option<&str>,
+        functionType: FunctionType,
+    ) -> Result<ProviderFunctionModelBinding, String> {
+        self.modelBindingForFunction(functionType)
+    }
+
     /// Returns no model configuration in the isolated test runtime.
     fn resolvedModelConfig(
         &self,
@@ -144,12 +145,61 @@ impl ProviderRuntimeSupport for TestRuntimeSupport {
         Err("test runtime does not expose model configuration".to_string())
     }
 
+    /// Reports that no auxiliary recognition model is configured in this fixture.
+    fn modelCapabilitiesForFunction(
+        &self,
+        _functionType: FunctionType,
+    ) -> Result<Option<operit_model::ModelConfigData::ModelCapabilities>, String> {
+        Ok(None)
+    }
+
     /// Returns no provider profile in the isolated test runtime.
     fn providerProfile(
         &self,
         _providerId: &str,
     ) -> Result<ProviderProfile, String> {
         Err("test runtime does not expose provider profiles".to_string())
+    }
+
+    /// Rejects pool reservation in the media-only test runtime.
+    fn reserveProviderApiKey(&self, _providerId: &str) -> Result<String, String> {
+        Err("test runtime does not expose API key pools".to_string())
+    }
+
+    /// Rejects feedback in the media-only test runtime.
+    fn reportProviderApiKey(&self, _: &str, _: &str, _: i64,
+        _: crate::chat::llmprovider::ApiKeyProvider::ApiKeyOutcome) -> Result<(), String> {
+        Err("test runtime does not expose API key pools".to_string())
+    }
+
+    fn toolPkgProviderCredential(
+        &self,
+        _providerTypeId: &str,
+        _providerId: &str,
+        _endpoint: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send + '_>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn toolPkgProviderAuthContext(
+        &self,
+        _providerTypeId: &str,
+        _providerId: &str,
+        _endpoint: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<crate::runtime_support::ProviderToolPkgAuthContext>,
+                        String,
+                    >,
+            > + Send
+            + '_,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
     }
 
     /// Reports that no package AI provider is registered in the test runtime.

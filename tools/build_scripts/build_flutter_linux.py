@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from app_build_options import add_app_build_options, apply_app_build_options, flutter_build_options
+
 import argparse
 import sys
 from pathlib import Path
@@ -10,10 +12,10 @@ from common import (
     compress_tar_gz,
     flutter_command,
     flutter_pub_get,
+    prepare_plugin_assets,
     host_arch,
     run,
 )
-
 
 # Parses command-line options for the Linux Flutter build.
 def parse_args() -> argparse.Namespace:
@@ -22,14 +24,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--build-number")
     parser.add_argument("--archive-path", type=Path)
     parser.add_argument("--enforce-lockfile", action="store_true")
+    add_app_build_options(parser)
     return parser.parse_args()
 
 
 # Builds the Linux Flutter app and writes a release archive.
 def main() -> int:
     args = parse_args()
+    apply_app_build_options(args)
+    prepare_plugin_assets(flutter_assets=True)
     flutter_pub_get(enforce_lockfile=args.enforce_lockfile)
     command = [flutter_command(), "build", "linux", "--release", "--no-pub"]
+    command.extend(flutter_build_options(args))
     if args.build_name:
         command.extend(["--build-name", args.build_name])
     if args.build_number:

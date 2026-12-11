@@ -29,6 +29,9 @@ pub struct PeerHostConfig {
     #[serde(default)]
     pub transports: Vec<operit_peer_link::PeerTransport>,
     pub discoveryEnabled: bool,
+    /// Optional generic directory; saved atomically with listener settings.
+    #[serde(default)]
+    pub discovery: Option<PeerDiscoveryConfig>,
     /// Automatic reuses an assigned port or requests a new one on collision.
     /// Fixed requires a nonzero port and never changes it after a bind failure.
     pub portMode: PeerHostPortMode,
@@ -40,6 +43,42 @@ pub enum PeerHostPortMode {
     Automatic,
     #[serde(rename = "fixed")]
     Fixed,
+}
+
+/// Optional directory shared by a discovery group; independent of any VPN.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDiscoveryConfig {
+    pub directoryUrl: String,
+    /// Discovery-only credential, never a pairing or Space authorization secret.
+    pub groupKey: String,
+    /// Used only when this node hosts the directory (directoryUrl is empty).
+    pub listenPort: u16,
+}
+impl Default for PeerDiscoveryConfig {
+    fn default() -> Self {
+        Self { directoryUrl: String::new(), groupKey: String::new(), listenPort: 37196 }
+    }
+}
+impl PeerDiscoveryConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.groupKey.is_empty() && !(16..=128).contains(&self.groupKey.len()) {
+            return Err("Discovery group key must contain 16–128 bytes".into());
+        }
+        if !self.directoryUrl.is_empty() {
+            let url = url::Url::parse(&self.directoryUrl).map_err(|_| "Invalid discovery directory URL")?;
+            if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
+                || !url.username().is_empty() || url.password().is_some()
+                || url.query().is_some() || url.fragment().is_some()
+                || !matches!(url.path(), "" | "/") || self.directoryUrl.len() > 2048 {
+                return Err("Discovery directory must be an HTTP(S) origin without credentials or a path".into());
+            }
+            if self.groupKey.is_empty() { return Err("Discovery directory requires a group key".into()); }
+        }
+        if self.directoryUrl.is_empty() && (self.groupKey.is_empty() || self.listenPort == 0) {
+            return Err("Hosting a discovery directory requires a group key and a nonzero port".into());
+        }
+        Ok(())
+    }
 }
 
 /// 配对服务沿用原版本及原入站/出站凭证，不按重构后的传输实现另分版本。
@@ -131,6 +170,7 @@ impl PeerStateStore {
             0 => {
                 if preferences.entries().is_empty() {
                     let initial = PeerHostConfig {
+                        discovery: None,
                         bindAddress: "0.0.0.0:0".into(),
                         transports: vec![PeerTransport::Http, PeerTransport::WebSocket],
                         discoveryEnabled: true,
@@ -263,6 +303,27 @@ impl PeerStateStore {
     /// Reads the complete preference object for schema and multi-field mutations.
     fn preferences(&self, path: &str) -> Result<Preferences, String> {
         self.store(path).data().map_err(|error| error.to_string())
+    }
+
+    /// Reads operator-disabled automatic edges from node-local configuration for the current Space.
+    pub(crate) fn blockedAutomaticConnections(&self, space: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        let prefs = self.preferences(RUNTIME_LINK_ACCESS_HOST_CONFIG_PATH)?;
+        let blocked = prefs.get(&stringPreferencesKey("automaticConnectionBlocks"))
+            .cloned().map(serde_json::from_value::<BTreeMap<String, String>>).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        Ok(blocked.into_iter().filter_map(|(node, scope)| (scope == space).then_some(node)).collect())
+    }
+
+    /// Keeps explicit edge removal separate from Space membership and manual pairing credentials.
+    pub(crate) fn setAutomaticConnectionBlocked(&self, node: &str, space: &str, blocked: bool) -> Result<(), String> {
+        self.store(RUNTIME_LINK_ACCESS_HOST_CONFIG_PATH).try_edit_result(|prefs| {
+            let key = stringPreferencesKey("automaticConnectionBlocks");
+            let mut entries = prefs.get(&key).cloned().map(serde_json::from_value::<BTreeMap<String, String>>)
+                .transpose()?.unwrap_or_default();
+            entries.retain(|_, scope| scope == space);
+            if blocked { entries.insert(node.into(), space.into()); } else { entries.remove(node); }
+            prefs.set(&key, serde_json::to_value(entries)?);
+            Ok::<(), PreferencesDataStoreError>(())
+        }).map_err(|e| e.to_string())
     }
     /// Deletes old approval state without decoding it; also invalidates shared snapshots.
     pub(crate) fn clearSpaceApprovals(&self) -> Result<(), String> {
@@ -624,9 +685,27 @@ impl PeerStateStore {
     }
     /// Saves explicit listener settings without removing unrelated preference keys.
     pub fn saveHostConfig(&self, config: &PeerHostConfig) -> Result<(), String> {
+        if let Some(discovery) = &config.discovery { discovery.validate()?; }
         self.store(RUNTIME_LINK_ACCESS_HOST_CONFIG_PATH)
             .try_edit_result(|preferences| writeHostConfigPreferences(preferences, config))
             .map_err(|error: PreferencesDataStoreError| error.to_string())
+    }
+
+    /// Reads private relay registration independently of local listener preferences.
+    pub fn relayConfig(&self) -> Result<Option<operit_peer_link::relay_protocol::RelayConfig>, String> {
+        let preferences = self.preferences(RUNTIME_LINK_ACCESS_HOST_CONFIG_PATH)?;
+        preferences.get(&stringPreferencesKey("relayConfig"))
+            .map(|value| serde_json::from_value(value.clone()).map_err(|error| error.to_string()))
+            .transpose().map(Option::flatten)
+    }
+
+    /// Preserves the receiver identity across restarts without exporting it in device invitations.
+    pub fn saveRelayConfig(&self, config: &Option<operit_peer_link::relay_protocol::RelayConfig>) -> Result<(), String> {
+        let value = serde_json::to_value(config).map_err(|error| error.to_string())?;
+        self.store(RUNTIME_LINK_ACCESS_HOST_CONFIG_PATH).try_edit_result(|preferences| {
+            preferences.set(&stringPreferencesKey("relayConfig"), value);
+            Ok::<_, PreferencesDataStoreError>(())
+        }).map_err(|error| error.to_string())
     }
 
     /// 从原入站/出站文件分别读取授权，只在 UI 投影中按节点归并，不合并凭证或反向授权。
@@ -648,11 +727,11 @@ impl PeerStateStore {
         {
             validateCredential(record.pairingServiceVersion, &record.sessionSecret)?;
             if record.deviceId != localNodeId
-                || record.endpoint.is_empty()
+                || (record.endpoint.is_empty() && record.transport != "ice")
                 || record.sessionId.is_empty()
                 || !matches!(
                     record.transport.as_str(),
-                    "http" | "ws" | "tcp" | "serial" | "bluetooth"
+                    "http" | "ws" | "tcp" | "serial" | "bluetooth" | "relay" | "ice"
                 )
             {
                 return Err("Invalid outbound peer identity or transport".into());
@@ -739,6 +818,7 @@ fn writeHostConfigPreferences(
     for (key, value) in [
         ("bindAddress", Value::String(config.bindAddress.clone())),
         ("discoveryEnabled", Value::Bool(config.discoveryEnabled)),
+        ("networkDiscovery", serde_json::to_value(&config.discovery)?),
         ("transports", serde_json::to_value(&config.transports)?),
         ("portMode", serde_json::to_value(config.portMode)?),
         ("updatedAt", Value::from(config.updatedAt)),
@@ -763,6 +843,7 @@ fn decodeHostConfig(preferences: &Preferences) -> Result<PeerHostConfig, String>
             .ok_or_else(|| format!("Peer host config is missing {key}"))?;
         fields.insert(key.to_owned(), value.clone());
     }
+    fields.insert("discovery".into(), preferences.get(&stringPreferencesKey("networkDiscovery")).cloned().unwrap_or(Value::Null));
     serde_json::from_value(Value::Object(fields)).map_err(|error| error.to_string())
 }
 
@@ -1551,6 +1632,7 @@ mod tests {
             writeHostConfigPreferences(
                 &mut preferences,
                 &PeerHostConfig {
+                    discovery: None,
                     bindAddress: address.into(),
                     transports: transports.clone(),
                     discoveryEnabled: discovery,

@@ -1,7 +1,7 @@
 import type { DomainInput, DomainOperation, DomainOutput } from "./api";
-import { executeDomain, resolveConfiguration, dispatch as executeRequest, combinePrompts, resolveMemoryOwner, parseOwner } from "./operations";
+import { executeDomain, isRepositoryDomainOperation, dispatch as executeRequest, combinePrompts, resolveMemoryOwner, parseOwner } from "./operations";
 import type { ChatConfigurationService } from "./domain";
-import { parseDomainPayload } from "./domain";
+import { parseDomainPayload, resolveChatConfiguration } from "./domain";
 import { listBindableChats } from "./chat-binding-catalog";
 import { parseChatSelection } from "./chat-bindings";
 import { MemoryJobRunner } from "./memory-jobs/scheduler";
@@ -14,6 +14,8 @@ import { createSelectionApplication, readSelectionReferences, readThemeChoices, 
 import { independentConfigurations } from "./selection-settings";
 import { getRepository, recoverRepository } from "./repository-runtime";
 import type { InitializationRecoverySource } from "./storage/initialization";
+import { traceCharacterLoad } from "./diagnostics";
+import { groupAvatarUri } from "./group-avatar-image";
 export { connectDirectorySources } from "./repository-runtime";
 
 export interface CharacterCardsService extends ChatConfigurationService {
@@ -48,6 +50,7 @@ export function createCharacterCardsService(
 ): CharacterCardsService {
   const jobs = new MemoryJobRunner(owner),
     application = createSelectionApplication(configurations);
+  const conversationUserPreferences = new Map<string, Promise<string>>();
   /** Validates refs before any selection mutation and applies configs only after actual file/native acknowledgement. */
   function dispatchRequest<R extends Request>(
     request: R,
@@ -99,12 +102,12 @@ export function createCharacterCardsService(
     );
   }
   const service: CharacterCardsService = {
+    groupAvatar: groupAvatarUri,
     /** Applies the exact persisted actor through the same validated operations used by explicit selection. */
     async activateChatSelection(chatId: string): Promise<void> {
       requireId(chatId, "chat id");
       const binding = await owner.chatBindings.findChatBinding(chatId);
-      if (binding === null) return;
-      const selection = parseChatSelection(binding.selection);
+      const selection = parseChatSelection(binding === null ? "model:chat" : binding.selection);
       switch (selection.kind) {
         case "card": await service.dispatchDomain("activePrompt.setCard", { id: selection.id }); break;
         case "group": await service.dispatchDomain("activePrompt.setGroup", { id: selection.id }); break;
@@ -115,6 +118,25 @@ export function createCharacterCardsService(
     runMemoryJobs: () => jobs.tick(),
     /** Reads only the metadata flags needed by prompt composition. */
     readGlobalMemoryPreferences: () => owner.readGlobalMemoryPreferences(),
+    /** Pins exact USER.md bytes for this runtime's conversation, role and owner; unbound reads stay current. */
+    readConversationUserPreferences(chatId, participantId, ownerKey) {
+      if (chatId === null) return service.dispatchDomain("memory.user.read", { ownerKey }).then(
+        /** Returns current document bytes when there is no conversation identity to retain. */
+        document => document.content,
+      );
+      const key = JSON.stringify([chatId, participantId, ownerKey]);
+      const existing = conversationUserPreferences.get(key);
+      if (existing !== undefined) return existing;
+      const pending = service.dispatchDomain("memory.user.read", { ownerKey }).then(
+        /** Retains empty profiles as well as populated documents without normalizing their bytes. */
+        document => document.content,
+      ).catch(
+        /** Removes an unsuccessful read while propagating its original error to all waiting callers. */
+        error => { conversationUserPreferences.delete(key); throw error; },
+      );
+      conversationUserPreferences.set(key, pending);
+      return pending;
+    },
     /** Reads only the selected character and its owned relations. */
     getCharacter: (id) => owner.getCharacter(id),
     /** Reads only the selected group and its saved membership. */
@@ -138,6 +160,8 @@ export function createCharacterCardsService(
       operation: K,
       input: DomainInput<K>,
     ): Promise<DomainOutput<K>> {
+      if (!isRepositoryDomainOperation(operation))
+        return resolveChatConfiguration(parseDomainPayload("chat.configuration.resolve", input), service) as Promise<DomainOutput<K>>;
       switch (operation) {
         case "snapshot":
           return owner.readConfigurationSnapshot() as Promise<DomainOutput<K>>;
@@ -145,8 +169,6 @@ export function createCharacterCardsService(
           const { chatId } = parseDomainPayload("chat.configuration.binding.find", input);
           return owner.chatBindings.findChatBinding(chatId) as Promise<DomainOutput<K>>;
         }
-        case "chat.configuration.resolve":
-          return resolveConfiguration(parseDomainPayload("chat.configuration.resolve", input), service) as Promise<DomainOutput<K>>;
         case "character.combine": {
           const { id, promptFunctionType = "CHAT", additionalTagIds = [] } = parseDomainPayload("character.combine", input);
           return combinePrompts(id, additionalTagIds, promptFunctionType, owner)
@@ -255,12 +277,12 @@ export async function recoverService(source: InitializationRecoverySource | null
 
 /** Dispatches a UI operation only after the retained initialization has succeeded. */
 export async function dispatch<R extends Request>(request: R): Promise<RequestOutput<R>> {
-  return (await getService()).dispatch(request);
+  return traceCharacterLoad(3, "main.request." + request.action, async () => (await getService()).dispatch(request));
 }
 
 /** Executes a typed domain method on the same initialized business service. */
 export async function dispatchDomain<K extends DomainOperation>(operation: K, input: DomainInput<K>): Promise<DomainOutput<K>> {
-  return (await getService()).dispatchDomain(operation, input);
+  return traceCharacterLoad(3, "main.domain." + operation, async () => (await getService()).dispatchDomain(operation, input));
 }
 
 /** Advances genuine memory jobs through the one retained main-runtime business service. */

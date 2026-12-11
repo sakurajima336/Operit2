@@ -14,6 +14,10 @@ const chat: ChatPort = {
   send(request) { return Tools.Chat.sendMessageStreaming(request); },
   /** Uses authenticated package ownership for native cancellation. */
   cancel(chatId) { return Tools.Chat.cancel(chatId); },
+  async closeIdleTerminal(sessionId, sessionName) {
+    const result = await Tools.System.terminal.closeIfIdle(sessionId, sessionName);
+    if (result.sessionId !== sessionId || result.success !== true) throw new Error("Terminal close was not confirmed");
+  },
   /** Reads the structured processing flag without using the visible chat selection. */
   async isProcessing(chatId) {
     const result = await Tools.Chat.agentStatus(chatId);
@@ -60,7 +64,9 @@ export function decodeRequest(value: unknown): Request {
       if (typeof input.interrupt !== "boolean") throw new Error("interrupt must be boolean");
       return { action: "send", parentChatId, agentId: requireText(input.agentId, "agentId"), message: requireText(input.message, "message"), interrupt: input.interrupt };
     }
-    case "close": return { action: "close", parentChatId, agentId: requireText(input.agentId, "agentId") };
+    case "close":
+    case "close_if_completed":
+    case "release_idle_terminals": return { action: input.action, parentChatId, agentId: requireText(input.agentId, "agentId") };
     default: throw new Error("Unknown subagent operation");
   }
 }
@@ -70,7 +76,19 @@ export async function receive(value: unknown): Promise<Response> {
   return owner().request(decodeRequest(value));
 }
 
+/** Handles settings and occupancy in the same retained owner as execution admission. */
+export async function capacityRequest(value: unknown) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid capacity request");
+  const input = value as Record<string, unknown>;
+  if (input.action === "get") return owner().capacity();
+  if (input.action === "set") return owner().setLimit(input.limit);
+  if (input.action === "get_settings") return owner().getSettings();
+  if (input.action === "set_settings") return owner().setSettings(input.settings);
+  throw new Error("Unknown capacity operation");
+}
+
 /** Declares handlers during module evaluation so targeted main-runtime IPC can initialize the service. */
 export function registerService(): void {
   ToolPkg.ipc.on<unknown, Response>(CHANNEL, receive);
+  ToolPkg.ipc.on("subagents.capacity", capacityRequest);
 }

@@ -58,50 +58,24 @@ class _MCPImportDialogState extends State<MCPImportDialog> {
     super.dispose();
   }
 
+  /// Builds the import dialog with a width-aware mode selector.
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     return AlertDialog(
       icon: const Icon(Icons.cloud_outlined),
       title: const Text('添加 MCP'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
+      content: SizedBox(
+        width: 520,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              SegmentedButton<_MCPImportMode>(
-                segments: const <ButtonSegment<_MCPImportMode>>[
-                  ButtonSegment<_MCPImportMode>(
-                    value: _MCPImportMode.zip,
-                    icon: Icon(Icons.archive_outlined),
-                    label: Text('ZIP'),
-                  ),
-                  ButtonSegment<_MCPImportMode>(
-                    value: _MCPImportMode.github,
-                    icon: Icon(Icons.code),
-                    label: Text('GitHub'),
-                  ),
-                  ButtonSegment<_MCPImportMode>(
-                    value: _MCPImportMode.config,
-                    icon: Icon(Icons.data_object),
-                    label: Text('配置'),
-                  ),
-                  ButtonSegment<_MCPImportMode>(
-                    value: _MCPImportMode.form,
-                    icon: Icon(Icons.tune_outlined),
-                    label: Text('表单'),
-                  ),
-                ],
-                selected: <_MCPImportMode>{_mode},
-                onSelectionChanged: _busy
-                    ? null
-                    : (value) {
-                        setState(() {
-                          _mode = value.single;
-                        });
-                      },
+              _MCPImportModeSelector(
+                mode: _mode,
+                enabled: !_busy,
+                onChanged: (mode) => setState(() => _mode = mode),
               ),
               const SizedBox(height: 16),
               Text(
@@ -450,6 +424,96 @@ class _MCPImportDialogState extends State<MCPImportDialog> {
   }
 }
 
+/// Keeps the segmented selector readable at the available width and text scale.
+class _MCPImportModeSelector extends StatelessWidget {
+  /// Creates the selector for the current import mode.
+  const _MCPImportModeSelector({
+    required this.mode,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final _MCPImportMode mode;
+  final bool enabled;
+  final ValueChanged<_MCPImportMode> onChanged;
+
+  static const _options = <(_MCPImportMode, String, IconData)>[
+    (_MCPImportMode.zip, 'ZIP', Icons.archive_outlined),
+    (_MCPImportMode.github, 'GitHub', Icons.code),
+    (_MCPImportMode.config, '配置', Icons.data_object),
+    (_MCPImportMode.form, '表单', Icons.tune_outlined),
+  ];
+
+  /// Fits the original segments or arranges compact segments to fit the labels.
+  @override
+  Widget build(BuildContext context) {
+    final painter = TextPainter(
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+    final labelStyle = Theme.of(context).textTheme.labelLarge;
+    var widestLabel = 0.0;
+    for (final (_, label, _) in _options) {
+      painter.text = TextSpan(text: label, style: labelStyle);
+      painter.layout();
+      if (painter.width > widestLabel) widestLabel = painter.width;
+    }
+    painter.dispose();
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final slot = constraints.maxWidth / _options.length;
+        // The standard segments reserve 28 for padding, 18 for the icon and
+        // 8 for its gap. Compact segments only need their label and padding.
+        if (slot >= widestLabel + 54) {
+          return _buildSegments(_options, showIcons: true);
+        }
+        if (slot >= widestLabel + 16) return _buildSegments(_options);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildSegments(_options.take(2)),
+            _buildSegments(_options.skip(2)),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Shares the same selected mode across all segments and rows.
+  Widget _buildSegments(
+    Iterable<(_MCPImportMode, String, IconData)> options, {
+    bool showIcons = false,
+  }) {
+    return SegmentedButton<_MCPImportMode>(
+      segments: [
+        for (final (value, label, icon) in options)
+          ButtonSegment(
+            value: value,
+            label: Text(label, maxLines: 1, softWrap: false),
+            icon: showIcons ? Icon(icon) : null,
+          ),
+      ],
+      selected: {if (options.any((option) => option.$1 == mode)) mode},
+      emptySelectionAllowed: true,
+      showSelectedIcon: showIcons,
+      style: showIcons
+          ? null
+          : const ButtonStyle(
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 8),
+              ),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+      onSelectionChanged: enabled
+          ? (selection) {
+              if (selection.isNotEmpty) onChanged(selection.single);
+            }
+          : null,
+    );
+  }
+}
+
 class _ZipPickerRow extends StatelessWidget {
   const _ZipPickerRow({
     required this.file,
@@ -502,6 +566,7 @@ class _MCPFormConfigPaneState extends State<MCPFormConfigPane> {
   final _commandController = TextEditingController();
   final _argsController = TextEditingController();
   final _urlController = TextEditingController();
+  final _bearerTokenController = TextEditingController();
   final _headersController = TextEditingController();
   final _envController = TextEditingController();
 
@@ -514,6 +579,7 @@ class _MCPFormConfigPaneState extends State<MCPFormConfigPane> {
     _commandController.dispose();
     _argsController.dispose();
     _urlController.dispose();
+    _bearerTokenController.dispose();
     _headersController.dispose();
     _envController.dispose();
     super.dispose();
@@ -534,6 +600,7 @@ class _MCPFormConfigPaneState extends State<MCPFormConfigPane> {
             commandController: _commandController,
             argsController: _argsController,
             urlController: _urlController,
+            bearerTokenController: _bearerTokenController,
             headersController: _headersController,
             envController: _envController,
             onRemoteChanged: (value) {
@@ -557,12 +624,14 @@ class _MCPFormConfigPaneState extends State<MCPFormConfigPane> {
       return;
     }
     final serverId = _serverIdController.text.trim();
+    final bearerToken = _bearerTokenController.text.trim();
     final config = <String, Object?>{
       'mcpServers': <String, Object?>{
         serverId: _remote
             ? <String, Object?>{
                 'url': _urlController.text.trim(),
                 'type': _type,
+                if (bearerToken.isNotEmpty) 'bearerToken': bearerToken,
                 'headers': _parseMapLines(_headersController.text),
                 'disabled': false,
                 'autoApprove': <String>[],
@@ -652,6 +721,7 @@ class _FormConfigPane extends StatelessWidget {
     required this.commandController,
     required this.argsController,
     required this.urlController,
+    required this.bearerTokenController,
     required this.headersController,
     required this.envController,
     required this.onRemoteChanged,
@@ -665,6 +735,7 @@ class _FormConfigPane extends StatelessWidget {
   final TextEditingController commandController;
   final TextEditingController argsController;
   final TextEditingController urlController;
+  final TextEditingController bearerTokenController;
   final TextEditingController headersController;
   final TextEditingController envController;
   final ValueChanged<bool> onRemoteChanged;
@@ -734,6 +805,13 @@ class _FormConfigPane extends StatelessWidget {
                     }
                   }
                 : null,
+          ),
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: bearerTokenController,
+            enabled: enabled,
+            obscureText: true,
+            decoration: const InputDecoration(labelText: 'Bearer Token'),
           ),
           const SizedBox(height: 12),
           TextFormField(

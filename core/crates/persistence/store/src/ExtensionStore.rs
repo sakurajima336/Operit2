@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 
 use crate::PreferencesDataStore::{stringPreferencesKey, CoreNodeStateStore, PreferencesDataStore};
 use crate::RuntimeFileSyncStore::RuntimeFileSyncStore;
-use crate::RuntimeStorageHost::defaultRuntimeStorageHost;
 
 static CATALOG_REVISION: OnceLock<crate::PreferencesDataStore::MutableStateFlow<i64>> =
     OnceLock::new();
@@ -30,6 +29,30 @@ pub fn notifyCatalogChanged() {
 }
 
 pub const SPACE_EXTENSION_RECORDS: &str = "runtime/extensions/space/records";
+
+/// Reserved staging names used by skill archive imports, including older releases.
+pub const SKILL_IMPORT_TEMP_PREFIX: &str = ".import_tmp_";
+
+/// Defines the installation precedence shared by every extension loader.
+pub const EXTENSION_LOAD_SCOPES: [&str; 2] = ["space", "device"];
+
+/// Separates effective installations from preserved local duplicates.
+#[derive(Default)]
+pub struct ExtensionSelection {
+    pub records: Vec<ExtensionRecord>,
+    pub shadowed: Vec<ExtensionRecord>,
+}
+
+impl ExtensionSelection {
+    /// Admits published shared sources and excludes shadowed local sources before parsing.
+    pub fn sourceFilter(&self, scope: &str) -> impl Fn(&str) -> bool + '_ {
+        let shared = scope == "space";
+        let records = if shared { &self.records } else { &self.shadowed };
+        let sources = records.iter().filter(|record| record.scope == scope)
+            .map(|record| record.sourceName.as_str()).collect::<std::collections::BTreeSet<_>>();
+        move |source| sources.contains(source) == shared
+    }
+}
 
 /// Atomic installation ownership and configuration. Embedded bytes only support legacy migration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,10 +82,6 @@ pub struct ExtensionStore {
 }
 
 impl ExtensionStore {
-    /// Opens the registered runtime storage host, without platform-specific storage branches.
-    pub fn default() -> Self {
-        Self::new(defaultRuntimeStorageHost())
-    }
 
     /// Opens an explicit host for isolated runtimes and tests.
     pub fn new(storage: Arc<dyn RuntimeStorageHost>) -> Self {
@@ -258,30 +277,79 @@ impl ExtensionStore {
     pub fn records(&self, kind: &str) -> Result<Vec<ExtensionRecord>, String> {
         Self::root(kind, "device")?;
         let mut records = Vec::new();
-        for scope in ["device", "space"] {
-            for entry in self
-                .storage
-                .list(&format!("runtime/extensions/{scope}/records"))
-                .map_err(|e| e.to_string())?
-            {
-                let name = entry
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .ok_or("Invalid extension record path")?;
-                if !name.starts_with(&format!("{kind}-")) {
+        for scope in EXTENSION_LOAD_SCOPES {
+            let directory = format!("runtime/extensions/{scope}/records");
+            let prefix = format!("{directory}/{kind}-");
+            for entry in self.storage.list(&directory).map_err(|e| e.to_string())? {
+                let hash = entry.path.strip_prefix(&prefix).and_then(|name| name.strip_suffix(".json"));
+                if !hash.is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }) {
                     continue;
                 }
                 if entry.isDirectory {
                     return Err("An extension record cannot be a directory".to_string());
                 }
-                let record = self.readRecord(&entry.path)?;
-                if record.kind == kind {
-                    records.push(record);
-                }
+                records.push(self.readRecord(&entry.path)?);
             }
         }
         Ok(records)
+    }
+
+    /// Selects one installation per identity without deleting or merging local data.
+    pub fn selection(&self, kind: &str) -> Result<ExtensionSelection, String> {
+        let mut selected = std::collections::BTreeSet::new();
+        let mut records = Vec::new();
+        let mut shadowed = Vec::new();
+        for record in self.records(kind)? {
+            if selected.insert(record.id.clone()) {
+                records.push(record);
+            } else {
+                shadowed.push(record);
+            }
+        }
+        Ok(ExtensionSelection { records, shadowed })
+    }
+
+    /// Returns the same effective owners used by direct identity lookups.
+    pub fn activeRecords(&self, kind: &str) -> Result<Vec<ExtensionRecord>, String> {
+        Ok(self.selection(kind)?.records)
+    }
+
+    /// Repairs legacy imports registered against a temporary directory that no longer exists.
+    /// Keeps copied skill content and its settings; removes only orphaned local metadata.
+    pub fn recoverFailedSkillImports(&self) -> Result<(), String> {
+        let root = Self::root("skill", "device")?;
+        for mut record in self.records("skill")? {
+            if record.scope != "device"
+                || !record
+                    .sourceName
+                    .strip_prefix(SKILL_IMPORT_TEMP_PREFIX)
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    })
+                || self
+                    .storage
+                    .exists(&format!("{root}/{}", record.sourceName))
+                    .map_err(|e| e.to_string())?
+            {
+                continue;
+            }
+            if validateSegment(&record.id).is_ok()
+                && !record.id.starts_with(SKILL_IMPORT_TEMP_PREFIX)
+                && self
+                    .storage
+                    .exists(&format!("{root}/{}", record.id))
+                    .map_err(|e| e.to_string())?
+            {
+                record.sourceName = record.id.clone();
+                self.write(&record)?;
+            } else {
+                self.removeRecordMetadata(&record)?;
+            }
+            notifyCatalogChanged();
+        }
+        Ok(())
     }
 
     /// Reads and upgrades one descriptor through the same validation used by full scans.
@@ -290,8 +358,12 @@ impl ExtensionStore {
             &self.storage.readBytes(path).map_err(|e| e.to_string())?,
         ).map_err(|e| e.to_string())?;
         self.validate(&record)?;
-        if recordPath(&record.kind, &record.id, &record.scope)? != path {
-            return Err("Extension identity does not match its record path".to_string());
+        let expected = recordPath(&record.kind, &record.id, &record.scope)?;
+        if expected != path {
+            return Err(format!(
+                "Extension identity does not match its record path: expected {expected} (kind={}, id={}, scope={}), actual {path}",
+                record.kind, record.id, record.scope,
+            ));
         }
         let legacy = record.schemaVersion == 0;
         if legacy {
@@ -322,7 +394,7 @@ impl ExtensionStore {
     /// Checks only the two canonical paths for an identity, independent of catalog size.
     fn recordsForId(&self, kind: &str, id: &str) -> Result<Vec<ExtensionRecord>, String> {
         let mut records = Vec::new();
-        for scope in ["device", "space"] {
+        for scope in EXTENSION_LOAD_SCOPES {
             let path = recordPath(kind, id, scope)?;
             if self.storage.exists(&path).map_err(|e| e.to_string())? {
                 records.push(self.readRecord(&path)?);
@@ -335,7 +407,7 @@ impl ExtensionStore {
     pub fn packageOwner(&self, packageName: &str) -> Result<ExtensionRecord, String> {
         let name = packageName.trim();
         let mut owner = None;
-        for record in self.records("package")? {
+        for record in self.activeRecords("package")? {
             let members: Vec<String> = serde_json::from_value(record.settings["members"].clone())
                 .map_err(|error| format!("Invalid package members: {error}"))?;
             if record.id == name || members.iter().any(|member| member == name) {
@@ -348,16 +420,10 @@ impl ExtensionStore {
         owner.ok_or_else(|| format!("Extension is not registered: package:{name}"))
     }
 
-    /// Reads an exact identity and rejects multiple installed owners rather than overriding either.
+    /// Reads the effective owner, with space taking precedence over a local duplicate.
     pub fn record(&self, kind: &str, id: &str) -> Result<ExtensionRecord, String> {
-        let mut records = self.recordsForId(kind, id)?;
-        match records.len() {
-            1 => Ok(records.remove(0)),
-            0 => Err(format!("Extension is not registered: {kind}:{id}")),
-            _ => Err(format!(
-                "Extension ownership conflict: {kind}:{id} exists in both locations"
-            )),
-        }
+        self.recordsForId(kind, id)?.into_iter().next()
+            .ok_or_else(|| format!("Extension is not registered: {kind}:{id}"))
     }
 
     /// Registers newly imported device content or a built-in resource with an explicit initial state.
@@ -403,22 +469,11 @@ impl ExtensionStore {
         }
     }
 
-    /// Selects bundled code from its real owner; a shared installation replaces the local bundled record.
+    /// Selects bundled code from its effective owner while preserving shadowed installations.
     pub fn acceptsBuiltinPackage(&self, id: &str) -> Result<bool, String> {
-        let records = self.records("package")?.into_iter()
-            .filter(|record| record.id == id).collect::<Vec<_>>();
-        let local = records.iter().find(|record| record.scope == "device");
-        let shared = records.iter().find(|record| record.scope == "space");
-        let owner = match (local, shared) {
-            (Some(local), Some(shared)) => {
-                if local.settings["builtin"] != true || !local.sourceName.is_empty() {
-                    return Err(format!("Extension ownership conflict: package:{id}"));
-                }
-                self.remove(local)?;
-                shared
-            }
-            (Some(record), None) | (None, Some(record)) => record,
-            (None, None) => {
+        let owner = match self.recordsForId("package", id)?.into_iter().next() {
+            Some(record) => record,
+            None => {
                 let local = recordPath("package", id, "device")?.replace("/records/", "/uninstalled/");
                 if self.storage.exists(&local).map_err(|e| e.to_string())? {
                     return Ok(false);
@@ -546,7 +601,7 @@ impl ExtensionStore {
     }
 
     /// Moves a complete extension and its configuration after validating target conflicts and deployment rules.
-    pub fn moveScope(&self, kind: &str, id: &str, scope: &str) -> Result<(), String> {
+    pub fn moveScope(&self, kind: &str, id: &str, scope: &str, sqlite: Arc<dyn operit_host_api::RuntimeSqliteHost>) -> Result<(), String> {
         validateScope(scope)?;
         let journal = format!(
             "runtime/extensions/device/moves/{kind}-{:x}.json",
@@ -603,7 +658,7 @@ impl ExtensionStore {
         self.materialize(&target)?;
         target.files.clear();
         self.write(&target)?;
-        self.remove(&source)?;
+        self.remove(&source, sqlite)?;
         self.storage
             .delete(&journal, false)
             .map_err(|e| e.to_string())?;
@@ -612,7 +667,7 @@ impl ExtensionStore {
     }
 
     /// Deletes one exact installation and publishes a shared tombstone for a space-owned record.
-    pub fn delete(&self, kind: &str, id: &str) -> Result<(), String> {
+    pub fn delete(&self, kind: &str, id: &str, sqlite: Arc<dyn operit_host_api::RuntimeSqliteHost>) -> Result<(), String> {
         let journal = format!(
             "runtime/extensions/device/deletions/{kind}-{:x}.json",
             Sha256::digest(id.as_bytes())
@@ -633,7 +688,7 @@ impl ExtensionStore {
                 .map_err(|e| e.to_string())?;
         }
         self.retireBuiltinPackage(&record)?;
-        self.remove(&record)?;
+        self.remove(&record, sqlite)?;
         self.storage.delete(&journal, false).map_err(|e| e.to_string())?;
         notifyCatalogChanged();
         Ok(())
@@ -641,7 +696,7 @@ impl ExtensionStore {
 
     /// Removes every persisted installation of a failed package, including conflicting owners.
     /// Each record keeps its own scope so shared removals still publish file tombstones.
-    pub fn deleteFailedPackageInstallations(&self, id: &str) -> Result<bool, String> {
+    pub fn deleteFailedPackageInstallations(&self, id: &str, sqlite: Arc<dyn operit_host_api::RuntimeSqliteHost>) -> Result<bool, String> {
         let records = self
             .records("package")?
             .into_iter()
@@ -649,7 +704,7 @@ impl ExtensionStore {
             .collect::<Vec<_>>();
         for record in &records {
             self.retireBuiltinPackage(record)?;
-            self.remove(record)?;
+            self.remove(record, sqlite.clone())?;
         }
         if !records.is_empty() {
             notifyCatalogChanged();
@@ -984,8 +1039,8 @@ impl ExtensionStore {
     }
 
     /// Removes owned content and records only after the target move has been published.
-    fn remove(&self, record: &ExtensionRecord) -> Result<(), String> {
-        self.deleteContent(record)?;
+    fn remove(&self, record: &ExtensionRecord, sqlite: Arc<dyn operit_host_api::RuntimeSqliteHost>) -> Result<(), String> {
+        self.deleteContent(record, sqlite)?;
         self.removeRecordMetadata(record)
     }
 
@@ -1002,7 +1057,7 @@ impl ExtensionStore {
     }
 
     /// Deletes only the installation's validated content and configuration roots.
-    fn deleteContent(&self, record: &ExtensionRecord) -> Result<(), String> {
+    fn deleteContent(&self, record: &ExtensionRecord, sqlite: Arc<dyn operit_host_api::RuntimeSqliteHost>) -> Result<(), String> {
         self.validate(record)?;
         // Include the move journal's original files, even if a previous attempt deleted them.
         let mut paths = std::collections::BTreeSet::new();
@@ -1020,7 +1075,7 @@ impl ExtensionStore {
         }
         for path in &databaseFiles {
             if let Some(database) = path.strip_suffix(".operit-storage.json") {
-                crate::PluginStorage::unregisterDatabase(crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), database).map_err(|e|e.to_string())?;
+                crate::PluginStorage::unregisterDatabase(sqlite.clone(), database).map_err(|e|e.to_string())?;
             }
         }
         for path in paths {

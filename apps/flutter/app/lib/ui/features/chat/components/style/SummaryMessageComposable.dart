@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../../l10n/generated/app_localizations.dart';
 import '../../../../common/interactions/MessagePressShield.dart';
@@ -120,11 +121,20 @@ class _SummaryMessageComposableState extends State<SummaryMessageComposable>
     final outputStr = formatCompactTokenCount(widget.message.outputTokens);
 
     if (hasTiming && hasTokens) {
-      return '${l10n.historyDialogSummary} · 用时 ${durationSeconds}秒 输入$inputStr 输出$outputStr';
+      return l10n.chatSummaryTimingAndTokens(
+        l10n.historyDialogSummary,
+        durationSeconds,
+        inputStr,
+        outputStr,
+      );
     } else if (hasTiming) {
-      return '${l10n.historyDialogSummary} · 用时 ${durationSeconds}秒';
+      return l10n.chatSummaryTiming(l10n.historyDialogSummary, durationSeconds);
     } else if (hasTokens) {
-      return '${l10n.historyDialogSummary} · 输入$inputStr 输出$outputStr';
+      return l10n.chatSummaryTokens(
+        l10n.historyDialogSummary,
+        inputStr,
+        outputStr,
+      );
     }
     return l10n.historyDialogSummary;
   }
@@ -218,7 +228,7 @@ class _SummaryMessageComposableState extends State<SummaryMessageComposable>
     final titleStyle = (theme.textTheme.labelSmall ?? const TextStyle())
         .copyWith(
           color: colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w500,
+          fontWeight: OperitFontWeight.medium,
           letterSpacing: 0.2,
         );
     final titlePainter = TextPainter(
@@ -427,15 +437,13 @@ class _SummaryMessageComposableState extends State<SummaryMessageComposable>
             children: <Widget>[
               Expanded(
                 child: Text(
-                  Localizations.localeOf(context).languageCode == 'zh'
-                      ? '上下文检查点'
-                      : 'Context checkpoint',
+                  l10n.chatContextCheckpoint,
                   style: TextStyle(
                     fontSize: 11,
                     color: colorScheme.onSurfaceVariant.withValues(
                       alpha: bottleColors.isDarkSurface ? 0.88 : 0.70,
                     ),
-                    fontWeight: FontWeight.w500,
+                    fontWeight: OperitFontWeight.medium,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -450,9 +458,7 @@ class _SummaryMessageComposableState extends State<SummaryMessageComposable>
                       ? colorScheme.primary
                       : colorScheme.onSurfaceVariant,
                   tooltip: _copied
-                      ? (Localizations.localeOf(context).languageCode == 'zh'
-                            ? '已复制'
-                            : 'Copied')
+                      ? l10n.peerQrCopied
                       : MaterialLocalizations.of(context).copyButtonLabel,
                   onPressed: _handleCopy,
                 ),
@@ -516,23 +522,23 @@ class _SummaryMessageComposableState extends State<SummaryMessageComposable>
                   textTheme: theme.textTheme.copyWith(
                     headlineMedium: baseTextStyle.copyWith(
                       fontSize: 14,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                     headlineSmall: baseTextStyle.copyWith(
                       fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                     titleLarge: baseTextStyle.copyWith(
                       fontSize: 13,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                     titleMedium: baseTextStyle.copyWith(
                       fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                     titleSmall: baseTextStyle.copyWith(
                       fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: OperitFontWeight.bold,
                     ),
                     bodyMedium: baseTextStyle.copyWith(
                       fontSize: 12.5,

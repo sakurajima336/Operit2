@@ -112,6 +112,21 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
       [this](const flutter::MethodCall<flutter::EncodableValue> &call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
+        if (call.method_name() == "cancelDownload" ||
+            call.method_name() == "releaseDownload") {
+          const auto *id = std::get_if<std::string>(call.arguments());
+          if (!id) {
+            result->Error("invalid_arguments", "Expected a download identifier");
+          } else if (call.method_name() == "releaseDownload") {
+            webview_->ReleaseDownload(*id);
+            result->Success();
+          } else if (webview_->CancelDownload(*id)) {
+            result->Success();
+          } else {
+            result->Error("download_not_found", "The engine transfer has ended");
+          }
+          return;
+        }
         if (call.method_name() == "setNativeFocus") {
           const auto* focused = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
           if (!focused || !webview_->SetNativeFocus(*focused)) {
@@ -149,6 +164,22 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
                      flutter::EncodableValue(static_cast<int64_t>(height))},
                 }));
               });
+          return;
+        }
+        if (call.method_name() == "startSurfaceStream" ||
+            call.method_name() == "ackSurfaceStream" ||
+            call.method_name() == "stopSurfaceStream") {
+          const auto* parameters = call.arguments() ? std::get_if<std::string>(call.arguments()) : nullptr;
+          if (!parameters) { result->Error("invalid_arguments", "Expected stream parameters"); return; }
+          const auto command = call.method_name() == "startSurfaceStream" ? "Page.startScreencast" :
+              call.method_name() == "ackSurfaceStream" ? "Page.screencastFrameAck" : "Page.stopScreencast";
+          auto reply = std::make_shared<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>(std::move(result));
+          webview_->SurfaceStreamCommand(command, *parameters, [reply](bool success) {
+            auto result = std::move(*reply);
+            if (!result) return;
+            if (success) result->Success();
+            else result->Error("surface_stream_failed", "Browser compositor stream command failed");
+          });
           return;
         }
         if (call.method_name() == "setCaptureEnabled") {
@@ -220,6 +251,11 @@ WebviewBridge::~WebviewBridge() {
 }
 
 void WebviewBridge::RegisterEventHandlers() {
+  webview_->OnExternalNavigation([this](const std::string &url) {
+    method_channel_->InvokeMethod(
+        "externalNavigationRequested",
+        std::make_unique<flutter::EncodableValue>(url));
+  });
   webview_->OnUrlChanged([this](const std::string &url) {
     const auto event = flutter::EncodableValue(flutter::EncodableMap{
         {flutter::EncodableValue(kEventType),
@@ -297,6 +333,8 @@ void WebviewBridge::RegisterEventHandlers() {
              {flutter::EncodableValue("totalBytesToReceive"),
               flutter::EncodableValue(
                   webviewDownloadEvent.totalBytesToReceive)},
+             {flutter::EncodableValue("error"),
+              flutter::EncodableValue(webviewDownloadEvent.error)},
          })}});
     EmitEvent(event);
   });
@@ -324,6 +362,12 @@ void WebviewBridge::RegisterEventHandlers() {
          flutter::EncodableValue("securityStateChanged")},
         {flutter::EncodableValue(kEventValue), flutter::EncodableValue(json)}});
     EmitEvent(event);
+  });
+
+  webview_->OnSurfaceStreamFrame([this](const std::string& json) {
+    EmitEvent(flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue(kEventType), flutter::EncodableValue("surfaceStreamFrame")},
+        {flutter::EncodableValue(kEventValue), flutter::EncodableValue(json)}}));
   });
 
   webview_->OnDocumentTitleChanged([this](const std::string &title) {

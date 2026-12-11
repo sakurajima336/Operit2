@@ -7,7 +7,6 @@ use operit_util::RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH;
 use serde::{Deserialize, Serialize};
 
 use crate::CoreNodeIdentityStore::CoreNodeIdentityStore;
-use crate::RuntimeStorageHost::defaultRuntimeStorageHost;
 use crate::SyncOperationStore::{
     NewSyncOperation, SyncClock, SyncOperation, SyncOperationOrder, SyncOperationSemantics,
     SyncOperationStore,
@@ -116,11 +115,6 @@ impl CoreNodeBindingStore {
         })
     }
 
-    /// Opens the Binding store over the configured default runtime storage capability.
-    pub fn default() -> Result<Self, String> {
-        Self::new(defaultRuntimeStorageHost())
-    }
-
     /// Reads the current CoreNode selection for one opaque Binding key.
     pub fn binding(&self, key: &str) -> Result<CoreNodeBindingRecord, String> {
         self.bindingOptional(key)?
@@ -208,6 +202,15 @@ impl CoreNodeBindingStore {
             nodeId: targetNodeId.to_string(),
             generation: current.generation + 1,
         })
+    }
+
+    /// Observes a received Binding batch without acknowledging owner application.
+    /// The journal retains originals and pending flags; per-owner replay reuses this clock.
+    /// Invalid records remain pending so their own owner reports the validation error.
+    #[allow(non_snake_case)]
+    pub fn prepareSyncedOperations(&self, operations: &[SyncOperation]) -> Result<(), String> {
+        self.syncOperationStore.observeOperations(operations.iter()
+            .filter(|operation| validateBindingOperation(operation).is_ok())).map_err(|error|error.to_string())
     }
 
     /// Applies one synchronized Binding operation without creating another local operation.

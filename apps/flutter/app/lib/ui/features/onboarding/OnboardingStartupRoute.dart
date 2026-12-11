@@ -4,22 +4,27 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
-import 'package:operit_folder_access/operit_folder_access.dart';
 import 'package:flutter/material.dart';
+import 'package:operit2/ui/common/markdown/MarkdownCodeTypeface.dart';
 import 'package:flutter/services.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../core/bridge/ProxyCoreRuntimeBridge.dart';
-import '../../../core/host/SelectedFileInput.dart';
+import '../../../core/host/SelectedFileInput.dart' show SelectedFileInput;
 import '../../../core/logging/ClientLogger.dart';
 import '../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../../core/runtime/RuntimeBootstrapManager.dart';
+import '../../../core/backup/ChatBackupService.dart';
 import '../../../core/snapshot/SnapshotImportUploader.dart';
 import '../../../l10n/generated/app_localizations.dart';
 import '../../common/StorageDirectorySelectionError.dart';
 import '../../common/DeviceSpaceDiscoveryPanel.dart';
 import '../../common/OperitLogoMark.dart';
+import '../../common/ModelDisplayName.dart';
 import '../../common/RuntimeBootstrapScreen.dart';
+import '../../common/ChatBackupDirectoryPanel.dart';
+import '../../common/ChatBackupRestorePanel.dart';
 import '../../common/components/CommonNetworkErrorView.dart';
 import '../../main/navigation/StartupRouteStrategy.dart';
 import '../../theme/OperitFormStyles.dart';
@@ -28,11 +33,13 @@ enum _AiSetupPage {
   intro,
   agreement,
   storage,
+  backup,
   mode,
   permission,
   model,
   import,
   deviceSpace,
+  restore,
 }
 
 const String _operit1SnapshotImportLogTag = 'Operit1SnapshotImport';
@@ -158,19 +165,18 @@ class OnboardingStartupRouteStrategy extends StartupRouteStrategy {
     return _providerHasApiKey(boundProvider);
   }
 
+  /// Checks the credential source selected by the provider configuration.
   static bool _providerHasApiKey(core_proxy.ProviderProfile provider) {
-    if (provider.apiKey.trim().isNotEmpty) {
-      return true;
-    }
     if (!provider.useMultipleApiKeys) {
-      return false;
+      return provider.apiKey.trim().isNotEmpty;
     }
-    for (final key in provider.apiKeyPool) {
-      if (key is String && key.trim().isNotEmpty) {
-        return true;
-      }
-    }
-    return false;
+    return provider.apiKeyPool.any(
+      (entry) =>
+          entry.isEnabled &&
+          entry.key.trim().isNotEmpty &&
+          entry.availabilityStatus !=
+              core_proxy.ApiKeyAvailabilityStatus.unavailable,
+    );
   }
 }
 
@@ -219,6 +225,8 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   bool _requestingPermission = false;
   bool _preparingLocalSetup = false;
   bool _deviceSpaceDiscoveryBusy = false;
+  bool _chatBackupRestored = false;
+  bool _chatRestoreBusy = false;
   StreamSubscription<core_proxy.Operit1SnapshotImportProgress>?
   _operit1ImportProgressSubscription;
   String? _selectedProviderTypeId;
@@ -282,16 +290,27 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
       _AiSetupStartMode.quickStart => <_AiSetupPage>[
         ...commonPages,
         _AiSetupPage.permission,
+        _AiSetupPage.backup,
         _AiSetupPage.model,
       ],
       _AiSetupStartMode.operit1Import => <_AiSetupPage>[
         ...commonPages,
         _AiSetupPage.permission,
+        _AiSetupPage.backup,
         _AiSetupPage.import,
       ],
       _AiSetupStartMode.deviceSpace => <_AiSetupPage>[
         ...commonPages,
+        _AiSetupPage.permission,
+        _AiSetupPage.backup,
         _AiSetupPage.deviceSpace,
+      ],
+      _AiSetupStartMode.chatRestore => <_AiSetupPage>[
+        ...commonPages,
+        _AiSetupPage.permission,
+        _AiSetupPage.backup,
+        _AiSetupPage.restore,
+        _AiSetupPage.model,
       ],
     };
   }
@@ -299,6 +318,12 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   /// Reports whether the agreement page is currently visible.
   bool get _isAgreementPage => _currentPage == _agreementPageIndex;
   bool get _isStoragePage => _currentPage == _storagePageIndex;
+
+  /// Reports whether directory authorization is the current onboarding step.
+  bool get _isBackupPage => _pages[_currentPage] == _AiSetupPage.backup;
+
+  /// Reports whether the previous-installation recovery step is visible.
+  bool get _isRestorePage => _pages[_currentPage] == _AiSetupPage.restore;
   bool get _isModePage => _currentPage == _modePageIndex;
   bool get _isModelPage => _currentPage == _modelPageIndex;
   bool get _isImportPage => _currentPage == _importPageIndex;
@@ -331,6 +356,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   @override
   void initState() {
     super.initState();
+    ChatBackupService.instance.addListener(_backupChanged);
     _agreementAccepted = !widget.agreementRequired;
     _agreementWaitSeconds = widget.agreementRequired ? 5 : 0;
     WidgetsBinding.instance.addObserver(this);
@@ -361,6 +387,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
 
   @override
   void dispose() {
+    ChatBackupService.instance.removeListener(_backupChanged);
     WidgetsBinding.instance.removeObserver(this);
     final session = _operit1SnapshotSession;
     if (session != null) {
@@ -378,6 +405,11 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
     super.dispose();
   }
 
+  /// Refreshes the onboarding continue button after directory validation changes.
+  void _backupChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _isPermissionPage) {
@@ -393,7 +425,12 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
     }
     final setup = _loadSetupData();
     _coreSetupFuture = setup;
-    return setup;
+    return setup.catchError((Object error, StackTrace stackTrace) {
+      if (identical(_coreSetupFuture, setup)) {
+        _coreSetupFuture = null;
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    });
   }
 
   /// Records failures while loading setup for already configured storage.
@@ -461,7 +498,9 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
         return;
       }
       setState(() {
-        _setupError = '$error';
+        _setupError = error is SameStorageDirectoryException
+            ? AppLocalizations.of(context)!.storageDirectoriesMustDiffer
+            : '$error';
       });
     } finally {
       if (mounted) {
@@ -475,9 +514,15 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   /// Initializes Core-backed setup data before permission requirements are read.
   Future<void> _loadSetupData() async {
     try {
-      final modelManager = widget.clients.preferencesModelConfigManager;
-      final entries = await modelManager.getProviderCatalogEntries();
-      await _refreshPermissionSnapshot();
+      final setupValues = await Future.wait<Object?>(<Future<Object?>>[
+        widget.clients.preferencesModelConfigManager
+            .getProviderCatalogEntries(),
+        _refreshPermissionSnapshot().then<Object?>((_) => null),
+      ]);
+      final entries =
+          (setupValues.first as List<core_proxy.ProviderCatalogEntry>)
+              .where((entry) => entry.pluginPackageName == null)
+              .toList(growable: false);
       if (!mounted) {
         return;
       }
@@ -602,6 +647,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   Future<void> _goToPreviousPage() async {
+    if (_chatRestoreBusy) return;
     if (_currentPage == 0) {
       return;
     }
@@ -626,22 +672,6 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
       await _animateToPage(previousIndex);
       return;
     }
-    if (_currentPage == _permissionPageIndex) {
-      await _animateToPage(_modePageIndex);
-      return;
-    }
-    if (_currentPage == _modelPageIndex) {
-      await _animateToPage(_permissionPageIndex);
-      return;
-    }
-    if (_currentPage == _importPageIndex) {
-      await _animateToPage(_permissionPageIndex);
-      return;
-    }
-    if (_currentPage == _deviceSpacePageIndex) {
-      await _animateToPage(_modePageIndex);
-      return;
-    }
     await _pageController.previousPage(
       duration: const Duration(milliseconds: 420),
       curve: Curves.easeOutQuart,
@@ -649,6 +679,11 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   Future<void> _goToNextPage() async {
+    if (_chatRestoreBusy) return;
+    if (_isRestorePage) {
+      if (_chatBackupRestored) await _animateToPage(_modelPageIndex);
+      return;
+    }
     if (_currentPage == _introPageIndex) {
       await _advanceFromIntro();
       return;
@@ -658,21 +693,23 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
       return;
     }
     if (_isPermissionPage) {
-      if (_selectedStartMode == _AiSetupStartMode.quickStart) {
-        await _animateToPage(_modelPageIndex);
-      } else if (_selectedStartMode == _AiSetupStartMode.operit1Import) {
-        await _animateToPage(_importPageIndex);
-      }
+      await _animateToPage(_pages.indexOf(_AiSetupPage.backup));
       return;
     }
     if (_isStoragePage) {
       await _confirmStorageLocation();
       return;
     }
+    if (_isBackupPage) {
+      if (ChatBackupService.instance.directory == null ||
+          ChatBackupService.instance.needsDirectory) {
+        return;
+      }
+      await _advanceAfterBackup();
+      return;
+    }
     if (_isModePage) {
-      if (_selectedStartMode == _AiSetupStartMode.deviceSpace) {
-        await _animateToPage(_deviceSpacePageIndex);
-      } else if (_selectedStartMode != null) {
+      if (_selectedStartMode != null) {
         await _openPermissionSetup();
       }
       return;
@@ -695,37 +732,29 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
     );
   }
 
+  /// Continues the chosen setup branch after selecting or deferring backups.
+  Future<void> _advanceAfterBackup() =>
+      _animateToPage(switch (_selectedStartMode!) {
+        _AiSetupStartMode.quickStart => _modelPageIndex,
+        _AiSetupStartMode.operit1Import => _importPageIndex,
+        _AiSetupStartMode.deviceSpace => _deviceSpacePageIndex,
+        _AiSetupStartMode.chatRestore => _pages.indexOf(_AiSetupPage.restore),
+      });
+
   /// Selects a new runtime root directory.
-  Future<void> _selectRuntimeRoot() =>
-      _selectStorageRoot(_runtimeRootController);
+  Future<void> _selectRuntimeRoot() => _selectStorageRoot(true);
 
   /// Selects a new workspace root directory.
-  Future<void> _selectWorkspaceRoot() =>
-      _selectStorageRoot(_workspaceRootController);
+  Future<void> _selectWorkspaceRoot() => _selectStorageRoot(false);
 
-  /// Keeps picker failures in the storage UI instead of the unhandled zone.
-  Future<void> _selectStorageRoot(TextEditingController controller) async {
-    try {
-      final path = await OperitFolderAccess.pickDirectory();
-      if (!mounted || path == null || path.trim().isEmpty) {
-        return;
-      }
-      setState(() {
-        controller.text = path.trim();
-        _setupError = null;
-      });
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _setupError = storageDirectorySelectionErrorMessage(
-          AppLocalizations.of(context)!,
-          error,
-        );
-      });
-    }
-  }
+  /// Validates a picked root before updating the storage form.
+  Future<void> _selectStorageRoot(bool selectingRuntime) => pickStorageRoot(
+    context: context,
+    runtime: _runtimeRootController,
+    workspace: _workspaceRootController,
+    selectingRuntime: selectingRuntime,
+    showError: (error) => setState(() => _setupError = error),
+  );
 
   /// Clears storage errors after either editable path changes.
   void _handleStoragePathChanged(String _) {
@@ -736,11 +765,12 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
 
   /// Persists the selected storage location and enters runtime-backed setup.
   Future<void> _confirmStorageLocation() async {
+    final l10n = AppLocalizations.of(context)!;
     final runtimeRoot = _runtimeRootController.text.trim();
     final workspaceRoot = _workspaceRootController.text.trim();
     if (runtimeRoot.isEmpty || workspaceRoot.isEmpty) {
       setState(() {
-        _setupError = '运行时目录和工作区目录都不能为空';
+        _setupError = l10n.onboardingStorageRequired;
       });
       return;
     }
@@ -779,7 +809,9 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
         return;
       }
       setState(() {
-        _setupError = '$error';
+        _setupError = error is SameStorageDirectoryException
+            ? l10n.storageDirectoriesMustDiffer
+            : '$error';
       });
     } finally {
       if (mounted) {
@@ -887,6 +919,9 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
           providerType: core_proxy.ApiProviderType.fromJson(
             catalog.providerTypeId,
           ),
+          authMethodId: catalog.authMethods.isEmpty
+              ? null
+              : catalog.authMethods.first.id,
           endpoint: _endpointController.text.trim(),
           apiKey: _apiKeyController.text.trim(),
           useMultipleApiKeys: provider.useMultipleApiKeys,
@@ -899,9 +934,8 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
           models: provider.models,
         ),
       );
-      final models = await modelManager.getAvailableProviderModels(
-        providerId: providerId,
-      );
+      final models = await widget.clients.application
+          .getAvailableProviderModels(providerId: providerId);
       if (!mounted) {
         return;
       }
@@ -926,6 +960,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   Future<void> _saveModelSetup() async {
+    final l10n = AppLocalizations.of(context)!;
     final formState = _modelFormKey.currentState;
     if (formState == null) {
       throw StateError('model setup form state is not ready');
@@ -937,13 +972,13 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
     final modelId = _selectedModelId;
     if (providerId == null || providerId.isEmpty) {
       setState(() {
-        _setupError = '请先拉取可用模型';
+        _setupError = l10n.onboardingFetchModelsFirst;
       });
       return;
     }
     if (modelId == null || modelId.isEmpty) {
       setState(() {
-        _setupError = '请选择默认模型';
+        _setupError = l10n.onboardingChooseDefaultModel;
       });
       return;
     }
@@ -999,6 +1034,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   Future<void> _pickOperit1Snapshot() async {
+    final l10n = AppLocalizations.of(context)!;
     final previousSession = _operit1SnapshotSession;
     SnapshotImportSession? stagedSession;
     ClientLogger.v(
@@ -1010,10 +1046,10 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
       _readingOperit1Snapshot = true;
       _setupError = null;
       _operit1Snapshot = null;
-      _operit1ImportProgress = const core_proxy.Operit1SnapshotImportProgress(
+      _operit1ImportProgress = core_proxy.Operit1SnapshotImportProgress(
         stage: 'select',
-        title: '选择快照',
-        detail: '请在文件选择器中选择 Operit1 快照。',
+        title: l10n.onboardingPickSnapshot,
+        detail: l10n.onboardingPickSnapshotHelp,
         progress: 0,
         active: true,
       );
@@ -1054,8 +1090,8 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
           setState(() {
             _operit1ImportProgress = core_proxy.Operit1SnapshotImportProgress(
               stage: 'upload',
-              title: '上传快照',
-              detail: '正在读取并上传快照文件（$uploadPercent%）。',
+              title: l10n.onboardingUploadSnapshot,
+              detail: l10n.onboardingUploadProgress(uploadPercent),
               progress: uploadPercent / 100,
               active: true,
             );
@@ -1065,14 +1101,13 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
       stagedSession = session;
       if (mounted) {
         setState(() {
-          _operit1ImportProgress =
-              const core_proxy.Operit1SnapshotImportProgress(
-                stage: 'inspect',
-                title: '检查快照',
-                detail: '正在检查 Operit1 快照内容，请稍候。',
-                progress: 0,
-                active: true,
-              );
+          _operit1ImportProgress = core_proxy.Operit1SnapshotImportProgress(
+            stage: 'inspect',
+            title: l10n.onboardingInspectSnapshot,
+            detail: l10n.onboardingInspectSnapshotHelp,
+            progress: 0,
+            active: true,
+          );
         });
       }
       ClientLogger.v(
@@ -1122,20 +1157,21 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   Future<void> _saveOperit1Import() async {
+    final l10n = AppLocalizations.of(context)!;
     final session = _operit1SnapshotSession;
     if (session == null) {
       setState(() {
-        _setupError = '请选择 Operit1 快照文件';
+        _setupError = l10n.onboardingSnapshotRequired;
       });
       return;
     }
 
     setState(() {
       _importingOperit1Snapshot = true;
-      _operit1ImportProgress = const core_proxy.Operit1SnapshotImportProgress(
+      _operit1ImportProgress = core_proxy.Operit1SnapshotImportProgress(
         stage: 'prepare',
-        title: '准备导入',
-        detail: '正在准备迁移 Operit1 快照内容，请稍候。',
+        title: l10n.onboardingPrepareImport,
+        detail: l10n.onboardingPrepareMigration,
         progress: 0,
         active: true,
       );
@@ -1148,6 +1184,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
       );
       _subscribeOperit1ImportProgress();
       final result = await session.commitOperit1();
+      await widget.clients.application.packageManager().loadAvailablePackages();
       ClientLogger.i(
         'snapshot import completed chats=${result.importedChats} messages=${result.importedMessages} memories=${result.importedMemories} files=${result.importedFiles + result.importedExternalFiles + result.importedWorkspaceFiles}',
         tag: _operit1SnapshotImportLogTag,
@@ -1209,6 +1246,7 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   Future<void> _requestPermission(String requirementId) async {
+    if (_requestingPermission) return;
     setState(() {
       _requestingPermission = true;
       _setupError = null;
@@ -1255,6 +1293,8 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
     final importReady = !_isImportPage || _operit1Snapshot != null;
     final deviceSpaceReady = !_isDeviceSpacePage || !_deviceSpaceDiscoveryBusy;
     final canGoForward =
+        !_chatRestoreBusy &&
+        (!_isRestorePage || _chatBackupRestored) &&
         !_savingModel &&
         !_loadingModels &&
         !_readingOperit1Snapshot &&
@@ -1268,6 +1308,9 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
         modeReady &&
         modelReady &&
         importReady &&
+        (!_isBackupPage ||
+            (ChatBackupService.instance.directory != null &&
+                !ChatBackupService.instance.needsDirectory)) &&
         deviceSpaceReady;
     final introActive = _currentPage == _introPageIndex;
     final showChrome = !introActive;
@@ -1338,6 +1381,18 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
                                     onPathChanged: _handleStoragePathChanged,
                                     errorText: _setupError,
                                   );
+                                case _AiSetupPage.backup:
+                                  return Center(
+                                    child: SingleChildScrollView(
+                                      padding: const EdgeInsets.all(16),
+                                      child: ChatBackupDirectoryPanel(
+                                        onDeferred: _advanceAfterBackup,
+                                        onSelected: () {
+                                          if (mounted) setState(() {});
+                                        },
+                                      ),
+                                    ),
+                                  );
                                 case _AiSetupPage.mode:
                                   return _AiSetupModePage(
                                     selectedMode: _selectedStartMode,
@@ -1347,6 +1402,26 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
                                         _setupError = null;
                                       });
                                     },
+                                  );
+                                case _AiSetupPage.restore:
+                                  return SingleChildScrollView(
+                                    padding: const EdgeInsets.all(16),
+                                    child: ChatBackupRestorePanel(
+                                      onRestored: () {
+                                        if (mounted) {
+                                          setState(
+                                            () => _chatBackupRestored = true,
+                                          );
+                                        }
+                                      },
+                                      onBusyChanged: (busy) {
+                                        if (mounted) {
+                                          setState(
+                                            () => _chatRestoreBusy = busy,
+                                          );
+                                        }
+                                      },
+                                    ),
                                   );
                                 case _AiSetupPage.model:
                                   return _AiSetupModelPage(
@@ -1410,7 +1485,13 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
                       pageCount: _pageCount,
                       progressLabel: _progressLabel,
                       primaryActionLabel: _primaryActionLabel,
-                      canSkip: _agreementAccepted && _storageConfirmed,
+                      canSkip:
+                          !_chatRestoreBusy &&
+                          _agreementAccepted &&
+                          _storageConfirmed &&
+                          ((ChatBackupService.instance.directory != null &&
+                                  !ChatBackupService.instance.needsDirectory) ||
+                              ChatBackupService.instance.promptDeferred),
                       isAgreementPage: _isAgreementPage,
                       isPermissionPage: _isPermissionPage,
                       onBack: _goToPreviousPage,
@@ -1430,68 +1511,76 @@ class _AiSetupGuidePageState extends State<_AiSetupGuidePage>
   }
 
   String get _primaryActionLabel {
+    final l10n = AppLocalizations.of(context)!;
     if (_isAgreementPage) {
       if (_agreementWaitSeconds > 0) {
-        return '请稍候';
+        return l10n.onboardingWait;
       }
-      return '同意';
+      return l10n.onboardingAgree;
     }
     if (_isStoragePage) {
       if (_savingStorage) {
-        return '保存中';
+        return l10n.onboardingSaving;
       }
-      return '确认';
+      return l10n.onboardingConfirm;
     }
     if (_isModePage) {
       if (_preparingLocalSetup) {
-        return '准备中';
+        return l10n.onboardingPreparing;
       }
-      return '继续';
+      return l10n.onboardingContinue;
     }
     if (_isModelPage) {
       if (_loadingModels) {
-        return '拉取中';
+        return l10n.onboardingFetching;
       }
-      return _savingModel ? '保存中' : '继续';
+      return _savingModel ? l10n.onboardingSaving : l10n.onboardingContinue;
     }
     if (_isImportPage) {
       if (_readingOperit1Snapshot) {
-        return '读取中';
+        return l10n.onboardingReading;
       }
-      return _importingOperit1Snapshot ? '导入中' : '继续';
+      return _importingOperit1Snapshot
+          ? l10n.onboardingImporting
+          : l10n.onboardingContinue;
     }
     if (_isDeviceSpacePage) {
-      return _deviceSpaceDiscoveryBusy ? '处理中' : '完成';
+      return _deviceSpaceDiscoveryBusy
+          ? l10n.onboardingWorking
+          : l10n.onboardingDone;
     }
     if (_isPermissionPage) {
-      return '继续';
+      return l10n.onboardingContinue;
     }
-    return '继续';
+    return l10n.onboardingContinue;
   }
 
   String get _progressLabel {
+    final l10n = AppLocalizations.of(context)!;
+    if (_isRestorePage) return AppLocalizations.of(context)!.chatRestoreTitle;
+    if (_isBackupPage) return AppLocalizations.of(context)!.chatBackupTitle;
     if (_isAgreementPage) {
-      return '用户协议';
+      return l10n.onboardingAgreement;
     }
     if (_isStoragePage) {
-      return '存储位置';
+      return l10n.onboardingStorage;
     }
     if (_isModePage) {
-      return '启动方式';
+      return l10n.onboardingMode;
     }
     if (_isModelPage) {
-      return '模型配置';
+      return l10n.onboardingModelSetup;
     }
     if (_isImportPage) {
-      return '导入配置';
+      return l10n.onboardingImportSetup;
     }
     if (_isDeviceSpacePage) {
-      return '设备空间';
+      return l10n.onboardingDeviceSpace;
     }
     if (_isPermissionPage) {
-      return '系统授权';
+      return l10n.onboardingPermissions;
     }
-    return '欢迎';
+    return l10n.onboardingWelcome;
   }
 
   VoidCallback get _primaryAction {
@@ -1569,7 +1658,7 @@ class _AiSetupProgressPill extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: textTheme.labelSmall?.copyWith(
                     color: textColor,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: OperitFontWeight.bold,
                     letterSpacing: 0,
                     height: 1,
                   ),
@@ -1591,7 +1680,7 @@ class _AiSetupProgressPill extends StatelessWidget {
             maxLines: 1,
             style: textTheme.labelSmall?.copyWith(
               color: textColor,
-              fontWeight: FontWeight.w800,
+              fontWeight: OperitFontWeight.bold,
               letterSpacing: 0,
             ),
           ),
@@ -1638,6 +1727,7 @@ class _AiSetupSharedChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     return AnimatedBuilder(
@@ -1783,10 +1873,10 @@ class _AiSetupSharedChrome extends StatelessWidget {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          '正在准备本地运行时',
+                          l10n.onboardingPreparingRuntime,
                           style: textTheme.labelMedium?.copyWith(
                             color: colorScheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w700,
+                            fontWeight: OperitFontWeight.bold,
                             letterSpacing: 0,
                           ),
                         ),
@@ -1812,7 +1902,7 @@ class _AiSetupSharedChrome extends StatelessWidget {
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      child: const Text('跳过'),
+                      child: Text(l10n.onboardingSkip),
                     ),
                   ),
                 ),
@@ -1830,7 +1920,7 @@ class _AiSetupSharedChrome extends StatelessWidget {
                     icon: const Icon(Icons.arrow_back_rounded),
                     color: colorScheme.primary,
                     disabledColor: colorScheme.onSurface.withValues(alpha: 0.3),
-                    tooltip: '上一页',
+                    tooltip: l10n.onboardingPreviousPage,
                   ),
                 ),
               ),
@@ -1883,7 +1973,7 @@ class _AiSetupSharedChrome extends StatelessWidget {
                         Flexible(
                           child: Text(
                             introActive && chromeProgress < 0.5
-                                ? '开始'
+                                ? l10n.onboardingStart
                                 : primaryActionLabel,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -1920,6 +2010,7 @@ class _AiSetupIntroPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final bodyColor = colorScheme.onSurfaceVariant;
@@ -1969,13 +2060,13 @@ class _AiSetupIntroPage extends StatelessWidget {
                                       maxWidth: 420,
                                     ),
                                     child: Text(
-                                      '让日常任务，从这里变得简单',
+                                      l10n.onboardingTagline,
                                       textAlign: TextAlign.center,
                                       maxLines: 1,
                                       style: textTheme.titleSmall?.copyWith(
                                         color: bodyColor,
                                         height: 1.2,
-                                        fontWeight: FontWeight.w700,
+                                        fontWeight: OperitFontWeight.bold,
                                         letterSpacing: 0,
                                       ),
                                     ),
@@ -2037,7 +2128,7 @@ class _SetupSectionHeader extends StatelessWidget {
                 eyebrow,
                 style: textTheme.labelLarge?.copyWith(
                   color: colorScheme.primary,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: OperitFontWeight.bold,
                   letterSpacing: 0,
                 ),
               ),
@@ -2048,7 +2139,7 @@ class _SetupSectionHeader extends StatelessWidget {
             title,
             style: textTheme.headlineSmall?.copyWith(
               color: colorScheme.onSurface,
-              fontWeight: FontWeight.w800,
+              fontWeight: OperitFontWeight.bold,
               height: 1.08,
               letterSpacing: 0,
             ),
@@ -2081,6 +2172,7 @@ class _AiSetupModePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     return Align(
       alignment: Alignment.topCenter,
       child: SingleChildScrollView(
@@ -2090,35 +2182,45 @@ class _AiSetupModePage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const _SetupSectionHeader(
+              _SetupSectionHeader(
                 icon: Icons.route_rounded,
-                eyebrow: '启动方式',
-                title: '选择上手方式',
-                description: '可以配置新环境、导入 Operit1 数据，或加入已有设备空间直接同步配置和数据。',
+                eyebrow: l10n.onboardingMode,
+                title: l10n.onboardingChooseMode,
+                description: l10n.onboardingChooseModeHelp,
               ),
               const SizedBox(height: 22),
               _SetupModeTile(
                 icon: Icons.flash_on_rounded,
-                title: '快速开始',
-                subtitle: '配置模型供应商，直接完成基础设置',
+                title: l10n.onboardingQuickStart,
+                subtitle: l10n.onboardingQuickStartHelp,
                 selected: selectedMode == _AiSetupStartMode.quickStart,
                 onTap: () => onModeChanged(_AiSetupStartMode.quickStart),
               ),
               const SizedBox(height: 10),
               _SetupModeTile(
                 icon: Icons.move_to_inbox_rounded,
-                title: '从 Operit1 导入',
-                subtitle: '导入旧版配置和数据',
+                title: l10n.settingsDataImportOperit1Snapshot,
+                subtitle: l10n.onboardingImportLegacyHelp,
                 selected: selectedMode == _AiSetupStartMode.operit1Import,
                 onTap: () => onModeChanged(_AiSetupStartMode.operit1Import),
               ),
               const SizedBox(height: 10),
               _SetupModeTile(
                 icon: Icons.cloud_sync_rounded,
-                title: '加入已有设备空间',
-                subtitle: '扫描附近设备空间，加入后直接同步模型和数据',
+                title: l10n.onboardingJoinExisting,
+                subtitle: l10n.onboardingJoinExistingHelp,
                 selected: selectedMode == _AiSetupStartMode.deviceSpace,
                 onTap: () => onModeChanged(_AiSetupStartMode.deviceSpace),
+              ),
+              const SizedBox(height: 10),
+              _SetupModeTile(
+                icon: Icons.restore_rounded,
+                title: AppLocalizations.of(context)!.chatRestoreOnboardingTitle,
+                subtitle: AppLocalizations.of(
+                  context,
+                )!.chatRestoreOnboardingDescription,
+                selected: selectedMode == _AiSetupStartMode.chatRestore,
+                onTap: () => onModeChanged(_AiSetupStartMode.chatRestore),
               ),
             ],
           ),
@@ -2144,6 +2246,7 @@ class _AiSetupDeviceSpacePage extends StatelessWidget {
   /// Builds nearby device-space discovery inside the onboarding flow.
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     return Align(
       alignment: Alignment.topCenter,
       child: SingleChildScrollView(
@@ -2153,11 +2256,11 @@ class _AiSetupDeviceSpacePage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const _SetupSectionHeader(
+              _SetupSectionHeader(
                 icon: Icons.cloud_sync_rounded,
-                eyebrow: '设备空间',
-                title: '加入设备空间',
-                description: '点击添加设备，选择附近的设备并完成配对。管理员批准加入后，才会同步配置和数据。',
+                eyebrow: l10n.onboardingDeviceSpace,
+                title: l10n.onboardingJoinSpace,
+                description: l10n.onboardingJoinSpaceHelp,
               ),
               const SizedBox(height: 22),
               DeviceSpaceDiscoveryPanel(
@@ -2190,10 +2293,12 @@ class _AiSetupAgreementPage extends StatelessWidget {
     );
     final headingStyle = textTheme.titleMedium?.copyWith(
       color: colorScheme.onSurface,
-      fontWeight: FontWeight.w800,
+      fontWeight: OperitFontWeight.bold,
       letterSpacing: 0,
     );
-    final boldBodyStyle = bodyStyle?.copyWith(fontWeight: FontWeight.w700);
+    final boldBodyStyle = bodyStyle?.copyWith(
+      fontWeight: OperitFontWeight.bold,
+    );
 
     final l10n = AppLocalizations.of(context)!;
     final isEnglish = l10n.localeName.startsWith('en');
@@ -2210,19 +2315,15 @@ class _AiSetupAgreementPage extends StatelessWidget {
               children: <Widget>[
                 _SetupSectionHeader(
                   icon: Icons.description_outlined,
-                  eyebrow: isEnglish ? 'User Agreement' : '用户协议',
-                  title: isEnglish
-                      ? 'User Agreement and Privacy Policy'
-                      : '用户协议与隐私政策',
-                  description: isEnglish
-                      ? 'Please read this agreement. Confirming agreement is required to continue device setup.'
-                      : '请阅读本协议。确认同意后，才能继续完成设备设置。',
+                  eyebrow: l10n.onboardingAgreement,
+                  title: l10n.onboardingAgreementTitle,
+                  description: l10n.onboardingAgreementHelp,
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  isEnglish
-                      ? 'Version: ${OnboardingStartupRouteStrategy._currentAgreementVersion}'
-                      : '版本：${OnboardingStartupRouteStrategy._currentAgreementVersion}',
+                  l10n.onboardingAgreementVersion(
+                    OnboardingStartupRouteStrategy._currentAgreementVersion,
+                  ),
                   style: textTheme.labelMedium?.copyWith(
                     color: colorScheme.onSurfaceVariant,
                     letterSpacing: 0,
@@ -2231,9 +2332,7 @@ class _AiSetupAgreementPage extends StatelessWidget {
                 if (waitSeconds > 0) ...<Widget>[
                   const SizedBox(height: 8),
                   Text(
-                    isEnglish
-                        ? 'Confirmation will be available in $waitSeconds seconds.'
-                        : '阅读确认将在 $waitSeconds 秒后开放。',
+                    l10n.onboardingAgreementWait(waitSeconds),
                     style: textTheme.labelMedium?.copyWith(
                       color: colorScheme.primary,
                       letterSpacing: 0,
@@ -2286,10 +2385,7 @@ class _AiSetupAgreementPage extends StatelessWidget {
         style: bodyStyle,
       ),
       const SizedBox(height: 12),
-      Text(
-        '若这份"人话版协议"与中文严谨版不一致，以中文严谨版为准。',
-        style: boldBodyStyle,
-      ),
+      Text('若这份"人话版协议"与中文严谨版不一致，以中文严谨版为准。', style: boldBodyStyle),
       const SizedBox(height: 12),
       Text(
         'Operit 2 是在您的设备上运行的开源客户端。我们不运营模型推理服务、不托管聊天记录，也不向您提供共享 API Key。您配置云模型、语音、搜索、绘图、MCP 或其他网络功能时，数据会直接发送给相应服务商，并受其条款和隐私政策约束；本地模型在设备内推理。',
@@ -2448,6 +2544,7 @@ class _AiSetupStoragePage extends StatelessWidget {
   /// Builds the storage-location confirmation page.
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     return Align(
@@ -2459,16 +2556,16 @@ class _AiSetupStoragePage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const _SetupSectionHeader(
+              _SetupSectionHeader(
                 icon: Icons.folder_copy_rounded,
-                eyebrow: '存储位置',
-                title: '确认本地存储位置',
-                description: '运行时数据和工作区数据相互独立，可以直接输入路径或分别选择目录。',
+                eyebrow: l10n.onboardingStorage,
+                title: l10n.onboardingConfirmStorage,
+                description: l10n.onboardingConfirmStorageHelp,
               ),
               const SizedBox(height: 22),
               _StoragePathField(
                 controller: runtimeRootController,
-                label: '运行时目录',
+                label: l10n.onboardingRuntimeDirectory,
                 icon: Icons.memory_rounded,
                 enabled: !loading && !saving,
                 onChanged: onPathChanged,
@@ -2477,7 +2574,7 @@ class _AiSetupStoragePage extends StatelessWidget {
               const SizedBox(height: 14),
               _StoragePathField(
                 controller: workspaceRootController,
-                label: '工作区目录',
+                label: l10n.onboardingWorkspaceDirectory,
                 icon: Icons.workspaces_outline,
                 enabled: !loading && !saving,
                 onChanged: onPathChanged,
@@ -2493,7 +2590,7 @@ class _AiSetupStoragePage extends StatelessWidget {
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      '正在读取存储路径',
+                      l10n.onboardingReadingPaths,
                       style: textTheme.bodyMedium?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                       ),
@@ -2504,7 +2601,7 @@ class _AiSetupStoragePage extends StatelessWidget {
               if (!loading) ...<Widget>[
                 const SizedBox(height: 18),
                 Text(
-                  '这两个目录会分别保存运行时状态和用户工作区，确认后由本机 Host 直接挂载。',
+                  l10n.onboardingStorageMountHelp,
                   style: textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurfaceVariant,
                     height: 1.4,
@@ -2551,6 +2648,7 @@ class _StoragePathField extends StatelessWidget {
   /// Builds one editable storage path field with a directory picker.
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     return TextField(
       controller: controller,
       enabled: enabled,
@@ -2560,7 +2658,7 @@ class _StoragePathField extends StatelessWidget {
         prefixIcon: Icon(icon),
         suffixIcon: IconButton(
           onPressed: enabled ? onBrowse : null,
-          tooltip: '选择$label',
+          tooltip: l10n.onboardingChooseDirectory(label),
           icon: const Icon(Icons.folder_open_rounded),
         ),
         border: const OutlineInputBorder(),
@@ -2569,8 +2667,9 @@ class _StoragePathField extends StatelessWidget {
       enableSuggestions: false,
       keyboardType: TextInputType.text,
       textInputAction: TextInputAction.done,
-      style: const TextStyle(
-        fontFamily: 'monospace',
+      style: TextStyle(
+        fontFamily: operitCodeFontFamilyOf(context),
+        fontFamilyFallback: operitCodeFontFamilyFallbackOf(context),
         fontSize: 13,
         letterSpacing: 0,
       ),
@@ -2602,15 +2701,16 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
   @override
   /// Builds the current-format snapshot preview and import error details.
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final preview = snapshot;
     final importProgress = reading || importing
         ? progress ??
-              const core_proxy.Operit1SnapshotImportProgress(
+              core_proxy.Operit1SnapshotImportProgress(
                 stage: 'prepare',
-                title: '准备导入',
-                detail: '正在准备 Operit1 快照，请稍候。',
+                title: l10n.onboardingPrepareImport,
+                detail: l10n.onboardingPrepareSnapshotHelp,
                 progress: 0,
                 active: true,
               )
@@ -2624,12 +2724,11 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const _SetupSectionHeader(
+              _SetupSectionHeader(
                 icon: Icons.move_to_inbox_rounded,
-                eyebrow: '导入配置',
-                title: '从 Operit1 导入',
-                description:
-                    '请使用最新版 Operit1 导出的快照，将配置、聊天、角色卡、资源等数据迁移到 Operit2。',
+                eyebrow: l10n.onboardingImportSetup,
+                title: l10n.settingsDataImportOperit1Snapshot,
+                description: l10n.onboardingImportSnapshotHelp,
               ),
               const SizedBox(height: 22),
               Align(
@@ -2642,7 +2741,11 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.folder_open_rounded, size: 18),
-                  label: Text(reading ? '正在读取快照' : '选择快照文件'),
+                  label: Text(
+                    reading
+                        ? l10n.onboardingReadingSnapshot
+                        : l10n.onboardingPickSnapshotFile,
+                  ),
                 ),
               ),
               if (fileName != null) ...<Widget>[
@@ -2666,10 +2769,10 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
               if (preview != null) ...<Widget>[
                 const SizedBox(height: 18),
                 Text(
-                  '检测到可迁移内容',
+                  l10n.onboardingMigrationContents,
                   style: textTheme.titleSmall?.copyWith(
                     color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: OperitFontWeight.bold,
                     letterSpacing: 0,
                   ),
                 ),
@@ -2679,27 +2782,27 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
                   runSpacing: 10,
                   children: <Widget>[
                     _SnapshotMetricChip(
-                      label: '模型配置',
+                      label: l10n.onboardingModelSetup,
                       value: '${preview.modelConfig.configs.length}',
                     ),
                     _SnapshotMetricChip(
-                      label: '聊天',
+                      label: l10n.onboardingChats,
                       value: '${preview.chatCount}',
                     ),
                     _SnapshotMetricChip(
-                      label: '消息',
+                      label: l10n.onboardingMessages,
                       value: '${preview.messageCount}',
                     ),
                     _SnapshotMetricChip(
-                      label: '偏好文件',
+                      label: l10n.onboardingPreferenceFiles,
                       value: '${preview.datastoreFiles.length}',
                     ),
                     _SnapshotMetricChip(
-                      label: '资源文件',
+                      label: l10n.onboardingResourceFiles,
                       value: '${preview.importedFileCount}',
                     ),
                     _SnapshotMetricChip(
-                      label: '外部资源',
+                      label: l10n.onboardingExternalResources,
                       value: '${preview.importedExternalFileCount}',
                     ),
                   ],
@@ -2719,7 +2822,9 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
                 if (preview.modelConfig.chatModelId != null) ...<Widget>[
                   const SizedBox(height: 12),
                   Text(
-                    '默认聊天模型：${preview.modelConfig.chatModelId}',
+                    l10n.onboardingDefaultChatModel(
+                      preview.modelConfig.chatModelId!,
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: textTheme.bodySmall?.copyWith(
@@ -2729,7 +2834,9 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
                 ],
                 const SizedBox(height: 14),
                 Text(
-                  importing ? '正在导入快照内容，请稍候。' : '点击继续后会开始迁移整份快照。',
+                  importing
+                      ? l10n.onboardingImportInProgress
+                      : l10n.onboardingImportContinueHelp,
                   style: textTheme.bodyMedium?.copyWith(
                     color: colorScheme.onSurfaceVariant,
                     height: 1.36,
@@ -2748,7 +2855,7 @@ class OnboardingSnapshotImportPage extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.all(14),
                       child: Text(
-                        '快照导入失败\n$errorText',
+                        l10n.onboardingImportFailed(errorText!),
                         style: textTheme.bodyMedium?.copyWith(
                           color: colorScheme.onErrorContainer,
                         ),
@@ -2796,7 +2903,7 @@ class _Operit1ImportProgressPanel extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: textTheme.labelLarge?.copyWith(
                     color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: OperitFontWeight.bold,
                     letterSpacing: 0,
                   ),
                 ),
@@ -2808,7 +2915,7 @@ class _Operit1ImportProgressPanel extends StatelessWidget {
                 '${(value * 100).round()}%',
                 style: textTheme.labelMedium?.copyWith(
                   color: colorScheme.primary,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: OperitFontWeight.bold,
                   letterSpacing: 0,
                 ),
               ),
@@ -2869,7 +2976,7 @@ class _SnapshotMetricChip extends StatelessWidget {
               value,
               style: textTheme.labelLarge?.copyWith(
                 color: colorScheme.primary,
-                fontWeight: FontWeight.w800,
+                fontWeight: OperitFontWeight.bold,
                 letterSpacing: 0,
               ),
             ),
@@ -2935,7 +3042,7 @@ class _SetupModeTile extends StatelessWidget {
                       title,
                       style: textTheme.titleMedium?.copyWith(
                         color: colorScheme.onSurface,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: OperitFontWeight.bold,
                         letterSpacing: 0,
                       ),
                     ),
@@ -3019,11 +3126,12 @@ class _AiSetupModelPage extends StatelessWidget {
       return;
     }
     final selectedEndpoint = endpointController.text.trim();
+    final l10n = AppLocalizations.of(context)!;
     await showDialog<void>(
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
-          title: const Text('服务地址'),
+          title: Text(l10n.onboardingEndpoint),
           content: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 520),
             child: ListView.separated(
@@ -3053,7 +3161,7 @@ class _AiSetupModelPage extends StatelessWidget {
           actions: <Widget>[
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('取消'),
+              child: Text(l10n.cancel),
             ),
           ],
         );
@@ -3063,6 +3171,7 @@ class _AiSetupModelPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final endpointOptions = _endpointOptionsForSelection();
     return Align(
       alignment: Alignment.topCenter,
@@ -3077,16 +3186,18 @@ class _AiSetupModelPage extends StatelessWidget {
               children: <Widget>[
                 _SetupSectionHeader(
                   icon: Icons.auto_awesome_rounded,
-                  eyebrow: '模型配置',
-                  title: '完成模型配置',
-                  description: '选择模型供应商，填写 API Key，拉取并设置默认模型。',
+                  eyebrow: l10n.onboardingModelSetup,
+                  title: l10n.onboardingCompleteModel,
+                  description: l10n.onboardingCompleteModelHelp,
                 ),
                 const SizedBox(height: 22),
                 OperitFormStyles.dropdownButtonFormField<String>(
                   context,
                   initialValue: selectedProviderTypeId,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: '模型供应商'),
+                  decoration: InputDecoration(
+                    labelText: l10n.onboardingModelProvider,
+                  ),
                   items: catalogEntries
                       .map(
                         (entry) => DropdownMenuItem<String>(
@@ -3098,7 +3209,7 @@ class _AiSetupModelPage extends StatelessWidget {
                   onChanged: onProviderChanged,
                   validator: (value) {
                     if (value == null || value.isEmpty) {
-                      return '请选择模型供应商';
+                      return l10n.onboardingModelProviderRequired;
                     }
                     return null;
                   },
@@ -3121,7 +3232,7 @@ class _AiSetupModelPage extends StatelessWidget {
                               Icons.arrow_forward_rounded,
                               size: 18,
                             ),
-                            label: const Text('继续配置'),
+                            label: Text(l10n.onboardingContinueModel),
                           ),
                         ),
                 ),
@@ -3138,11 +3249,11 @@ class _AiSetupModelPage extends StatelessWidget {
                             TextFormField(
                               controller: endpointController,
                               decoration: InputDecoration(
-                                labelText: '服务地址',
+                                labelText: l10n.onboardingEndpoint,
                                 suffixIcon: endpointOptions.isEmpty
                                     ? null
                                     : IconButton(
-                                        tooltip: '服务地址',
+                                        tooltip: l10n.onboardingEndpoint,
                                         icon: const Icon(
                                           Icons.arrow_drop_down_rounded,
                                         ),
@@ -3157,7 +3268,7 @@ class _AiSetupModelPage extends StatelessWidget {
                               inputFormatters: <TextInputFormatter>[
                                 FilteringTextInputFormatter.deny(RegExp(r'\s')),
                               ],
-                              validator: _requiredField,
+                              validator: (value) => _requiredField(value, l10n),
                             ),
                             const SizedBox(height: 12),
                             TextFormField(
@@ -3165,7 +3276,7 @@ class _AiSetupModelPage extends StatelessWidget {
                               decoration: const InputDecoration(
                                 labelText: 'API Key',
                               ),
-                              validator: _requiredField,
+                              validator: (value) => _requiredField(value, l10n),
                             ),
                             const SizedBox(height: 16),
                             Align(
@@ -3181,7 +3292,9 @@ class _AiSetupModelPage extends StatelessWidget {
                                       )
                                     : const Icon(Icons.sync_rounded, size: 18),
                                 label: Text(
-                                  loadingModels ? '正在拉取模型' : '拉取可用模型',
+                                  loadingModels
+                                      ? l10n.onboardingFetchingModels
+                                      : l10n.onboardingFetchModels,
                                 ),
                               ),
                             ),
@@ -3286,7 +3399,9 @@ class _OnboardingAvailableModelPickerState
               context,
               initialValue: selectedIsVisible ? widget.selectedModelId : null,
               isExpanded: true,
-              decoration: const InputDecoration(labelText: '默认模型'),
+              decoration: InputDecoration(
+                labelText: l10n.onboardingDefaultModel,
+              ),
               items: visibleModels
                   .map(
                     (model) => DropdownMenuItem<String>(
@@ -3297,8 +3412,11 @@ class _OnboardingAvailableModelPickerState
                                     core_proxy
                                         .AvailableProviderModelSource
                                         .catalog
-                            ? '${model.modelId} (${l10n.settingsModelAvailableSourceHistory})'
-                            : model.modelId,
+                            ? '${modelDisplayName(model.modelId, listedName: model.listed?.name)} (${l10n.settingsModelAvailableSourceHistory})'
+                            : modelDisplayName(
+                                model.modelId,
+                                listedName: model.listed?.name,
+                              ),
                       ),
                     ),
                   )
@@ -3329,6 +3447,7 @@ class _AiSetupPermissionPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     return Align(
@@ -3342,19 +3461,19 @@ class _AiSetupPermissionPage extends StatelessWidget {
             children: <Widget>[
               _SetupSectionHeader(
                 icon: Icons.admin_panel_settings_rounded,
-                eyebrow: '系统授权',
-                title: '按需授予系统权限',
-                description: '权限可按您要使用的功能选择授予。您可以不授予任何一项并继续；未授予权限对应的功能将无法使用。',
+                eyebrow: l10n.onboardingPermissions,
+                title: l10n.onboardingGrantPermissions,
+                description: l10n.onboardingGrantPermissionsHelp,
               ),
               const SizedBox(height: 22),
               if (requirements.isEmpty)
                 Card(
                   elevation: 0,
                   color: colorScheme.surfaceContainerHighest,
-                  child: const ListTile(
-                    leading: Icon(Icons.check_circle_rounded),
-                    title: Text('当前设备没有需要处理的授权项'),
-                    subtitle: Text('当前运行环境没有需要在欢迎页处理的系统授权。'),
+                  child: ListTile(
+                    leading: const Icon(Icons.check_circle_rounded),
+                    title: Text(l10n.onboardingNoPermissions),
+                    subtitle: Text(l10n.onboardingNoPermissionsHelp),
                   ),
                 ),
               for (final requirement in requirements)
@@ -3366,7 +3485,7 @@ class _AiSetupPermissionPage extends StatelessWidget {
               TextButton.icon(
                 onPressed: requesting ? null : onRefresh,
                 icon: const Icon(Icons.refresh_rounded),
-                label: const Text('刷新授权状态'),
+                label: Text(l10n.onboardingRefreshPermissions),
               ),
               if (errorText != null)
                 Text(
@@ -3396,6 +3515,7 @@ class _PermissionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
     final granted = requirement.status == 'Satisfied';
     final canRequest =
@@ -3420,7 +3540,7 @@ class _PermissionTile extends StatelessWidget {
             if (!requirement.isRequired) ...<Widget>[
               const SizedBox(width: 8),
               Text(
-                '可选',
+                l10n.onboardingOptional,
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
@@ -3430,22 +3550,27 @@ class _PermissionTile extends StatelessWidget {
         ),
         subtitle: Text(requirement.description),
         trailing: TextButton(
-          onPressed: granted || requesting || !canRequest ? null : onTap,
-          child: Text(_requirementButtonLabel(requirement)),
+          onPressed:
+              requesting ||
+                  !canRequest ||
+                  (granted && requirement.action != 'OpenSystemSettings')
+              ? null
+              : onTap,
+          child: Text(_requirementButtonLabel(requirement, l10n)),
         ),
       ),
     );
   }
 }
 
-String? _requiredField(String? value) {
+String? _requiredField(String? value, AppLocalizations l10n) {
   if (value == null || value.trim().isEmpty) {
-    return '必填';
+    return l10n.onboardingRequired;
   }
   return null;
 }
 
-enum _AiSetupStartMode { quickStart, operit1Import, deviceSpace }
+enum _AiSetupStartMode { quickStart, operit1Import, deviceSpace, chatRestore }
 
 class _OnboardingRequirement {
   const _OnboardingRequirement({
@@ -3538,16 +3663,22 @@ class _OnboardingPermissionBridge {
   }
 }
 
-String _requirementButtonLabel(_OnboardingRequirement requirement) {
+/// Shows authorization status without disabling access to permission settings.
+String _requirementButtonLabel(
+  _OnboardingRequirement requirement,
+  AppLocalizations l10n,
+) {
   if (requirement.status == 'Satisfied') {
-    return '已授权';
+    return l10n.onboardingPermissionGranted;
+  }
+  if (requirement.action == 'OpenSystemSettings') {
+    return l10n.settingsToolsOpenSettings;
   }
   if (requirement.action == 'HostManaged') {
-    return '去授权';
+    return l10n.onboardingGrantPermission;
   }
   if (requirement.action == 'None') {
-    return '无需操作';
+    return l10n.onboardingNoAction;
   }
-  return '去授权';
+  return l10n.onboardingGrantPermission;
 }
-

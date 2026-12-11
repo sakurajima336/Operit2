@@ -942,6 +942,7 @@ dependencies = [
  "operit-host-native-scheduler",
  "operit-host-native-storage",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -999,6 +1000,7 @@ name = "operit-node-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "flate2",
  "base64",
  "futures-util",
  "operit-host-api",
@@ -1079,6 +1081,7 @@ dependencies = [
  "operit-host-api",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "uuid",
 ]
@@ -1357,6 +1360,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

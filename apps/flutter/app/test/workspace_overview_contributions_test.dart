@@ -13,7 +13,7 @@ import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart' as core;
 import 'package:operit2/data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/l10n/generated/app_localizations.dart';
 import 'package:operit2/ui/common/ChatAvatarImage.dart';
-import 'package:operit2/ui/common/contributions/ChatUiContributionModels.dart';
+import 'package:operit2/ui/common/contributions/EmbeddedContributionDialog.dart';
 import 'package:operit2/ui/common/contributions/ToolPkgChatUiCatalog.dart';
 import 'package:operit2/ui/features/chat/components/workspace/WorkspaceHomeContent.dart';
 import 'package:operit2/ui/features/chat/components/workspace/WorkspaceOverviewContributionCatalog.dart';
@@ -148,7 +148,7 @@ void main() {
       expect(usages[1].identity, isNot(usages[2].identity));
       expect(usages[1].title, first.title);
       expect(usages[1].avatarUri, first.avatarUri);
-      expect(usages[1].preview, same(first.preview));
+      expect(usages[1].previewRoute, same(first.previewRoute));
       expect(() => usages.clear(), throwsUnsupportedError);
     },
   );
@@ -185,14 +185,27 @@ void main() {
         ('owner.second', 'opaque'),
       ]);
       expect(usages.map((usage) => usage.conversationCount), [2, 1]);
-      expect(usages.first.preview.route.containerPackageName, 'owner.first');
-      expect(usages.last.preview.route.containerPackageName, 'owner.second');
-      expect(usages.first.preview.input, _opaqueInput);
+      expect(usages.first.previewRoute.containerPackageName, 'owner.first');
+      expect(usages.last.previewRoute.containerPackageName, 'owner.second');
+      expect(usages.first.previewInput, _opaqueInput);
       for (final payload in bridge.payloads) {
         expect(payload.keys, ['chats']);
         expect(
           payload['chats'],
-          scope.chats.map(chatUiHistorySummary).toList(),
+          scope.chats
+              .map(
+                (chat) => <String, Object?>{
+                  'id': chat.id,
+                  'title': chat.title,
+                  'updatedAt': chat.updatedAt,
+                  'displayOrder': chat.displayOrder,
+                  'workspaceId': chat.workspaceId,
+                  'workspaceName': chat.workspaceName,
+                  'locked': chat.locked,
+                  'pinned': chat.pinned,
+                },
+              )
+              .toList(),
         );
       }
       expect(scope.chats.length, 2);
@@ -361,6 +374,96 @@ void main() {
       expect(bridge.payloads, hasLength(1));
     },
   );
+
+  for (final refreshFails in [false, true]) {
+    test(
+      'same workspace retains avatars until refresh ${refreshFails ? 'fails' : 'succeeds'}',
+      () async {
+        final pending = _SectionsRequest();
+        final bridge = _WorkspaceCatalogBridge(
+          owners: ['owner.first'],
+          routes: [_route('owner.first')],
+          requests: [
+            _completedSections([
+              _sectionData('original', ['a']),
+            ]),
+            pending,
+          ],
+        );
+        final controller = WorkspaceOverviewContributionCatalog();
+        addTearDown(controller.dispose);
+        await controller.refresh(
+          catalog: _catalog(bridge),
+          chats: [_chat('a', 'workspace-a')],
+          contextKey: 'workspace-a',
+        );
+        final visible = controller.state;
+        final refresh = controller.refresh(
+          catalog: _catalog(bridge),
+          chats: [_chat('a', 'workspace-a'), _chat('b', 'workspace-a')],
+          contextKey: 'workspace-a',
+        );
+        await pending.started.future;
+        expect(controller.state, same(visible));
+        expect(_ready(controller).usages.single.sectionId, 'original');
+        final error = StateError('Refresh failed');
+        if (refreshFails) {
+          pending.data.completeError(error);
+        } else {
+          pending.data.complete({
+            'sections': [
+              _sectionData('updated', ['a', 'b']),
+            ],
+          });
+        }
+        await refresh;
+        if (refreshFails) {
+          expect(
+            (controller.state as WorkspaceContributionsFailed).error,
+            same(error),
+          );
+        } else {
+          expect(_ready(controller).usages.single.sectionId, 'updated');
+          expect(_ready(controller).usages.single.conversationCount, 2);
+        }
+      },
+    );
+  }
+
+  test('switching workspace clears the previous workspace avatars', () async {
+    final pending = _SectionsRequest();
+    final bridge = _WorkspaceCatalogBridge(
+      owners: ['owner.first'],
+      routes: [_route('owner.first')],
+      requests: [
+        _completedSections([
+          _sectionData('original', ['a']),
+        ]),
+        pending,
+      ],
+    );
+    final controller = WorkspaceOverviewContributionCatalog();
+    addTearDown(controller.dispose);
+    await controller.refresh(
+      catalog: _catalog(bridge),
+      chats: [_chat('a', 'workspace-a')],
+      contextKey: 'workspace-a',
+    );
+    final refresh = controller.refresh(
+      catalog: _catalog(bridge),
+      chats: [_chat('b', 'workspace-b')],
+      contextKey: 'workspace-b',
+    );
+    await pending.started.future;
+    expect(controller.state, isA<WorkspaceContributionsLoading>());
+    pending.data.complete({
+      'sections': [
+        _sectionData('current', ['b']),
+      ],
+    });
+    await refresh;
+    expect(_ready(controller).usages.single.sectionId, 'current');
+  });
 
   for (final oldFails in [false, true]) {
     test(
@@ -658,8 +761,8 @@ void main() {
     );
     final sections = await _catalog(
       bridge,
-    ).loadSections(chats: [_chat('a', 'workspace-a')]);
-    final usage = WorkspaceContributionUsage.fromSection(sections.single);
+    ).loadWorkspaceUsages(chats: [_chat('a', 'workspace-a')]);
+    final usage = sections.single;
     late BuildContext presentationContext;
     await tester.pumpWidget(
       MaterialApp(
@@ -674,7 +777,9 @@ void main() {
     bridge.owners.clear();
     bridge.routes.clear();
     await expectLater(
-      usage.preview.present(
+      showEmbeddedContributionDialog(
+        route: usage.previewRoute,
+        input: usage.previewInput,
         context: presentationContext,
         clients: GeneratedCoreProxyClients(bridge),
       ),
@@ -682,7 +787,9 @@ void main() {
     );
     bridge.routes.add(_route('owner.other'));
     await expectLater(
-      usage.preview.present(
+      showEmbeddedContributionDialog(
+        route: usage.previewRoute,
+        input: usage.previewInput,
         context: presentationContext,
         clients: GeneratedCoreProxyClients(bridge),
       ),
@@ -706,6 +813,7 @@ core.ChatHistoryListItem _chat(String id, String? workspaceId) =>
       'title': 'Chat $id',
       'updatedAt': '2026-10-08T12:00:00Z',
       'displayOrder': 0,
+      'messageCount': 42,
       'workspaceId': workspaceId,
       'workspaceName': workspaceId == null ? null : 'Same display name',
       'locked': false,
@@ -737,19 +845,19 @@ Map<String, Object?> _sectionData(String id, List<String> chatIds) => {
 };
 
 /// Creates an already validated section for display-only aggregation assertions.
-ChatUiSection _section(
+WorkspaceContributionUsage _section(
   String owner,
   String id,
   List<String> chatIds, {
   String? avatarUri,
-}) => ChatUiSection(
+}) => WorkspaceContributionUsage(
   ownerPackageName: owner,
-  id: id,
+  sectionId: id,
   title: 'Same contribution title',
   avatarUri: avatarUri,
-  chatIds: chatIds,
-  selection: _opaqueInput,
-  preview: ChatUiAction(route: _route(owner), input: _opaqueInput),
+  conversationCount: chatIds.length,
+  previewRoute: _route(owner),
+  previewInput: _opaqueInput,
 );
 
 /// Prepares a deterministic public API result while preserving async invocation.
@@ -899,7 +1007,7 @@ class _WorkspaceCatalogBridge extends OperitRuntimeBridge {
           'Unexpected workspace catalog method: ${request.methodName}',
         );
     }
-    return encodeCoreLink([0, value]);
+    return encodeCoreLink({'Ok': value});
   }
 
   /// Rejects push operations because an overview cannot upload plugin records.

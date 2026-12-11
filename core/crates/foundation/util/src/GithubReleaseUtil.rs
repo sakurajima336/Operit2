@@ -1,4 +1,4 @@
-use crate::UpdateHttp::{request as requestUpdateHttp, UpdateHttpEvent};
+use crate::UpdateHttp::{request as requestUpdateHttp, requestOptional, UpdateHttpEvent};
 use operit_host_api::HostManager::{defaultHttpHost, HostManager};
 use operit_host_api::{
     ApplicationUpdatePackage, HttpDownloadControl, HttpRequestData, RuntimeStorageHost,
@@ -7,10 +7,12 @@ use operit_host_api::{
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 
 const GITHUB_RELEASE_OWNER: &str = "AAswordman";
 const GITHUB_RELEASE_REPO: &str = "Operit2";
+const GITHUB_PATCH_REPO: &str = "Operit2-nightly";
 const GITHUB_RELEASE_PAGE_SIZE: usize = 30;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 
@@ -26,6 +28,18 @@ pub struct ReleaseInfo {
     pub downloadUrl: String,
     pub releaseNotes: String,
     pub releasePageUrl: String,
+    pub packageSha256: Option<String>,
+    pub fullPackageAvailable: bool,
+    pub patchAssetNames: Vec<String>,
+    pub updateManifest: Option<ReleaseManifestAsset>,
+}
+
+/// GitHub-authenticated metadata for the selected package's incremental transfers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseManifestAsset {
+    pub name: String,
+    pub url: String,
+    pub digest: String,
 }
 
 #[cfg(test)]
@@ -61,12 +75,62 @@ pub enum FullUpdateProgressEvent {
         totalBytes: u64,
         speedBytesPerSec: u64,
     },
+    PreparationProgress {
+        phase: UpdatePreparationPhase,
+        completedBytes: u64,
+        totalBytes: u64,
+    },
+}
+
+/// Identifies measurable local work separately from network transfer progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePreparationPhase {
+    VerifyingBase,
+    VerifyingPatch,
+    ExpandingBase,
+    VerifyingExpandedBase,
+    ApplyingPatch,
+    RestoringPackage,
+    VerifyingPackage,
+    SavingPackage,
+}
+
+impl UpdatePreparationPhase {
+    /// Exposes stable phase identifiers to all clients without platform inference.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifyingBase => "verifying_base",
+            Self::VerifyingPatch => "verifying_patch",
+            Self::ExpandingBase => "expanding_base",
+            Self::VerifyingExpandedBase => "verifying_expanded_base",
+            Self::ApplyingPatch => "applying_patch",
+            Self::RestoringPackage => "restoring_package",
+            Self::VerifyingPackage => "verifying_package",
+            Self::SavingPackage => "saving_package",
+        }
+    }
+
+    /// Names local stages for terminal clients without exposing container internals.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VerifyingBase => "Verifying original package",
+            Self::VerifyingPatch => "Verifying update patch",
+            Self::ExpandingBase => "Preparing original package",
+            Self::VerifyingExpandedBase => "Verifying prepared files",
+            Self::ApplyingPatch => "Applying update patch",
+            Self::RestoringPackage => "Generating update package",
+            Self::VerifyingPackage => "Verifying update package",
+            Self::SavingPackage => "Saving update package",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// High-level stage of full update preparation.
 pub enum FullUpdateStage {
+    SelectingSource,
     DownloadingPackage,
+    ReconstructingPackage,
     Ready,
 }
 
@@ -110,6 +174,8 @@ struct GitHubRelease {
 struct GitHubReleaseAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -130,15 +196,23 @@ impl GithubReleaseUtil {
     ) -> Result<FullUpdateStatus, String> {
         let current = parseVersion(currentVersion)?;
         let channel = channelForCurrentVersion(&current);
-        let Some(releaseInfo) = Self::findLatestReleaseInfo(
-            GITHUB_RELEASE_OWNER,
-            GITHUB_RELEASE_REPO,
-            target,
-            channel,
-            authorizationHeader,
-        )
-        .await?
-        else {
+        let (release, patches) = tokio::try_join!(
+            Self::findLatestReleaseInfo(
+                GITHUB_RELEASE_OWNER,
+                GITHUB_RELEASE_REPO,
+                target.clone(),
+                channel,
+                authorizationHeader.clone(),
+            ),
+            Self::findLatestReleaseInfo(
+                GITHUB_RELEASE_OWNER,
+                GITHUB_PATCH_REPO,
+                target,
+                channel,
+                authorizationHeader,
+            ),
+        )?;
+        let Some(releaseInfo) = mergeReleaseInfo(release, patches)? else {
             return Ok(FullUpdateStatus::UpToDate);
         };
         if Self::compareVersions(&releaseInfo.version, currentVersion)? > 0 {
@@ -217,7 +291,7 @@ impl GithubReleaseUtil {
                 &bytes.lock().map_err(|error| error.to_string())?
             ).map_err(|error| error.to_string())?;
             Ok(releases)
-        }).await
+        }).await.map_err(|error| format!("{repoOwner}/{repoName}: {error}"))
     }
 
     /// Downloads into virtual runtime storage and returns its logical storage path.
@@ -287,6 +361,7 @@ impl GithubReleaseUtil {
             &packageFileName,
             context,
             control.clone(),
+            None,
             move |event| progress(event),
         )
         .await?;
@@ -312,6 +387,88 @@ impl GithubReleaseUtil {
     pub fn fullUpdateChannelForVersion(version: &str) -> Result<FullUpdateChannel, String> {
         Ok(channelForCurrentVersion(&parseVersion(version)?))
     }
+
+    /// Loads one exact historical patch release through the caller's cancellable HTTP Host.
+    pub(crate) async fn fetchPatchRelease(
+        version: &str,
+        assetName: &str,
+        context: &HostManager,
+        control: HttpDownloadControl,
+    ) -> Result<Option<ReleaseInfo>, String> {
+        parseVersion(version)?;
+        let url = format!("{GITHUB_API_BASE}/repos/{GITHUB_RELEASE_OWNER}/{GITHUB_PATCH_REPO}/releases/tags/v{version}");
+        let mut request = updateHttpRequest(&url, "GET");
+        request
+            .headers
+            .push(("Accept".into(), "application/vnd.github+json".into()));
+        let body = Arc::new(Mutex::new(Vec::new()));
+        let sink = body.clone();
+        let present = requestOptional(
+            context
+                .httpHost
+                .clone()
+                .ok_or("HttpHost is required for updates")?,
+            request,
+            control,
+            move |event| {
+                if let UpdateHttpEvent::Bytes(bytes) = event {
+                    let mut body = sink.lock().map_err(|error| error.to_string())?;
+                    if body.len().saturating_add(bytes.len()) > 4 * 1024 * 1024 {
+                        return Err("Historical release metadata exceeds size limit".into());
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if !present {
+            return Ok(None);
+        }
+        let release: GitHubRelease =
+            serde_json::from_slice(&body.lock().map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        if release.draft {
+            return Ok(None);
+        }
+        if release.tag_name != format!("v{version}") {
+            return Err("Historical release tag disagrees with requested version".into());
+        }
+        validateReleaseChannelMarker(&release, &parseVersion(version)?)?;
+        if !release
+            .assets
+            .iter()
+            .any(|asset| asset.name == format!("{assetName}.update.json"))
+        {
+            return Ok(None);
+        }
+        releaseInfo(release, assetName.to_owned()).map(Some)
+    }
+}
+
+/// Combines matching-version installers and patches while preserving newer package-only releases.
+#[allow(non_snake_case)]
+fn mergeReleaseInfo(
+    release: Option<ReleaseInfo>,
+    patches: Option<ReleaseInfo>,
+) -> Result<Option<ReleaseInfo>, String> {
+    let (mut release, patches) = match (release, patches) {
+        (Some(release), Some(patches)) => (release, patches),
+        (only, None) | (None, only) => return Ok(only),
+    };
+    match GithubReleaseUtil::compareVersions(&release.version, &patches.version)? {
+        value if value < 0 => return Ok(Some(patches)),
+        value if value > 0 => return Ok(Some(release)),
+        _ => {}
+    }
+    if release.assetName != patches.assetName {
+        return Err("Update repositories disagree on the target package".into());
+    }
+    if patches.updateManifest.is_some() {
+        release.updateManifest = patches.updateManifest;
+        release.patchAssetNames = patches.patchAssetNames;
+    }
+    Ok(Some(release))
 }
 
 #[allow(non_snake_case)]
@@ -700,25 +857,28 @@ where
     }
 }
 
-/// Selects the newest release containing the exact target asset.
+/// Selects the newest release containing the exact full asset or its authenticated manifest.
 #[allow(non_snake_case)]
 fn selectLatestReleaseInfo(
     releases: Vec<GitHubRelease>,
     target: &FullUpdateTarget,
     channel: FullUpdateChannel,
 ) -> Result<Option<ReleaseInfo>, String> {
-    let mut selected: Option<(ParsedVersion, GitHubRelease, GitHubReleaseAsset)> = None;
+    let mut selected: Option<(ParsedVersion, GitHubRelease, String)> = None;
     for release in releases {
         if release.draft {
             continue;
         }
         let expectedAssetName = target.assetNameForVersion(&release.tag_name)?;
-        let Some(packageAsset) = release
+        let hasPackage = release
             .assets
             .iter()
-            .find(|asset| asset.name == expectedAssetName)
-            .cloned()
-        else {
+            .any(|asset| asset.name == expectedAssetName);
+        let hasManifest = release
+            .assets
+            .iter()
+            .any(|asset| asset.name == format!("{expectedAssetName}.update.json"));
+        if !hasPackage && !hasManifest {
             continue;
         };
         let parsed = parseVersion(&release.tag_name)?;
@@ -733,18 +893,60 @@ fn selectLatestReleaseInfo(
             None => true,
         };
         if replace {
-            selected = Some((parsed, release, packageAsset));
+            selected = Some((parsed, release, expectedAssetName));
         }
     }
-    Ok(
-        selected.map(|(_, latestRelease, packageAsset)| ReleaseInfo {
-            version: latestRelease.tag_name.trim_start_matches('v').to_string(),
-            assetName: packageAsset.name.clone(),
-            downloadUrl: packageAsset.browser_download_url.clone(),
-            releaseNotes: latestRelease.body.unwrap_or_default(),
-            releasePageUrl: latestRelease.html_url,
-        }),
-    )
+    selected
+        .map(|(_, release, assetName)| releaseInfo(release, assetName))
+        .transpose()
+}
+
+/// Converts a validated release and exact platform asset into authenticated transfer metadata.
+#[allow(non_snake_case)]
+fn releaseInfo(latestRelease: GitHubRelease, assetName: String) -> Result<ReleaseInfo, String> {
+    let packageAsset = latestRelease
+        .assets
+        .iter()
+        .find(|asset| asset.name == assetName);
+    let manifestName = format!("{assetName}.update.json");
+    let updateManifest = latestRelease
+        .assets
+        .iter()
+        .find(|asset| asset.name == manifestName)
+        .map(|asset| ReleaseManifestAsset {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+            digest: asset.digest.clone().unwrap_or_default(),
+        });
+    let downloadUrl = match packageAsset {
+        Some(asset) => asset.browser_download_url.clone(),
+        None => updateManifest
+            .as_ref()
+            .ok_or("Update manifest is missing")?
+            .url
+            .strip_suffix(".update.json")
+            .ok_or("Invalid manifest asset download URL")?
+            .to_owned(),
+    };
+    let patchPrefix = format!("{assetName}.from-");
+    Ok(ReleaseInfo {
+        version: latestRelease.tag_name.trim_start_matches('v').to_string(),
+        assetName,
+        downloadUrl,
+        releaseNotes: latestRelease.body.unwrap_or_default(),
+        releasePageUrl: latestRelease.html_url,
+        packageSha256: packageAsset.and_then(|asset| asset.digest.clone()),
+        fullPackageAvailable: packageAsset.is_some(),
+        patchAssetNames: latestRelease
+            .assets
+            .iter()
+            .filter(|asset| {
+                asset.name.starts_with(&patchPrefix) && asset.name.ends_with(".patch.gz")
+            })
+            .map(|asset| asset.name.clone())
+            .collect(),
+        updateManifest,
+    })
 }
 
 #[allow(non_snake_case)]
@@ -767,7 +969,7 @@ impl std::fmt::Display for FullUpdateChannel {
 }
 
 /// Rejects cancellation before opening or publishing a package.
-fn ensureDownloadActive(control: &HttpDownloadControl) -> Result<(), String> {
+pub(crate) fn ensureDownloadActive(control: &HttpDownloadControl) -> Result<(), String> {
     if control.isCancelled() {
         Err("UPDATE_CANCELLED".into())
     } else {
@@ -775,10 +977,10 @@ fn ensureDownloadActive(control: &HttpDownloadControl) -> Result<(), String> {
     }
 }
 
-struct DownloadAttempt {
-    storage: Arc<dyn RuntimeStorageHost>,
-    path: String,
-    published: bool,
+pub(crate) struct DownloadAttempt {
+    pub(crate) storage: Arc<dyn RuntimeStorageHost>,
+    pub(crate) path: String,
+    pub(crate) published: bool,
 }
 impl Drop for DownloadAttempt {
     /// Removes only this attempt on errors, cancellation or a dropped future.
@@ -790,11 +992,15 @@ impl Drop for DownloadAttempt {
 }
 
 /// Validates the release source before creating a native file. Shared by app and CLI downloads.
-fn validateUpdatePackageSource(url: &str, name: &str) -> Result<(), String> {
+pub(crate) fn validateUpdatePackageSource(url: &str, name: &str) -> Result<(), String> {
     validatePackageFileName(name)?;
-    let prefix = "https://github.com/AAswordman/Operit2/releases/download/";
-    let path = url
-        .strip_prefix(prefix)
+    let path = [GITHUB_RELEASE_REPO, GITHUB_PATCH_REPO]
+        .iter()
+        .find_map(|repo| {
+            url.strip_prefix(&format!(
+                "https://github.com/{GITHUB_RELEASE_OWNER}/{repo}/releases/download/"
+            ))
+        })
         .ok_or("Update URL must reference this project's HTTPS release assets")?;
     let (tag, asset) = path.split_once('/').ok_or("Missing release tag/asset")?;
     if tag.is_empty() || asset != name || !name.starts_with("operit2-") || name.contains(['?', '#'])
@@ -805,7 +1011,7 @@ fn validateUpdatePackageSource(url: &str, name: &str) -> Result<(), String> {
 }
 
 /// Rejects HTML error pages and mismatched archives before any installer sees them.
-fn validateDownloadedUpdatePackage(prefix: &[u8], name: &str) -> Result<(), String> {
+pub(crate) fn validateDownloadedUpdatePackage(prefix: &[u8], name: &str) -> Result<(), String> {
     let length = if name.ends_with(".msi") { 8 } else { 4 };
     if prefix.len() < length {
         return Err("Downloaded update package is too short".into());
@@ -814,7 +1020,7 @@ fn validateDownloadedUpdatePackage(prefix: &[u8], name: &str) -> Result<(), Stri
         prefix[..4] == *b"xar!"
     } else if name.ends_with(".msi") {
         prefix[..8] == [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
-    } else if name.ends_with(".tar.gz") {
+    } else if name.ends_with(".tar.gz") || name.ends_with(".patch.gz") {
         prefix[..2] == [0x1f, 0x8b]
     } else if [".zip", ".apk", ".hap", ".ipa"]
         .iter()
@@ -834,6 +1040,7 @@ fn validateDownloadedUpdatePackage(prefix: &[u8], name: &str) -> Result<(), Stri
 /// Builds update network policy once for requests routed through Host HTTP.
 pub(crate) fn updateHttpRequest(url: &str, method: &str) -> HttpRequestData {
     HttpRequestData {
+        tlsProfile: None,
         url: url.into(),
         method: method.into(),
         headers: vec![("User-Agent".into(), "Operit".into())],
@@ -854,6 +1061,7 @@ struct StagedUpdate {
     prefix: Vec<u8>,
     received: u64,
     total: u64,
+    hash: Sha256,
 }
 impl Drop for StagedUpdate {
     /// Explicitly discards uncommitted data on every Host, including browser storage.
@@ -864,15 +1072,165 @@ impl Drop for StagedUpdate {
     }
 }
 
-/// Streams into a Host-owned virtual storage session and commits only a verified package.
-async fn downloadUpdatePackage<F>(
+/// Commits complete transfers; signed containers receive header checks and patches are verified during reconstruction.
+pub(crate) async fn downloadUpdatePackage<F>(
     url: &str,
     out: &str,
     name: &str,
     context: &HostManager,
     control: HttpDownloadControl,
+    expectedHash: Option<&str>,
     onEvent: F,
 ) -> Result<(), String>
+where
+    F: Fn(FullUpdateProgressEvent) + Send + Sync + 'static,
+{
+    downloadUpdatePackageFromSource(url, out, name, context, control, expectedHash, None, onEvent).await
+}
+
+/// Uses only the pinned source when the user explicitly selects a transport.
+pub(crate) async fn downloadUpdatePackageFromSource<F>(
+    url: &str,
+    out: &str,
+    name: &str,
+    context: &HostManager,
+    control: HttpDownloadControl,
+    expectedHash: Option<&str>,
+    source: Option<&str>,
+    onEvent: F,
+) -> Result<(), String>
+where
+    F: Fn(FullUpdateProgressEvent) + Send + Sync + 'static,
+{
+    downloadPackageResource(
+        url,
+        out,
+        name,
+        context,
+        control,
+        false,
+        expectedHash,
+        source,
+        onEvent,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Downloads an optional patch while distinguishing removal from failed transfers.
+pub(crate) async fn downloadOptionalUpdatePackage<F>(
+    url: &str,
+    out: &str,
+    name: &str,
+    context: &HostManager,
+    control: HttpDownloadControl,
+    expectedHash: Option<&str>,
+    source: Option<&str>,
+    onEvent: F,
+) -> Result<bool, String>
+where
+    F: Fn(FullUpdateProgressEvent) + Send + Sync + 'static,
+{
+    downloadPackageResource(
+        url,
+        out,
+        name,
+        context,
+        control,
+        true,
+        expectedHash,
+        source,
+        onEvent,
+    )
+    .await
+}
+
+/// Selects the fastest measured source and discards failed attempts before trying the next one.
+async fn downloadPackageResource<F>(
+    url: &str,
+    out: &str,
+    name: &str,
+    context: &HostManager,
+    control: HttpDownloadControl,
+    optional: bool,
+    expectedHash: Option<&str>,
+    source: Option<&str>,
+    onEvent: F,
+) -> Result<bool, String>
+where
+    F: Fn(FullUpdateProgressEvent) + Send + Sync + 'static,
+{
+    let events = Arc::new(onEvent);
+    let selecting = || {
+        events(FullUpdateProgressEvent::StageChanged {
+            stage: FullUpdateStage::SelectingSource,
+            message: "Automatically selecting a download source".into(),
+        })
+    };
+    let sources = match source {
+        Some(source) => vec![crate::UpdateSources::selectedUrl(url, name, source)?],
+        None => {
+            selecting();
+            crate::UpdateSources::ranked(url, name, context, control.clone(), optional).await?
+        }
+    };
+    let mut lastError = None;
+    let mut absent = sources.is_empty();
+    for candidate in sources {
+        ensureDownloadActive(&control)?;
+        events(FullUpdateProgressEvent::StageChanged {
+            stage: FullUpdateStage::DownloadingPackage,
+            message: "Downloading update".into(),
+        });
+        let progress = events.clone();
+        match downloadPackageFromSource(
+            &candidate,
+            out,
+            name,
+            context,
+            control.clone(),
+            optional,
+            expectedHash,
+            move |event| progress(event),
+        )
+        .await
+        {
+            Ok(true) => return Ok(true),
+            Ok(false) => absent = true,
+            Err(error) => {
+                ensureDownloadActive(&control)?;
+                crate::AppLogger::AppLogger::w(
+                    "ApplicationUpdate",
+                    &format!("Download source failed: {candidate}: {error}"),
+                );
+                lastError = Some(error);
+            }
+        }
+        if source.is_none() {
+            selecting();
+        }
+    }
+    ensureDownloadActive(&control)?;
+    if let Some(error) = lastError {
+        return Err(error);
+    }
+    if optional && absent {
+        return Ok(false);
+    }
+    Err("No download source could provide the update".into())
+}
+
+/// Streams one resource transactionally and commits only a complete response.
+async fn downloadPackageFromSource<F>(
+    url: &str,
+    out: &str,
+    name: &str,
+    context: &HostManager,
+    control: HttpDownloadControl,
+    optional: bool,
+    expectedHash: Option<&str>,
+    onEvent: F,
+) -> Result<bool, String>
 where
     F: Fn(FullUpdateProgressEvent) + Send + Sync + 'static,
 {
@@ -897,82 +1255,98 @@ where
         prefix: Vec::with_capacity(8),
         received: 0,
         total: 0,
+        hash: Sha256::new(),
     }));
     let sink = state.clone();
     let mut lastTime = scheduler
         .monotonicTimeMillis()
         .map_err(|error| error.to_string())?;
     let active = control.clone();
-    requestUpdateHttp(
-        http,
-        updateHttpRequest(url, "GET"),
-        control.clone(),
-        move |event| {
-            ensureDownloadActive(&active)?;
-            let mut state = sink.lock().map_err(|error| error.to_string())?;
-            match event {
-                UpdateHttpEvent::Head(head) => {
-                    state.total = head
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .ok_or("Update response has no Content-Length")?
-                        .1
-                        .parse::<u64>()
-                        .map_err(|error| error.to_string())?;
-                    if state.total == 0 {
-                        return Err("Update package Content-Length must be positive".into());
-                    }
-                }
-                UpdateHttpEvent::Bytes(bytes) => {
-                    let next = state
-                        .received
-                        .checked_add(bytes.len() as u64)
-                        .ok_or("Update byte count overflow")?;
-                    if next > state.total {
-                        return Err("Update package exceeds Content-Length".into());
-                    }
-                    state
-                        .writer
-                        .as_mut()
-                        .expect("active update session")
-                        .writeChunk(&bytes)
-                        .map_err(|error| error.to_string())?;
-                    let prefixBytes = bytes.len().min(8 - state.prefix.len());
-                    state.prefix.extend_from_slice(&bytes[..prefixBytes]);
-                    let now = scheduler
-                        .monotonicTimeMillis()
-                        .map_err(|error| error.to_string())?;
-                    let speed = (next - state.received).saturating_mul(1000)
-                        / now.saturating_sub(lastTime).max(1);
-                    lastTime = now;
-                    state.received = next;
-                    let event = FullUpdateProgressEvent::DownloadProgress {
-                        readBytes: state.received,
-                        totalBytes: state.total,
-                        speedBytesPerSec: speed,
-                    };
-                    drop(state);
-                    onEvent(event);
+    let consume = move |event| {
+        ensureDownloadActive(&active)?;
+        let mut state = sink.lock().map_err(|error| error.to_string())?;
+        match event {
+            UpdateHttpEvent::Head(head) => {
+                state.total = head
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .ok_or("Update response has no Content-Length")?
+                    .1
+                    .parse::<u64>()
+                    .map_err(|error| error.to_string())?;
+                if state.total == 0 {
+                    return Err("Update package Content-Length must be positive".into());
                 }
             }
-            Ok(())
-        },
-    )
-    .await?;
+            UpdateHttpEvent::Bytes(bytes) => {
+                let next = state
+                    .received
+                    .checked_add(bytes.len() as u64)
+                    .ok_or("Update byte count overflow")?;
+                if next > state.total {
+                    return Err("Update package exceeds Content-Length".into());
+                }
+                state
+                    .writer
+                    .as_mut()
+                    .expect("active update session")
+                    .writeChunk(&bytes)
+                    .map_err(|error| error.to_string())?;
+                state.hash.update(&bytes);
+                let prefixBytes = bytes.len().min(8 - state.prefix.len());
+                state.prefix.extend_from_slice(&bytes[..prefixBytes]);
+                let now = scheduler
+                    .monotonicTimeMillis()
+                    .map_err(|error| error.to_string())?;
+                let speed = (next - state.received).saturating_mul(1000)
+                    / now.saturating_sub(lastTime).max(1);
+                lastTime = now;
+                state.received = next;
+                let event = FullUpdateProgressEvent::DownloadProgress {
+                    readBytes: state.received,
+                    totalBytes: state.total,
+                    speedBytesPerSec: speed,
+                };
+                drop(state);
+                onEvent(event);
+            }
+        }
+        Ok(())
+    };
+    let mut request = updateHttpRequest(url, "GET");
+    request.connectTimeoutSeconds = 8;
+    request.readTimeoutSeconds = 15;
+    request
+        .headers
+        .push(("Accept-Encoding".into(), "identity".into()));
+    let present = if optional {
+        crate::UpdateHttp::requestOptional(http, request, control.clone(), consume).await?
+    } else {
+        requestUpdateHttp(http, request, control.clone(), consume).await?;
+        true
+    };
     ensureDownloadActive(&control)?;
+    if !present {
+        return Ok(false);
+    }
     let mut state = state.lock().map_err(|error| error.to_string())?;
     if state.received != state.total || state.total == 0 {
         return Err("Update package is incomplete".into());
     }
     validateDownloadedUpdatePackage(&state.prefix, name)?;
+    if let Some(expectedHash) = expectedHash {
+        if format!("{:x}", state.hash.clone().finalize()) != expectedHash {
+            return Err("UPDATE_INTEGRITY: downloaded update SHA-256 mismatch".into());
+        }
+    }
     state
         .writer
         .take()
         .expect("active update session")
         .commit()
         .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -991,6 +1365,15 @@ mod tests {
             name
         )
         .is_ok());
+        assert!(super::validateUpdatePackageSource(
+            &format!("https://github.com/AAswordman/Operit2-nightly/releases/download/v2.0.0/{name}.update.json"),
+            &format!("{name}.update.json")
+        ).is_ok());
+        assert!(super::validateUpdatePackageSource(
+            &format!("https://github.com/other/Operit2-nightly/releases/download/v2.0.0/{name}"),
+            name
+        )
+        .is_err());
         assert!(super::validateUpdatePackageSource("https://evil.example/install", name).is_err());
         assert!(super::validateUpdatePackageSource(
             "https://github.com/AAswordman/Operit2/releases/download/v2/a",
@@ -1074,6 +1457,7 @@ mod tests {
                 .identifiers
                 .is_empty(),
             assets: vec![GitHubReleaseAsset {
+                digest: None,
                 name: target.assetNameForVersion(version).unwrap(),
                 browser_download_url: "https://example.com/update".to_string(),
             }],
@@ -1327,6 +1711,7 @@ mod tests {
             draft: false,
             prerelease: true,
             assets: vec![GitHubReleaseAsset {
+                digest: None,
                 name: "operit2-cli-windows-x86_64-2.0.0-preview.1.zip".to_string(),
                 browser_download_url:
                     "https://github.com/AAswordman/Operit2/releases/download/v2.0.0-preview.1/operit2-cli-windows-x86_64-2.0.0-preview.1.zip"
@@ -1397,6 +1782,7 @@ mod tests {
                         draft: false,
                         prerelease: version == "2.0.0-preview.16",
                         assets: vec![GitHubReleaseAsset {
+                            digest: None,
                             name,
                             browser_download_url: "https://example.com/update".to_string(),
                         }],
@@ -1427,6 +1813,7 @@ mod tests {
                 draft: false,
                 prerelease: version != "2.0.0",
                 assets: vec![GitHubReleaseAsset {
+                    digest: None,
                     name: target.assetNameForVersion(version).unwrap(),
                     browser_download_url: "https://example.com/update".to_string(),
                 }],

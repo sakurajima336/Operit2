@@ -23,8 +23,17 @@ foreach(library IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
     endif()
 endforeach()
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/operit_cxx_runtime.txt" "${operit_cxx_runtime}")
+option(OPERIT_ENABLE_LLAMA "Compile the llama.cpp backend" ON)
+option(OPERIT_ENABLE_MNN "Compile the MNN backend" ON)
+if(NOT OPERIT_ENABLE_LLAMA AND NOT OPERIT_ENABLE_MNN)
+    set(operit_inference_source disabled.cpp)
+else()
+    set(operit_inference_source inference.cpp)
+endif()
 include(FetchContent)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+if(OPERIT_ENABLE_LLAMA)
+set(LLAMA_BUILD_IS_DEV OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
@@ -38,8 +47,8 @@ set(GGML_AVX512 OFF CACHE BOOL "" FORCE)
 set(GGML_AVX2 OFF CACHE BOOL "" FORCE)
 set(GGML_FMA OFF CACHE BOOL "" FORCE)
 set(GGML_F16C OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(llama URL https://codeload.github.com/ggml-org/llama.cpp/zip/refs/tags/b11829
-    URL_HASH SHA256=70281a1798762c91045a304cddb64016f605db3290de3c4b28c385b2da051961)
+FetchContent_Declare(llama URL https://codeload.github.com/ggml-org/llama.cpp/zip/refs/tags/v1.0.0
+    URL_HASH SHA256=b8d90ec2be080e8834d05e4449793160d68d62518f614be4248d380f3b7c118b)
 FetchContent_MakeAvailable(llama)
 if(OHOS)
     # OHOS exposes current-thread affinity through sched_setaffinity.
@@ -50,6 +59,8 @@ if(OHOS)
         operit_llama_cpu "${operit_llama_cpu}")
     file(CONFIGURE OUTPUT "${operit_llama_cpu_source}" CONTENT "${operit_llama_cpu}" @ONLY)
 endif()
+endif()
+if(OPERIT_ENABLE_MNN)
 set(MNN_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 # Use the standalone CMake build without Android Studio header-copy hooks.
 set(MNN_BUILD_FOR_ANDROID_COMMAND ON CACHE BOOL "" FORCE)
@@ -75,9 +86,10 @@ FetchContent_Declare(mnn URL https://codeload.github.com/alibaba/MNN/zip/refs/ta
     URL_HASH SHA256=93d60848879e68be554c247afe376657630a30652a7d8ec713e9e7d1bbf69260
     PATCH_COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/PatchMnnBuild.cmake)
 FetchContent_MakeAvailable(mnn)
+endif()
 # Isolate the platform C++ runtime from V8 behind the exported C interface.
 if(WIN32 OR ANDROID OR OHOS)
-    add_library(operit_local_llm SHARED inference.cpp)
+    add_library(operit_local_llm SHARED ${operit_inference_source})
     set_target_properties(operit_local_llm PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "$<1:${OPERIT_LOCAL_LLM_RUNTIME_DIR}>"
         LIBRARY_OUTPUT_DIRECTORY "$<1:${OPERIT_LOCAL_LLM_RUNTIME_DIR}>")
@@ -95,17 +107,28 @@ if(WIN32 OR ANDROID OR OHOS)
             "LINKER:--version-script,${operit_local_llm_exports}")
         if(ANDROID)
             target_link_libraries(operit_local_llm PRIVATE log)
+            target_link_options(operit_local_llm PRIVATE
+                "-Wl,-z,max-page-size=16384"
+                "-Wl,-z,common-page-size=16384")
         endif()
     endif()
 else()
-    add_library(operit_local_llm STATIC inference.cpp)
+    add_library(operit_local_llm STATIC ${operit_inference_source})
 endif()
 include(GenerateExportHeader)
 generate_export_header(operit_local_llm)
 target_include_directories(operit_local_llm PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_include_directories(operit_local_llm PRIVATE
-    ${llama_SOURCE_DIR}/include
-    ${mnn_SOURCE_DIR}/include
-    ${mnn_SOURCE_DIR}/transformers/llm/engine/include
-    ${mnn_SOURCE_DIR}/apps/frameworks/3rd_party/include)
-target_link_libraries(operit_local_llm PRIVATE llama MNN)
+target_compile_definitions(operit_local_llm PRIVATE
+    OPERIT_ENABLE_LLAMA=$<BOOL:${OPERIT_ENABLE_LLAMA}>
+    OPERIT_ENABLE_MNN=$<BOOL:${OPERIT_ENABLE_MNN}>)
+if(OPERIT_ENABLE_LLAMA)
+    target_include_directories(operit_local_llm PRIVATE ${llama_SOURCE_DIR}/include ${llama_SOURCE_DIR}/vendor)
+    target_link_libraries(operit_local_llm PRIVATE llama)
+endif()
+if(OPERIT_ENABLE_MNN)
+    target_include_directories(operit_local_llm PRIVATE
+        ${mnn_SOURCE_DIR}/include
+        ${mnn_SOURCE_DIR}/transformers/llm/engine/include
+        ${mnn_SOURCE_DIR}/apps/frameworks/3rd_party/include)
+    target_link_libraries(operit_local_llm PRIVATE MNN)
+endif()

@@ -5,6 +5,38 @@ use operit_host_native_storage::NativeRuntimeStorageHost;
 const ROOT: &str = "runtime/sync";
 const FILE: &str = "runtime/plugin_data/space/com.operit.workflow/workflows.json";
 
+/// Repeated exports renew the lease without rewriting an already published immutable blob.
+#[test]
+fn immutable_json_blobs_are_published_once() {
+    let node = Node::new();
+    let host = node.host();
+    let files = RuntimeFileSyncStore::new(host.clone(), ROOT);
+    let value = serde_json::json!({"value":"same bytes".repeat(8192)});
+    let reference = files.storeJsonBlob(&value).unwrap();
+    let path = files.blobStoragePath(&reference).unwrap();
+    host.setModifiedAt(&path, 1_000_000).unwrap();
+    assert_eq!(files.storeJsonBlob(&value).unwrap(), reference);
+    assert_eq!(host.modifiedAt(&path).unwrap(), 1_000_000);
+    assert_eq!(files.readJsonBlob::<serde_json::Value>(&reference).unwrap(), value);
+}
+
+/// An active transfer lease needs only a read lock, while expired leases are renewed durably.
+#[test]
+fn active_blob_lease_does_not_compete_for_a_database_write_lock() {
+    let node = Node::new();
+    let host = node.host();
+    let files = RuntimeFileSyncStore::new(host.clone(), ROOT);
+    let reference = files.storeBlob(b"leased bytes").unwrap();
+    files.blobStoragePath(&reference).unwrap();
+    let mut connection = host.openTransactionDatabase("runtime/sync/transactions.sqlite").unwrap();
+    connection.executeBatch("BEGIN IMMEDIATE").unwrap();
+    assert!(files.hasBlob(&reference).unwrap());
+    connection.executeBatch("ROLLBACK; UPDATE sync_blob_leases SET expires_ms=0").unwrap();
+    assert!(files.hasBlob(&reference).unwrap());
+    let rows = connection.query("SELECT expires_ms FROM sync_blob_leases", vec![]).unwrap();
+    assert!(rows[0].valueAt(0).unwrap().asI64().unwrap() > operit_host_api::TimeUtils::tryCurrentTimeMillis().unwrap());
+}
+
 struct Node(std::path::PathBuf);
 impl Node {
     fn new() -> Self { Self(std::env::temp_dir().join(format!("operit-file-index-{}", uuid::Uuid::new_v4()))) }
@@ -140,13 +172,20 @@ fn externally_changed_files_never_serve_the_previous_hash() {
     files.writeBytes(FILE, b"before").unwrap();
     let reference = RuntimeFileSyncReference { contentHash: contentHash(b"before"), size: 6 };
     let modified_at = host.modifiedAt(FILE).unwrap();
-    host.writeBytes(FILE, b"external edit").unwrap();
     host.setModifiedAt(FILE, modified_at + 1000).unwrap();
-    assert!(!files.hasBlob(&reference).unwrap());
-    assert!(files.readBlobChunk(&reference.contentHash, 0, 64).is_err());
+    assert!(files.hasBlob(&reference).unwrap(), "metadata changes cannot invalidate identical content");
+    assert_eq!(files.readBlobChunk(&reference.contentHash, 0, 3).unwrap(), b"bef");
+    host.writeBytes(FILE, b"external edit").unwrap();
+    host.setModifiedAt(FILE, modified_at + 2000).unwrap();
+    assert_eq!(files.readBlobChunk(&reference.contentHash, 3, 3).unwrap(), b"ore", "an active transfer retains its original bytes");
     files.writeBytes(FILE, b"external edit").unwrap();
+    collect(&files);
+    assert!(!files.hasBlob(&reference).unwrap(), "unreferenced expired carriers are collected");
     let reference = RuntimeFileSyncReference { contentHash: contentHash(b"external edit"), size: 13 };
-    assert_eq!(files.readBlob(&reference).unwrap(), b"external edit");
+    host.writeBytes(FILE, b"changed content").unwrap();
+    host.setModifiedAt(FILE, modified_at + 3000).unwrap();
+    assert!(!files.hasBlob(&reference).unwrap(), "changed bytes cannot serve the old hash");
+    assert!(files.readBlob(&reference).is_err());
     files.delete(FILE).unwrap();
     assert!(!files.hasBlob(&reference).unwrap());
 }
@@ -205,4 +244,26 @@ fn blob_sweep_keeps_sql_roots_and_active_transfers_then_reclaims_replaced_initia
     assert!(!host.exists(&blob(&current)).unwrap());
     assert!(host.exists(&blob(&replacement)).unwrap());
     assert!(host.exists(&blob(&history)).unwrap());
+}
+
+#[test]
+fn prepared_carriers_keep_verified_revisions_after_source_changes_and_reopen() {
+    let node = Node::new();
+    let host = node.host();
+    let files = RuntimeFileSyncStore::new(host.clone(), ROOT);
+    let mut references = Vec::new();
+    for (suffix, bytes) in [("first", vec![1; 32]), ("second", vec![2; 192 * 1024])] {
+        let path = format!("{FILE}.{suffix}");
+        files.writeBytes(&path, &bytes).unwrap();
+        references.push(RuntimeFileSyncReference { contentHash: contentHash(&bytes), size: bytes.len() as i64 });
+    }
+    let pending = files.syncOperationStore.pendingOperationIds().unwrap();
+    files.prepareBlobReads(&references.iter().collect::<Vec<_>>()).unwrap();
+    for suffix in ["first", "second"] { host.writeBytes(&format!("{FILE}.{suffix}"), b"external replacement").unwrap(); }
+    let reopened = RuntimeFileSyncStore::new(node.host(), ROOT);
+    assert_eq!(reopened.readBlob(&references[0]).unwrap(), vec![1; 32]);
+    assert_eq!(reopened.readBlob(&references[1]).unwrap(), vec![2; 192 * 1024]);
+    assert_eq!(files.syncOperationStore.pendingOperationIds().unwrap(), pending);
+    // Cached carriers can be prepared repeatedly without consulting the changed live files.
+    reopened.prepareBlobReads(&references.iter().collect::<Vec<_>>()).unwrap();
 }

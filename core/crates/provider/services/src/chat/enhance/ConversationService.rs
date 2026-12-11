@@ -6,33 +6,61 @@ use serde_json::{json, Value};
 
 use crate::chat::config::FunctionalPrompts::FunctionalPrompts;
 use crate::chat::enhance::MultiServiceManager::MultiServiceManager;
+use crate::chat::enhance::ConversationContext::ConversationContext;
 use crate::chat::hooks::SummaryHookRegistry::{SummaryHookContext, SummaryHookRegistry};
 use crate::chat::llmprovider::ThinkingDialect::RequestThinking;
 use crate::chat::llmprovider::AIService::{
-    collect_stream_chunks, AiServiceError, SendMessageRequest,
+    collect_response_text_observed, AiServiceError, SendMessageRequest, TokenCounts,
 };
 use crate::runtime_support::ProviderRuntimeContext;
+use operit_host_api::TimeUtils::currentTimeMillis;
 use operit_model::FunctionType::FunctionType;
 use operit_model::ModelParameter::ModelParameter;
 use operit_model::PromptTurn::{PromptTurn, PromptTurnKind};
-use operit_store::repository::UsageStatisticsStore::{UsageRequestSource, UsageStatisticsStore};
+use operit_model::ProviderQuota::{
+    UsageRequestStatus,
+};
+use operit_store::repository::UsageStatisticsStore::{
+    UsageRequestCapture, UsageRequestSource, UsageStatisticsStore,
+};
 use operit_util::ChatMarkupRegex::{attr_value, ChatMarkupRegex};
 use operit_vfs::VfsPath;
 use operit_tools::ToolExecutionManager::ToolExecutionManager;
-use operit_util::stream::Stream::Stream;
 use crate::chat::llmprovider::MediaLinkParser::unescape_xml_attribute;
 
-const APPLY_FILE_TOOL_NAME: &str = "apply_file";
+const FILE_MUTATION_TOOL_NAMES: &[&str] = &["apply_file", "write_file", "edit_file", "create_file"];
 pub type SummaryProgressCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
-/// Controls how much tool metadata is exposed in prompt history.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToolExposureMode {
-    /// Exposes the full native tool surface.
-    Full,
-    /// Exposes the command-line oriented tool surface.
-    Cli,
+/// Identifies the automatic threshold check that requested compaction.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryTriggerPoint {
+    BeforeSend,
+    AfterReply,
 }
+
+/// Captures measurements from a threshold check with a positive token window.
+#[derive(Clone, Copy, Debug)]
+pub struct SummaryTriggerContext {
+    pub current_tokens: i64,
+    pub max_tokens: i32,
+    pub token_usage_threshold: f64,
+    pub trigger_point: SummaryTriggerPoint,
+}
+
+impl SummaryTriggerContext {
+    /// Projects the captured decision into the existing summary hook contract.
+    fn metadata(self) -> Value {
+        json!({
+            "currentTokens": self.current_tokens,
+            "maxTokens": self.max_tokens,
+            "tokenUsageThreshold": self.token_usage_threshold,
+            "usageRatio": self.current_tokens as f64 / f64::from(self.max_tokens),
+            "triggerPoint": self.trigger_point,
+        })
+    }
+}
+
 
 /// Inputs required to build model-ready prompt history for one chat request.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,7 +71,6 @@ pub struct PrepareConversationHistoryRequest {
     pub workspace_path: Option<String>,
     pub workspace_folders: Vec<String>,
     pub prompt_function_type: String,
-    pub custom_system_prompt_template: Option<String>,
     pub participant_id: Option<String>,
     pub proxy_sender_name: Option<String>,
     pub has_image_recognition: bool,
@@ -53,7 +80,6 @@ pub struct PrepareConversationHistoryRequest {
     pub chat_model_has_direct_video: bool,
     pub use_tool_call_api: bool,
     pub chat_model_has_direct_image: bool,
-    pub tool_exposure_mode: ToolExposureMode,
     pub prompt_metadata: BTreeMap<String, String>,
     pub user_preferences_text: String,
     pub intro_prompt: String,
@@ -142,7 +168,7 @@ impl ConversationService {
                 &request.user_preferences_text,
                 request.disable_user_preference_description,
             );
-            prepared_history.push(PromptTurn {
+            prepared_history.push(PromptTurn { parts: Vec::new(),
                 kind: PromptTurnKind::SYSTEM,
                 content: replace_prompt_placeholders(&final_system_prompt, &request.ai_name),
                 tool_name: None,
@@ -150,22 +176,7 @@ impl ConversationService {
             });
         }
 
-        for turn in &effective_chat_history {
-            match turn.kind {
-                PromptTurnKind::ASSISTANT => {
-                    prepared_history.push(turn.clone());
-                }
-                PromptTurnKind::TOOL_RESULT => {
-                    prepared_history.push(PromptTurn {
-                        kind: PromptTurnKind::TOOL_RESULT,
-                        content: self.normalize_tool_result_markup_for_model(&turn.content),
-                        tool_name: turn.tool_name.clone(),
-                        metadata: turn.metadata.clone(),
-                    });
-                }
-                _ => prepared_history.push(turn.clone()),
-            }
-        }
+        prepared_history.extend(effective_chat_history.iter().cloned());
         let after_context = history_hooks
             .dispatch_prompt_history_hooks(HistoryHookContext {
                 stage: "after_prepare_history".to_string(),
@@ -185,11 +196,19 @@ impl ConversationService {
         ).expect("attachment attribute regex must compile"));
         for turn in history {
             if turn.kind != PromptTurnKind::USER { continue; }
-            let mut content = turn.content.clone();
-            for (start, end) in ChatMarkupRegex::attachment_ranges(&turn.content).into_iter().rev() {
+            for source in std::iter::once(&mut turn.content).chain(turn.parts.iter_mut()
+                .filter(|part| part.kind == operit_model::MessagePart::MessagePartKind::Markdown).map(|part| &mut part.content)) {
+            let mut content = source.clone();
+            for (start, end) in ChatMarkupRegex::attachment_ranges(source).into_iter().rev() {
                 let Some(openEnd) = content[start..end].find('>') else { continue; };
                 let end = start + openEnd;
-                let rewritten = attributes.replace_all(&content[start..end], |capture: &regex::Captures<'_>| {
+                let opening = &content[start..end];
+                let source = attr_value(opening, "node_id").zip(attr_value(opening, "path"))
+                    .map(|(node, path)| (unescape_xml_attribute(&node), unescape_xml_attribute(&path)))
+                    .filter(|(node, path)| !node.trim().is_empty()
+                        && ["/app/", "/operitapp/", "/mnt/", "/virtual/"].iter().any(|root| path.starts_with(root)))
+                    .map(|(node, path)| operit_vfs::VfsPath::nodePath(&node, &path));
+                let mut rewritten = attributes.replace_all(opening, |capture: &regex::Captures<'_>| {
                     let path = unescape_xml_attribute(capture.get(2).or_else(|| capture.get(3)).unwrap().as_str());
                     if !["/app/", "/operitapp/", "/mnt/", "/virtual/"].iter().any(|root| path.starts_with(root)) {
                         return capture[0].to_string();
@@ -199,6 +218,11 @@ impl ConversationService {
                         Err(_) => capture[0].to_string(),
                     }
                 }).into_owned();
+                if let Some(source) = source {
+                    let source = source.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;");
+                    let at = rewritten.len() - usize::from(rewritten.ends_with('/'));
+                    rewritten.insert_str(at, &format!(" source_path=\"{source}\""));
+                }
                 content.replace_range(start..end, &rewritten);
             }
             for (start, end) in ChatMarkupRegex::workspace_attachment_ranges(&content).into_iter().rev() {
@@ -210,185 +234,12 @@ impl ConversationService {
                     content.replace_range(bodyStart..bodyEnd, &relative);
                 }
             }
-            turn.content = content;
+            *source = content;
+            }
         }
     }
 
-    /// Splits mixed text and XML-like assistant output into ordered tag segments.
-    pub fn split_xml_tag(&self, content: &str) -> Vec<Vec<String>> {
-        let mut tags = Vec::new();
-        let mut cursor = 0;
-        while let Some(open_offset) = content[cursor..].find('<') {
-            let open_start = cursor + open_offset;
-            let text = &content[cursor..open_start];
-            if !text.trim().is_empty() {
-                tags.push(vec!["text".to_string(), text.to_string()]);
-            }
-            let open_end = match content[open_start..].find('>') {
-                Some(value) => open_start + value,
-                None => break,
-            };
-            let tag_name = content[open_start + 1..open_end]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_start_matches('/')
-                .to_string();
-            if tag_name.is_empty() {
-                cursor = open_end + 1;
-                continue;
-            }
-            let close_tag = format!("</{}>", tag_name);
-            let body_start = open_end + 1;
-            if let Some(close_offset) = content[body_start..].find(&close_tag) {
-                let body_end = body_start + close_offset;
-                let end = body_end + close_tag.len();
-                tags.push(vec![tag_name, content[open_start..end].to_string()]);
-                cursor = end;
-            } else {
-                cursor = open_end + 1;
-            }
-        }
-        let tail = &content[cursor..];
-        if !tail.trim().is_empty() {
-            tags.push(vec!["text".to_string(), tail.to_string()]);
-        }
-        tags
-    }
-
-    /// Normalizes assistant and tool turns before sending them to a model provider.
-    pub fn normalize_conversation_history_for_model(
-        &self,
-        chat_history: &[PromptTurn],
-    ) -> Vec<PromptTurn> {
-        chat_history
-            .iter()
-            .map(|turn| match turn.kind {
-                PromptTurnKind::ASSISTANT
-                | PromptTurnKind::TOOL_CALL
-                | PromptTurnKind::TOOL_RESULT => PromptTurn {
-                    kind: turn.kind.clone(),
-                    content: self.normalize_tool_result_markup_for_model(&turn.content),
-                    tool_name: turn.tool_name.clone(),
-                    metadata: turn.metadata.clone(),
-                },
-                _ => turn.clone(),
-            })
-            .collect()
-    }
-
-    /// Rewrites assistant output containing tool markup into assistant, tool-call, and status turns.
-    pub fn process_chat_message_with_tools(
-        &self,
-        content: &str,
-        xml_tags: &[Vec<String>],
-        prepared_history: &mut Vec<PromptTurn>,
-        _index: usize,
-        _history_size: usize,
-    ) {
-        if xml_tags.is_empty() {
-            prepared_history.push(PromptTurn {
-                kind: PromptTurnKind::ASSISTANT,
-                content: content.to_string(),
-                tool_name: None,
-                metadata: Default::default(),
-            });
-            return;
-        }
-
-        let mut segments = Vec::new();
-        for tag in xml_tags {
-            let tag_name = tag.get(0).cloned().unwrap_or_default();
-            let normalized_tag_name =
-                ChatMarkupRegex::normalize_tool_like_tag_name(Some(&tag_name))
-                    .unwrap_or_else(|| tag_name.clone());
-            let tag_content = tag.get(1).cloned().unwrap_or_default();
-
-            match normalized_tag_name.as_str() {
-                "text" => {
-                    if !tag_content.trim().is_empty() {
-                        segments.push(PromptTurn::new(PromptTurnKind::ASSISTANT, tag_content));
-                    }
-                }
-                "think" | "thinking" => {
-                    segments.push(PromptTurn::new(PromptTurnKind::ASSISTANT, tag_content));
-                }
-                "status" => {
-                    let kind = if tag_content.contains("type=\"complete\"")
-                        || tag_content.contains("type=\"wait_for_user_need\"")
-                    {
-                        PromptTurnKind::ASSISTANT
-                    } else {
-                        PromptTurnKind::USER
-                    };
-                    segments.push(PromptTurn::new(kind, tag_content));
-                }
-                "tool_result" => {
-                    segments.push(PromptTurn::new(
-                        PromptTurnKind::TOOL_RESULT,
-                        self.normalize_tool_result_markup_for_model(&tag_content),
-                    ));
-                }
-                "tool" => {
-                    segments.push(PromptTurn::new(PromptTurnKind::TOOL_CALL, tag_content));
-                }
-                _ => {
-                    segments.push(PromptTurn::new(PromptTurnKind::ASSISTANT, tag_content));
-                }
-            }
-        }
-
-        let mut merged_segments = Vec::new();
-        let mut current_kind: Option<PromptTurnKind> = None;
-        let mut current_content = String::new();
-        let mut current_tool_name: Option<String> = None;
-        let mut current_metadata: HashMap<String, Value> = HashMap::new();
-
-        for segment in segments {
-            let should_merge_current = current_kind
-                .as_ref()
-                .map(|kind| {
-                    *kind == segment.kind
-                        && segment.kind != PromptTurnKind::TOOL_CALL
-                        && segment.kind != PromptTurnKind::TOOL_RESULT
-                })
-                .unwrap_or(false);
-            if should_merge_current {
-                current_content.push('\n');
-                current_content.push_str(&segment.content);
-            } else {
-                if !current_content.is_empty() {
-                    if let Some(kind) = current_kind.clone() {
-                        merged_segments.push(PromptTurn {
-                            kind,
-                            content: current_content.trim().to_string(),
-                            tool_name: current_tool_name.clone(),
-                            metadata: current_metadata.clone(),
-                        });
-                    }
-                    current_content.clear();
-                }
-                current_kind = Some(segment.kind.clone());
-                current_tool_name = segment.tool_name.clone();
-                current_metadata = segment.metadata.clone();
-                current_content.push_str(&segment.content);
-            }
-        }
-
-        if !current_content.is_empty() {
-            if let Some(kind) = current_kind {
-                merged_segments.push(PromptTurn {
-                    kind,
-                    content: current_content.trim().to_string(),
-                    tool_name: current_tool_name,
-                    metadata: current_metadata,
-                });
-            }
-        }
-
-        prepared_history.extend(merged_segments);
-    }
-
+    /// Builds the explicit user preference prompt text.
     pub fn build_preferences_text(&self, profile_items: &[(String, String)]) -> String {
         profile_items
             .iter()
@@ -397,57 +248,39 @@ impl ConversationService {
             .join("\n")
     }
 
-    pub async fn generateSummary(
-        &self,
-        messages: Vec<(String, String)>,
-        previousSummary: Option<String>,
-        multiServiceManager: &mut MultiServiceManager,
-    ) -> Result<String, AiServiceError> {
-        self.generateSummaryFromPromptTurns(
-            messages
-                .into_iter()
-                .map(|(role, content)| PromptTurn::new(PromptTurnKind::from_role(&role), content))
-                .collect(),
-            previousSummary,
-            multiServiceManager,
-        )
-        .await
-    }
-
-    pub async fn generateSummaryFromPromptTurns(
-        &self,
-        messages: Vec<PromptTurn>,
-        previousSummary: Option<String>,
-        multiServiceManager: &mut MultiServiceManager,
-    ) -> Result<String, AiServiceError> {
-        self.generateSummaryWithProgress(messages, previousSummary, multiServiceManager, None).await
-    }
-
+    /// Runs summary hooks and generation with progress and required retry-error delivery.
     pub async fn generateSummaryWithProgress(
         &self,
-        messages: Vec<PromptTurn>,
+        context: ConversationContext,
         previousSummary: Option<String>,
         multiServiceManager: &mut MultiServiceManager,
         progress: Option<SummaryProgressCallback>,
-    ) -> Result<String, AiServiceError> {
+        trigger: Option<SummaryTriggerContext>,
+        onNonFatalError: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<(String, TokenCounts), AiServiceError> {
         let useEnglish = false;
-        let previousSummary = previousSummary.map(|summary| ChatMarkupRegex::remove_meta_tags(&summary));
-        let mut systemPrompt =
-            FunctionalPrompts::buildSummarySystemPrompt(previousSummary.as_deref(), useEnglish);
-        let modelParameters =
-            multiServiceManager.getModelParametersForFunction(FunctionType::SUMMARY)?;
+        let summaryConfig = multiServiceManager.getModelConfigForFunction(FunctionType::SUMMARY)?;
+        let sameModel = summaryConfig.providerId == context.model_binding.providerId
+            && summaryConfig.modelId == context.model_binding.modelId;
+        let modelParameters = if sameModel { context.model_parameters } else { summaryConfig.parameters };
+        let thinking = if sameModel { context.thinking } else { RequestThinking::default() };
+        let availableTools = context.available_tools;
+        let mut summaryHistory = context.history;
+        let mut systemPrompt = summaryHistory.iter().find(|turn| turn.kind == PromptTurnKind::SYSTEM)
+            .map(|turn| turn.content.clone()).unwrap_or_default();
         let serializedModelParameters = serializeSummaryHookModelParameters(&modelParameters);
         let summaryService = multiServiceManager.getServiceForFunction(FunctionType::SUMMARY)?;
         let providerModel = {
             let service = summaryService.lock().await;
             service.provider_model()
         };
-        let mut summaryHistory = stripSummaryMetaTurns(messages);
-        let mut summaryPrompt = FunctionalPrompts::summaryUserMessage(useEnglish).to_string();
+        let mut summaryPrompt = FunctionalPrompts::summaryContinuationInstruction(useEnglish);
         let executionContext = ToolExecutionManager::currentToolRuntimeContext();
         let summaryChatId = executionContext.as_ref().and_then(|context| context.callerChatId.clone());
         let mut baseSummaryMetadata = std::collections::HashMap::from([
             ("providerModel".to_string(), json!(providerModel)),
+            ("sameConversationModel".to_string(), json!(sameModel)),
+            ("availableToolCount".to_string(), json!(availableTools.len())),
             (
                 "sourceMessageCount".to_string(),
                 json!(summaryHistory.len()),
@@ -459,6 +292,9 @@ impl ConversationService {
                 "chatId": context.callerChatId,
                 "participantId": context.callerParticipantId,
             }));
+        }
+        if let Some(trigger) = trigger {
+            baseSummaryMetadata.insert("trigger".to_string(), trigger.metadata());
         }
 
         let beforePrepareBaseContext = SummaryHookContext {
@@ -477,7 +313,7 @@ impl ConversationService {
             metadata: baseSummaryMetadata,
         };
         let beforePrepareContext =
-            SummaryHookRegistry::dispatchSummaryGenerateHooks(beforePrepareBaseContext.clone())
+            self.runtime_context.summary_hooks().dispatchSummaryGenerateHooks(beforePrepareBaseContext.clone())
             .await
             .map_err(AiServiceError::RequestFailed)?;
         let mut preparedHistory = reconcileSummaryPreparedHistory(
@@ -511,7 +347,7 @@ impl ConversationService {
             },
         };
         let beforeSendContext =
-            SummaryHookRegistry::dispatchSummaryGenerateHooks(beforeSendBaseContext.clone())
+            self.runtime_context.summary_hooks().dispatchSummaryGenerateHooks(beforeSendBaseContext.clone())
             .await
             .map_err(AiServiceError::RequestFailed)?;
         preparedHistory = reconcileSummaryPreparedHistory(&beforeSendBaseContext, &beforeSendContext);
@@ -522,41 +358,56 @@ impl ConversationService {
         summaryPrompt = beforeSendContext
             .summary_prompt
             .expect("SummaryHookContext.summary_prompt must be present after before_send_to_model");
-        preparedHistory = stripSummaryMetaTurns(preparedHistory);
         if let Some(callback) = &progress { callback("summary_preparing"); }
+        let startedAtMs = currentTimeMillis();
+        let mut firstOutputAtMs = None::<i64>;
         let mut summaryStream = {
             let mut service = summaryService.lock().await;
+            service.reset_token_counts();
             service
                 .send_message(SendMessageRequest {
                     chat_history: preparedHistory.clone(),
                     model_parameters: modelParameters,
-                    thinking: RequestThinking::default(),
+                    thinking,
                     stream: true,
-                    available_tools: Vec::new(),
+                    available_tools: availableTools,
                     preserve_think_in_history: false,
                     enable_retry: true,
-                    on_non_fatal_error: None,
+                    on_non_fatal_error: Some(onNonFatalError),
                     on_tool_invocation: None,
                 })
                 .await?
         };
-        let mut content = String::new();
-        summaryStream.collect(&mut |chunk| content.push_str(&chunk)).await;
-        crate::chat::llmprovider::AIService::ensure_response_completed(summaryStream.as_ref())?;
-        let mut summaryContent = ChatMarkupRegex::remove_meta_tags(&removeThinkingContent(content.trim()));
-        let (summaryInputTokens, summaryCachedInputTokens, summaryOutputTokens) = {
+        let content = collect_response_text_observed(summaryStream, || {
+            if firstOutputAtMs.is_none() {
+                firstOutputAtMs = Some(currentTimeMillis());
+            }
+        })
+        .await?;
+        let completedAtMs = currentTimeMillis();
+        let mut summaryContent = content.trim().to_string();
+        let (usage, cacheWriteTokens, reasoningTokens, reportedUsage) = {
             let service = summaryService.lock().await;
             (
-                service.input_token_count(),
-                service.cached_input_token_count(),
-                service.output_token_count(),
+                TokenCounts {
+                    input: service.input_token_count(),
+                    cached_input: service.cached_input_token_count(),
+                    output: service.output_token_count(),
+                },
+                service.cache_write_input_token_count(),
+                service.reasoning_token_count(),
+                service.reported_token_usage(),
             )
         };
+        operit_util::AppLogger::AppLogger::i("ConversationService", &format!(
+            "chat.summary.usage providerModel={} sameConversationModel={} inputTokens={} cachedInputTokens={} outputTokens={}",
+            providerModel, sameModel, usage.input, usage.cached_input, usage.output,
+        ));
 
         let afterGenerateContext =
-            SummaryHookRegistry::dispatchSummaryGenerateHooks(SummaryHookContext {
+            self.runtime_context.summary_hooks().dispatchSummaryGenerateHooks(SummaryHookContext {
                 stage: "after_generate_summary".to_string(),
-                chat_id: summaryChatId,
+                chat_id: summaryChatId.clone(),
                 use_english: Some(useEnglish),
                 previous_summary: previousSummary,
                 chat_history: summaryHistory,
@@ -571,12 +422,12 @@ impl ConversationService {
                         "preparedMessageCount".to_string(),
                         json!(preparedHistory.len()),
                     );
-                    metadata.insert("inputTokens".to_string(), json!(summaryInputTokens));
+                    metadata.insert("inputTokens".to_string(), json!(usage.input));
                     metadata.insert(
                         "cachedInputTokens".to_string(),
-                        json!(summaryCachedInputTokens),
+                        json!(usage.cached_input),
                     );
-                    metadata.insert("outputTokens".to_string(), json!(summaryOutputTokens));
+                    metadata.insert("outputTokens".to_string(), json!(usage.output));
                     metadata
                 },
             })
@@ -587,36 +438,61 @@ impl ConversationService {
         );
         summaryContent = ChatMarkupRegex::remove_meta_tags(&summaryContent);
         validateSummaryContent(&summaryContent)?;
-        self.runtime_context
-            .support()
-            .updateTokensForProviderModel(
+        if let Some(reported) = &reportedUsage {
+            self.runtime_context.support().updateTokensForProviderModel(
                 &providerModel,
-                summaryInputTokens,
-                summaryOutputTokens,
-                summaryCachedInputTokens,
-            )
-            .map_err(AiServiceError::RequestFailed)?;
-        UsageStatisticsStore::new()
-            .recordProviderModelRequest(
+                reported.totalInputTokens.unwrap_or(0),
+                reported.billed_output_tokens().unwrap_or(0),
+                reported.cachedInputTokens.unwrap_or(0),
+            ).map_err(AiServiceError::RequestFailed)?;
+        }
+        let (estimatedCost, currency) = match summaryConfig.pricing.as_ref().and_then(|pricing| {
+            reportedUsage.as_ref().and_then(|usage| usage.estimated_cost(pricing))
+                .map(|cost| (cost, operit_model::ProviderQuota::pricing_currency_code(&pricing.currency).to_string()))
+        }) {
+            Some(cost) => cost,
+            None => (0.0, String::new()),
+        };
+        self.runtime_context.support().recordProviderModelRequest(UsageRequestCapture {
+                reportedUsage,
                 providerModel,
-                FunctionType::SUMMARY,
-                UsageRequestSource::SUMMARY_GENERATION,
-                None,
-                summaryInputTokens,
-                summaryOutputTokens,
-                summaryCachedInputTokens,
-            )
+                functionType: FunctionType::SUMMARY,
+                source: UsageRequestSource::SUMMARY_GENERATION,
+                chatId: summaryChatId,
+                inputTokens: usage.input,
+                outputTokens: usage.output,
+                cachedInputTokens: usage.cached_input,
+                cacheWriteTokens,
+                reasoningTokens,
+                waitDurationMs: firstOutputAtMs
+                    .map(|first| (first - startedAtMs).max(0))
+                    .unwrap_or_else(|| (completedAtMs - startedAtMs).max(0)),
+                outputDurationMs: firstOutputAtMs
+                    .map(|first| (completedAtMs - first).max(0))
+                    .unwrap_or(0),
+                totalDurationMs: (completedAtMs - startedAtMs).max(0),
+                status: UsageRequestStatus::COMPLETED,
+                originNodeId: String::new(),
+                providerId: summaryConfig.providerId,
+                keyId: String::new(),
+                keyFingerprint: operit_model::ProviderQuota::mask_api_key_fingerprint(&summaryConfig.apiKey),
+                estimatedCost,
+                currency,
+                stream: true,
+            })
             .map_err(AiServiceError::RequestFailed)?;
-        Ok(summaryContent)
+        Ok((summaryContent, usage))
     }
 
     /// Generates a concise title from the first user message and attachment names.
     #[allow(non_snake_case)]
     pub async fn generateConversationTitle(
         &self,
+        chatId: String,
         user_text: String,
         attachment_file_names: Vec<String>,
         multi_service_manager: &mut MultiServiceManager,
+        onNonFatalError: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<String, AiServiceError> {
         let use_english = false;
         let prepared_history = vec![
@@ -633,6 +509,8 @@ impl ConversationService {
                 ),
             ),
         ];
+        let titleConfig = multi_service_manager
+            .getModelConfigForFunction(FunctionType::TITLE_GENERATION)?;
         let model_parameters =
             multi_service_manager.getModelParametersForFunction(FunctionType::TITLE_GENERATION)?;
         let title_service =
@@ -641,7 +519,9 @@ impl ConversationService {
             let service = title_service.lock().await;
             service.provider_model()
         };
-        let title_stream = {
+        let startedAtMs = currentTimeMillis();
+        let mut firstOutputAtMs = None::<i64>;
+        let mut title_stream = {
             let mut service = title_service.lock().await;
             service
                 .send_message(SendMessageRequest {
@@ -652,40 +532,75 @@ impl ConversationService {
                     available_tools: Vec::new(),
                     preserve_think_in_history: false,
                     enable_retry: false,
-                    on_non_fatal_error: None,
+                    on_non_fatal_error: Some(onNonFatalError),
                     on_tool_invocation: None,
                 })
                 .await?
         };
-        let title_chunks = collect_stream_chunks(title_stream).await;
-        let title = sanitizeConversationTitle(&removeThinkingContent(&title_chunks.join("")));
-        let (input_tokens, cached_input_tokens, output_tokens) = {
+        let title_content = collect_response_text_observed(title_stream, || {
+            if firstOutputAtMs.is_none() {
+                firstOutputAtMs = Some(currentTimeMillis());
+            }
+        })
+        .await?;
+        let completedAtMs = currentTimeMillis();
+        let title = sanitizeConversationTitle(&removeThinkingContent(&title_content));
+        let (input_tokens, cached_input_tokens, cache_write_tokens, reasoning_tokens, output_tokens, reportedUsage) = {
             let service = title_service.lock().await;
             (
                 service.input_token_count(),
                 service.cached_input_token_count(),
+                service.cache_write_input_token_count(),
+                service.reasoning_token_count(),
                 service.output_token_count(),
+                service.reported_token_usage(),
             )
         };
-        self.runtime_context
-            .support()
-            .updateTokensForProviderModel(
+        if let Some(reported) = &reportedUsage {
+            self.runtime_context.support().updateTokensForProviderModel(
                 &provider_model,
-                input_tokens,
-                output_tokens,
-                cached_input_tokens,
-            )
-            .map_err(AiServiceError::RequestFailed)?;
-        UsageStatisticsStore::new()
-            .recordProviderModelRequest(
-                provider_model,
-                FunctionType::TITLE_GENERATION,
-                UsageRequestSource::TITLE_GENERATION,
-                None,
-                input_tokens,
-                output_tokens,
-                cached_input_tokens,
-            )
+                reported.totalInputTokens.unwrap_or(0),
+                reported.billed_output_tokens().unwrap_or(0),
+                reported.cachedInputTokens.unwrap_or(0),
+            ).map_err(AiServiceError::RequestFailed)?;
+        }
+        let totalDurationMs = (completedAtMs - startedAtMs).max(0);
+        let waitDurationMs = firstOutputAtMs
+            .map(|first| (first - startedAtMs).max(0))
+            .unwrap_or(totalDurationMs);
+        let outputDurationMs = firstOutputAtMs
+            .map(|first| (completedAtMs - first).max(0))
+            .unwrap_or(0);
+        let (estimatedCost, currency) = match titleConfig.pricing.as_ref().and_then(|pricing| {
+            reportedUsage.as_ref().and_then(|usage| usage.estimated_cost(pricing))
+                .map(|cost| (cost, operit_model::ProviderQuota::pricing_currency_code(&pricing.currency).to_string()))
+        }) {
+            Some(cost) => cost,
+            None => (0.0, String::new()),
+        };
+        self.runtime_context.support().recordProviderModelRequest(UsageRequestCapture {
+                reportedUsage,
+                providerModel: provider_model,
+                functionType: FunctionType::TITLE_GENERATION,
+                source: UsageRequestSource::TITLE_GENERATION,
+                chatId: Some(chatId),
+                inputTokens: input_tokens,
+                outputTokens: output_tokens,
+                cachedInputTokens: cached_input_tokens,
+                cacheWriteTokens: cache_write_tokens,
+                reasoningTokens: reasoning_tokens,
+                waitDurationMs,
+                outputDurationMs,
+                totalDurationMs,
+                status: UsageRequestStatus::COMPLETED,
+                originNodeId: String::new(),
+                providerId: titleConfig.providerId,
+                keyId: String::new(),
+                keyFingerprint: operit_model::ProviderQuota::mask_api_key_fingerprint(&titleConfig.apiKey),
+                estimatedCost,
+                currency,
+                stream: false,
+            })
             .map_err(AiServiceError::RequestFailed)?;
         Ok(title)
     }
@@ -714,58 +629,6 @@ impl ConversationService {
         build_media_intent_prompt("video", video_path, user_intent)
     }
 
-    fn normalize_tool_result_markup_for_model(&self, content: &str) -> String {
-        let blocks = ChatMarkupRegex::tool_result_blocks(content);
-        if blocks.is_empty() {
-            return content.to_string();
-        }
-
-        let mut normalized = String::new();
-        let mut cursor = 0usize;
-        for block in blocks {
-            normalized.push_str(&content[cursor..block.start]);
-            let tool_name = attr_value(&block.raw, "name").unwrap_or_default();
-            if !tool_name.eq_ignore_ascii_case(APPLY_FILE_TOOL_NAME) {
-                normalized.push_str(&block.raw);
-                cursor = block.end;
-                continue;
-            }
-
-            let Some(request_content) = self.extract_apply_file_request_content(&block.body) else {
-                normalized.push_str(&block.raw);
-                cursor = block.end;
-                continue;
-            };
-
-            let opening_end = block.raw.find('>').unwrap_or(block.raw.len());
-            let opening_tag = &block.raw[..=opening_end];
-            normalized.push_str(opening_tag);
-            normalized.push_str("<content>");
-            normalized.push_str(&request_content);
-            normalized.push_str("</content></");
-            normalized.push_str(&block.tag_name);
-            normalized.push('>');
-            cursor = block.end;
-        }
-        normalized.push_str(&content[cursor..]);
-        normalized
-    }
-
-    fn extract_apply_file_request_content(&self, tool_result_body: &str) -> Option<String> {
-        let content_body = extract_xml_tag_body_case_insensitive(tool_result_body, "content")
-            .unwrap_or(tool_result_body);
-        let file_request_content_regex = Regex::new(
-            r#"(?is)<file-request-content\b[^>]*><!\[CDATA\[(.*?)\]\]></file-request-content>"#,
-        )
-        .expect("file request content regex must compile");
-        file_request_content_regex
-            .captures(content_body)
-            .and_then(|captures| {
-                captures
-                    .get(1)
-                    .map(|value| value.as_str().trim().to_string())
-            })
-    }
 }
 
 fn extract_xml_tag_body_case_insensitive<'a>(content: &'a str, tag_name: &str) -> Option<&'a str> {
@@ -793,11 +656,6 @@ fn build_prepare_history_metadata(
         "workspaceFolders".to_string(),
         serde_json::to_string(&request.workspace_folders)
             .expect("workspace folder paths must serialize"),
-    );
-    insert_option(
-        &mut metadata,
-        "customSystemPromptTemplate",
-        request.custom_system_prompt_template.as_ref(),
     );
     insert_option(
         &mut metadata,
@@ -831,10 +689,6 @@ fn build_prepare_history_metadata(
     metadata.insert(
         "chatModelHasDirectImage".to_string(),
         request.chat_model_has_direct_image.to_string(),
-    );
-    metadata.insert(
-        "toolExposureMode".to_string(),
-        format!("{:?}", request.tool_exposure_mode),
     );
     metadata
 }
@@ -871,9 +725,12 @@ fn buildSummaryPreparedHistory(
     chatHistory: Vec<PromptTurn>,
     summaryPrompt: String,
 ) -> Vec<PromptTurn> {
-    let mut prepared = Vec::with_capacity(chatHistory.len() + 2);
-    prepared.push(PromptTurn::new(PromptTurnKind::SYSTEM, systemPrompt));
-    prepared.extend(chatHistory);
+    let mut prepared = chatHistory;
+    if let Some(system) = prepared.iter_mut().find(|turn| turn.kind == PromptTurnKind::SYSTEM) {
+        system.content = systemPrompt;
+    } else if !systemPrompt.is_empty() {
+        prepared.insert(0, PromptTurn::new(PromptTurnKind::SYSTEM, systemPrompt));
+    }
     prepared.push(PromptTurn::new(PromptTurnKind::USER, summaryPrompt));
     prepared
 }
@@ -918,17 +775,6 @@ fn serializeSummaryHookModelParameters(
                 ),
                 ("isCustom".to_string(), json!(parameter.isCustom)),
             ])
-        })
-        .collect()
-}
-
-#[allow(non_snake_case)]
-fn stripSummaryMetaTurns(messages: Vec<PromptTurn>) -> Vec<PromptTurn> {
-    messages
-        .into_iter()
-        .map(|mut turn| {
-            turn.content = ChatMarkupRegex::remove_meta_tags(&turn.content);
-            turn
         })
         .collect()
 }
@@ -1023,6 +869,45 @@ mod summary_tests {
     use super::*;
     use crate::chat::hooks::SummaryHookRegistry::{applySummaryHookMutation, SummaryHookMutation};
 
+    /// Keeps mutation display data separate from the compact provider-facing result.
+    #[test]
+    fn file_mutation_history_preserves_reasoning_and_ordinary_reads() {
+        use crate::chat::llmprovider::StructuredToolCallBridge::StructuredToolCallBridge;
+        use operit_tools::ConversationMarkupManager::{ConversationMarkupManager, ToolResult};
+        use operit_plugin_sdk::js_sdk::results::{FileApplyResultData, FileOperationData, ToolResultData};
+        let data = FileApplyResultData { operation: FileOperationData { operation: "write".into(), path: "/a".into(), successful: true, details: "Updated /a".into() }, diffContent: Some("+private_source".into()), aiDiffInstructions: String::new() };
+        let result = ToolResult { toolName: "write_file".into(), success: true, error: None, result: ToolResultData::FileApplyResultData(data) };
+        let part = ConversationMarkupManager::toolResultPart("call".into(), &result, &result, None);
+        assert!(part.attributes["model_content"].contains("Changes: +1 -0 lines"));
+        let projected = StructuredToolCallBridge::compileHistoryForProvider(&[PromptTurn::from_parts(PromptTurnKind::TOOL_RESULT, vec![part])], true);
+        assert!(!projected[0].parts[0].content.contains("private_source"));
+        assert!(!projected[0].parts[0].attributes.contains_key("display"));
+    }
+
+    /// Keeps both trigger names and the derived ratio stable across plugin metadata edits.
+    #[test]
+    fn automatic_summary_trigger_preserves_the_hook_contract() {
+        for (point, name) in [
+            (SummaryTriggerPoint::BeforeSend, "before_send"),
+            (SummaryTriggerPoint::AfterReply, "after_reply"),
+        ] {
+            let trigger = SummaryTriggerContext {
+                current_tokens: 6094, max_tokens: 2000,
+                token_usage_threshold: 0.25, trigger_point: point,
+            }.metadata();
+            assert_eq!(trigger, json!({
+                "currentTokens": 6094, "maxTokens": 2000,
+                "tokenUsageThreshold": 0.25, "usageRatio": 3.047, "triggerPoint": name,
+            }));
+            let mut context = summary_context();
+            context.metadata.insert("trigger".into(), trigger.clone());
+            let updated = applySummaryHookMutation(context, SummaryHookMutation {
+                metadata: HashMap::from([("plugin".into(), json!(true))]), ..Default::default()
+            });
+            assert_eq!(updated.metadata["trigger"], trigger);
+        }
+    }
+
     /// Creates the same proposed prompt supplied to the summary preparation hooks.
     fn summary_context() -> SummaryHookContext {
         let history = vec![PromptTurn::new(PromptTurnKind::USER, "conversation")];
@@ -1089,31 +974,96 @@ mod summary_tests {
         assert!(validateSummaryContent(" \n\t").is_err());
     }
 
+    /// Keeps previous checkpoints in history while appending either language's summary directive.
     #[test]
     fn summary_prompt_inherits_previous_summary_in_both_languages() {
         for use_english in [false, true] {
             let previous = "Important context from the previous conversation.";
-            let prompt = FunctionalPrompts::buildSummarySystemPrompt(Some(previous), use_english);
-            assert!(prompt.starts_with(FunctionalPrompts::summaryPrompt(use_english)));
-            assert_eq!(prompt.matches(previous).count(), 1);
-            assert_eq!(
-                FunctionalPrompts::buildSummarySystemPrompt(Some(" \n"), use_english),
-                FunctionalPrompts::summaryPrompt(use_english)
+            let history = vec![
+                PromptTurn::new(PromptTurnKind::SYSTEM, "conversation rules"),
+                PromptTurn::new(PromptTurnKind::SUMMARY, previous),
+                PromptTurn::new(PromptTurnKind::USER, "new question"),
+            ];
+            let prepared = buildSummaryPreparedHistory(
+                "conversation rules".into(), history.clone(),
+                FunctionalPrompts::summaryContinuationInstruction(use_english),
             );
+            assert_eq!(&prepared[..history.len()], history.as_slice());
+            assert_eq!(prepared.iter().filter(|turn| turn.content == previous).count(), 1);
+            assert_eq!(prepared.last().unwrap().kind, PromptTurnKind::USER);
+            assert!(prepared.last().unwrap().content.contains(FunctionalPrompts::summaryPrompt(use_english)));
         }
     }
 
+    /// Keeps provider reasoning signatures and structured identities in the cached prefix.
     #[test]
-    fn removes_protocol_meta_without_changing_turn_identity() {
+    fn summary_retains_protocol_meta_and_turn_identity() {
         let mut turn = PromptTurn::new(
             PromptTurnKind::ASSISTANT,
             r#"before<meta provider="openai:reasoning">SECRET</meta>after"#,
         );
         turn.metadata.insert("author".to_string(), json!("participant"));
-        let cleaned = stripSummaryMetaTurns(vec![turn.clone()]);
-        assert_eq!(cleaned[0].content, "before after");
-        assert_eq!(cleaned[0].kind, turn.kind);
-        assert_eq!(cleaned[0].metadata, turn.metadata);
+        let history = vec![
+            PromptTurn::new(PromptTurnKind::SYSTEM, "original rules"),
+            PromptTurn::new(PromptTurnKind::SUMMARY, "previous checkpoint"),
+            PromptTurn::new(PromptTurnKind::USER, "question"),
+            turn,
+            PromptTurn::new(PromptTurnKind::TOOL_CALL, "call"),
+            PromptTurn::new(PromptTurnKind::TOOL_RESULT, "result"),
+        ];
+        let prepared = buildSummaryPreparedHistory(
+            "original rules".into(), history.clone(), FunctionalPrompts::summaryContinuationInstruction(false),
+        );
+        assert_eq!(&prepared[..history.len()], history.as_slice());
+        assert_eq!(prepared.len(), history.len() + 1);
+        assert_eq!(prepared.last().unwrap().kind, PromptTurnKind::USER);
+    }
+
+    /// Exercises real provider serializers rather than comparing only internal message structs.
+    #[test]
+    fn summary_wire_requests_preserve_deepseek_and_responses_prefixes() {
+        use crate::chat::llmprovider::DeepseekProvider::DeepseekProvider;
+        use crate::chat::llmprovider::OpenAIResponsesProvider::OpenAIResponsesProvider;
+        use crate::chat::llmprovider::ProviderMediaTestSupport::{send_request, test_runtime_context};
+        use operit_model::ToolPrompt::ToolPrompt;
+
+        let history = vec![
+            PromptTurn::new(PromptTurnKind::SYSTEM, "original system"),
+            PromptTurn::new(PromptTurnKind::SUMMARY, "original checkpoint"),
+            PromptTurn::new(PromptTurnKind::USER, "original question"),
+            PromptTurn::new(PromptTurnKind::ASSISTANT, "original reply"),
+        ];
+        let mut chat = send_request(history.clone());
+        chat.available_tools = vec![ToolPrompt::new("read_file".into(), "Read a file".into())];
+        let mut summary = send_request(buildSummaryPreparedHistory(
+            "original system".into(), history, FunctionalPrompts::summaryContinuationInstruction(false),
+        ));
+        summary.available_tools = chat.available_tools.clone();
+
+        for endpoint in ["https://fixture.invalid/chat/completions", "https://fixture.invalid/responses"] {
+            let provider = DeepseekProvider::new(
+                endpoint.into(), String::new().into(), "deepseek-flash".into(), "DEEPSEEK".into(),
+                Vec::new(), false, false, false, Vec::new(), true, test_runtime_context(),
+            );
+            let original = provider.create_request_body(&chat).unwrap();
+            let compact = provider.create_request_body(&summary).unwrap();
+            let field = if endpoint.ends_with("responses") { "input" } else { "messages" };
+            let prefix = original[field].as_array().unwrap();
+            assert_eq!(&compact[field].as_array().unwrap()[..prefix.len()], prefix.as_slice());
+            assert_eq!(original["tools"], compact["tools"]);
+        }
+
+        let responses = OpenAIResponsesProvider::new(
+            "https://fixture.invalid/responses".into(), String::new().into(), "test".into(),
+            "OPENAI_RESPONSES".into(), Vec::new(), false, false, false, Vec::new(), true, test_runtime_context(),
+        );
+        let original = responses.create_request_body(&chat).unwrap();
+        let compact = responses.create_request_body(&summary).unwrap();
+        assert_eq!(original["prompt_cache_key"], compact["prompt_cache_key"]);
+        assert!(original["prompt_cache_key"].is_string());
+        let prefix = original["input"].as_array().unwrap();
+        assert_eq!(&compact["input"].as_array().unwrap()[..prefix.len()], prefix.as_slice());
+        assert_eq!(original["tools"], compact["tools"]);
     }
 }
 
@@ -1138,8 +1088,8 @@ mod relative_attachment_tests {
             assert!(visible.contains(r#"id=".operit/attachments/id/report.pdf""#));
             assert!(visible.contains(r#"path=".operit/attachments/id/report.pdf""#));
             assert!(visible.contains(r#"node_id="source""#));
+            assert!(visible.contains(&format!(r#"source_path="source://{}/.operit/attachments/id/report.pdf""#, base.trim_start_matches('/'))));
             assert!(visible.ends_with(">body</attachment>"));
-            assert!(!visible.contains("/operitapp/"));
         }
     }
 
@@ -1151,6 +1101,22 @@ mod relative_attachment_tests {
         let path = unescape_xml_attribute(&attr_value(&visible, "path").unwrap());
         assert_eq!(VfsPath::resolveFileToolPath(Some("/operitapp/workspaces/project"), &path).unwrap(),
             "/operitapp/outputs/family/.operit/attachments/id/file.pdf");
+    }
+
+    /// A source address stays absolute when the execution directory belongs to another conversation.
+    #[test]
+    fn remote_attachment_source_survives_rebasing_and_xml_escaping() {
+        let path = "/operitapp/outputs/phone/.operit/attachments/id/图 & \"quote\".png";
+        let content = r#"<attachment path="/operitapp/outputs/phone/.operit/attachments/id/图 &amp; &quot;quote&quot;.png" node_id="android-source"/>"#;
+        let visible = prepared(content, "/operitapp/outputs/desktop");
+        assert!(visible.ends_with("/>"));
+        let source = unescape_xml_attribute(&attr_value(&visible, "source_path").unwrap());
+        assert_eq!(source, format!("android-source:/{path}"));
+        assert_eq!(prepared(&visible, "/operitapp/outputs/desktop"), visible);
+        let local = unescape_xml_attribute(&attr_value(&visible, "path").unwrap());
+        assert_eq!(VfsPath::resolveFileToolPath(Some("/operitapp/outputs/desktop"), &local).unwrap(), path);
+        let legacy = prepared(r#"<attachment path="/operitapp/outputs/phone/file.png"/>"#, "/operitapp/outputs/desktop");
+        assert!(!legacy.contains("source_path="));
     }
 
     #[test]

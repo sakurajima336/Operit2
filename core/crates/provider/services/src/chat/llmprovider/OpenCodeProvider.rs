@@ -1,5 +1,6 @@
+use super::ApiKeyProvider::KeyGetter;
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use serde_json::Value;
 use std::ops::{Deref, DerefMut};
 
@@ -12,8 +13,9 @@ use crate::chat::llmprovider::OpenAIProvider::OpenAIProvider;
 use crate::chat::llmprovider::OpenAIResponsesProvider::OpenAIResponsesProvider;
 use crate::runtime_support::ProviderRuntimeContext;
 use operit_model::ModelConfigData::{ApiProviderType, ModelBuiltinTool};
+use operit_model::ModelConfigData::ModelListedSpec;
 use operit_model::OpenAIModels::ModelOption;
-use operit_util::stream::RevisableTextStream::RevisableTextStreamLike;
+use operit_model::AiResponseStream::AiResponseStream;
 
 /// Routes OpenCode Zen and Go models to the protocol-specific provider used by the runtime.
 pub struct OpenCodeProvider {
@@ -21,7 +23,8 @@ pub struct OpenCodeProvider {
     base_endpoint: String,
     model_name: String,
     protocol: ApiProviderType,
-    api_key: String,
+    key_getter: KeyGetter,
+
     custom_headers: Vec<(String, String)>,
 }
 
@@ -216,7 +219,7 @@ impl OpenCodeProvider {
     pub fn new(
         base_endpoint: String,
         provider_id: String,
-        api_key: String,
+        key_getter: KeyGetter,
         model_name: String,
         custom_headers: Vec<(String, String)>,
         protocol: ApiProviderType,
@@ -244,7 +247,7 @@ impl OpenCodeProvider {
                 OpenCodeResponsesProvider {
                     inner: OpenAIResponsesProvider::new(
                     endpoint,
-                    api_key.clone(),
+                    key_getter.clone(),
                     model_name.clone(),
                     "OPENCODE".to_string(),
                     headers.clone(),
@@ -260,7 +263,7 @@ impl OpenCodeProvider {
             ApiProviderType::ANTHROPIC_GENERIC => OpenCodeDelegate::Claude(OpenCodeClaudeProvider {
                 inner: ClaudeProvider::new(
                     endpoint,
-                    api_key.clone(),
+                    key_getter.clone(),
                     model_name.clone(),
                     "OPENCODE".to_string(),
                     headers.clone(),
@@ -271,7 +274,7 @@ impl OpenCodeProvider {
                 OpenCodeGeminiProvider {
                     inner: GeminiProvider::new_with_request_options(
                         endpoint,
-                        api_key.clone(),
+                        key_getter.clone(),
                         model_name.clone(),
                         "OPENCODE".to_string(),
                         headers.clone(),
@@ -284,7 +287,7 @@ impl OpenCodeProvider {
             _ => OpenCodeDelegate::Chat(OpenCodeChatProvider {
                 inner: OpenAIProvider::new_with_capabilities_and_reasoning(
                     endpoint,
-                    api_key.clone(),
+                    key_getter.clone(),
                     model_name.clone(),
                     "OPENCODE".to_string(),
                     headers.clone(),
@@ -301,7 +304,7 @@ impl OpenCodeProvider {
             base_endpoint,
             model_name,
             protocol,
-            api_key,
+            key_getter,
             custom_headers: headers,
         })
     }
@@ -309,10 +312,8 @@ impl OpenCodeProvider {
     /// Fetches the OpenCode model catalog using its OpenAI-compatible endpoint.
     async fn get_models_list_internal(&self) -> Result<Vec<ModelOption>, AiServiceError> {
         let mut request = super::ProviderHttp::get(OpenCodeRouting::models_endpoint(&self.base_endpoint))
+            .key_getter(self.key_getter.clone(), super::ProviderHttp::KeyAuthentication::Bearer)
             .header(CONTENT_TYPE, "application/json");
-        if !self.api_key.trim().is_empty() {
-            request = request.header(AUTHORIZATION, format!("Bearer {}", self.api_key.trim()));
-        }
         for (name, value) in &self.custom_headers {
             request = request.header(
                 HeaderName::from_bytes(name.as_bytes())
@@ -345,6 +346,7 @@ impl OpenCodeProvider {
                 Ok(ModelOption {
                     id: id.to_string(),
                     name: id.to_string(),
+                    listed: ModelListedSpec::default(),
                 })
             })
             .collect()
@@ -366,6 +368,16 @@ macro_rules! delegate_provider_method {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for OpenCodeProvider {
+    /// Reads the server usage from the selected wire protocol.
+    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+        match &self.delegate {
+            OpenCodeDelegate::Chat(provider) => provider.reported_token_usage(),
+            OpenCodeDelegate::Responses(provider) => provider.reported_token_usage(),
+            OpenCodeDelegate::Claude(provider) => provider.reported_token_usage(),
+            OpenCodeDelegate::Gemini(provider) => provider.reported_token_usage(),
+        }
+    }
+
     /// Returns the routed provider model identifier.
     fn provider_model(&self) -> String {
         format!("OPENCODE:{}", self.model_name)
@@ -401,6 +413,26 @@ impl AIService for OpenCodeProvider {
         }
     }
 
+    /// Returns cache-write token usage.
+    fn cache_write_input_token_count(&self) -> i64 {
+        match &self.delegate {
+            OpenCodeDelegate::Chat(provider) => provider.cache_write_input_token_count(),
+            OpenCodeDelegate::Responses(provider) => provider.cache_write_input_token_count(),
+            OpenCodeDelegate::Claude(provider) => provider.cache_write_input_token_count(),
+            OpenCodeDelegate::Gemini(provider) => provider.cache_write_input_token_count(),
+        }
+    }
+
+    /// Returns reasoning token usage.
+    fn reasoning_token_count(&self) -> i64 {
+        match &self.delegate {
+            OpenCodeDelegate::Chat(provider) => provider.reasoning_token_count(),
+            OpenCodeDelegate::Responses(provider) => provider.reasoning_token_count(),
+            OpenCodeDelegate::Claude(provider) => provider.reasoning_token_count(),
+            OpenCodeDelegate::Gemini(provider) => provider.reasoning_token_count(),
+        }
+    }
+
     /// Resets delegated token counters.
     fn reset_token_counts(&mut self) {
         delegate_provider_method!(self, reset_token_counts);
@@ -420,7 +452,7 @@ impl AIService for OpenCodeProvider {
     async fn send_message(
         &mut self,
         request: SendMessageRequest,
-    ) -> Result<Box<dyn RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         delegate_provider_method!(self, send_message, request).await
     }
 

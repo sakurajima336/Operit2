@@ -1,6 +1,11 @@
+use operit_model::MessagePartData::{MessageProviderData, MessageSearchResult, ResponseReasoning};
+use super::ProviderResponse::{decode_metadata, provider_data};
+use operit_model::AiResponseStream::{AiResponseStream, AiResponseEvent};
+use super::ApiKeyProvider::KeyGetter;
+use super::ProviderHttp::KeyAuthentication;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use http::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -9,27 +14,25 @@ use super::OpenAIProvider::OpenAIProvider;
 use super::StructuredToolCallBridge::StructuredToolCallBridge;
 use super::ThinkingDialect::ThinkingDialect;
 use crate::chat::llmprovider::AIService::{
-    response_stream_from_chunks, AIService, AiServiceError, SendMessageRequest, TokenCounts,
+    response_stream_from_events, AIService, AiServiceError, ExtendedTokenCounts,
+    SendMessageRequest, TokenCounts, parse_extended_usage_counts,
 };
 use crate::runtime_support::ProviderRuntimeContext;
 use operit_model::ModelConfigData::{BuiltinToolRequestFormat, ModelBuiltinTool};
 use operit_model::PromptTurn::PromptTurn;
 use operit_model::ToolPrompt::ToolPrompt;
-use operit_util::stream::RevisableTextStream::{
-    with_event_channel_and_failure, RevisableTextStream, RevisableTextStreamLike,
-    TerminalFailureState, TextStreamEventCarrier,
-};
-use operit_util::stream::Stream::{FnStream, Stream};
-use operit_util::ChatMarkupRegex::{attr_value, tag_body, tag_ranges};
+use operit_util::stream::RevisableTextStream::TerminalFailureState;
+use operit_util::stream::Stream::FnStream;
 use operit_util::ChatUtils::ChatUtils;
 
-pub(crate) const RESPONSES_REASONING_META_PROVIDER: &str = "openai:responses_reasoning";
-pub(crate) const RESPONSES_OUTPUT_ITEM_META_PROVIDER: &str = "openai:responses_output_item";
+pub(crate) const RESPONSES_REASONING_META_PROVIDER: &str = "responsesReasoning";
+pub(crate) const RESPONSES_OUTPUT_ITEM_META_PROVIDER: &str = "responsesOutputItems";
 
 #[derive(Clone)]
 pub struct OpenAIResponsesProvider {
     pub responsesApiEndpoint: String,
-    pub api_key: String,
+    pub key_getter: KeyGetter,
+
     pub modelName: String,
     pub responsesProviderType: String,
     pub supportsVision: bool,
@@ -39,13 +42,17 @@ pub struct OpenAIResponsesProvider {
     pub builtinTools: Vec<ModelBuiltinTool>,
     pub customHeaders: Vec<(String, String)>,
     runtimeContext: ProviderRuntimeContext,
+    gatewayBinding: Option<String>,
     state: Arc<Mutex<OpenAIResponsesProviderState>>,
 }
 
 #[derive(Default)]
 struct OpenAIResponsesProviderState {
+    reportedUsage: Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot>,
     inputTokenCount: i64,
     cachedInputTokenCount: i64,
+    cacheWriteInputTokenCount: i64,
+    reasoningTokenCount: i64,
     outputTokenCount: i64,
     cancelled: bool,
     activeParent: Option<OpenAIProvider>,
@@ -62,13 +69,7 @@ pub struct UsageCounts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedResponseOutput {
-    pub textChunks: Vec<String>,
-    pub reasoningChunks: Vec<String>,
-    pub reasoningMetadataTags: Vec<String>,
-    pub outputItemMetadataTags: Vec<String>,
-    pub reasoningObserved: bool,
-    pub searchChunks: Vec<String>,
-    pub toolCalls: Value,
+    pub events: Vec<AiResponseEvent>,
     pub usage: Option<UsageCounts>,
 }
 
@@ -85,7 +86,7 @@ impl OpenAIResponsesProvider {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         responsesApiEndpoint: String,
-        api_key: String,
+        key_getter: KeyGetter,
         modelName: String,
         responsesProviderType: String,
         customHeaders: Vec<(String, String)>,
@@ -98,7 +99,7 @@ impl OpenAIResponsesProvider {
     ) -> Self {
         Self {
             responsesApiEndpoint,
-            api_key,
+            key_getter,
             modelName,
             responsesProviderType,
             supportsVision,
@@ -108,8 +109,15 @@ impl OpenAIResponsesProvider {
             enableToolCall,
             customHeaders,
             runtimeContext,
+            gatewayBinding: None,
             state: Arc::new(Mutex::new(OpenAIResponsesProviderState::default())),
         }
+    }
+
+    /// Binds Responses HTTP traffic to the device owning a local gateway.
+    pub fn with_gateway_binding(mut self, binding: String) -> Self {
+        self.gatewayBinding = Some(binding);
+        self
     }
 
     fn apply_usage_counts(&self, usage: &UsageCounts) {
@@ -117,6 +125,17 @@ impl OpenAIResponsesProvider {
             state.inputTokenCount = usage.actualInputTokens;
             state.cachedInputTokenCount = usage.cachedInputTokens;
             state.outputTokenCount = usage.outputTokens;
+        }
+    }
+
+    fn apply_extended_usage_counts(&self, extended: &ExtendedTokenCounts) {
+        if let Ok(mut state) = self.state.lock() {
+            if extended.cache_write_input > 0 {
+                state.cacheWriteInputTokenCount = extended.cache_write_input;
+            }
+            if extended.reasoning > 0 {
+                state.reasoningTokenCount = extended.reasoning;
+            }
         }
     }
 
@@ -133,6 +152,20 @@ impl OpenAIResponsesProvider {
                 input: state.inputTokenCount,
                 cached_input: state.cachedInputTokenCount,
                 output: state.outputTokenCount,
+            },
+        }
+    }
+
+    fn currentExtendedCounts(&self) -> ExtendedTokenCounts {
+        let state = self.state.lock().expect("OpenAIResponsesProvider state mutex poisoned");
+        match state.activeParent.as_ref() {
+            Some(parent) => ExtendedTokenCounts {
+                cache_write_input: parent.cache_write_input_token_count(),
+                reasoning: parent.reasoning_token_count(),
+            },
+            None => ExtendedTokenCounts {
+                cache_write_input: state.cacheWriteInputTokenCount,
+                reasoning: state.reasoningTokenCount,
             },
         }
     }
@@ -161,18 +194,28 @@ impl OpenAIResponsesProvider {
             .lock()
             .expect("OpenAIResponsesProvider state mutex poisoned");
         if state.activeParentGeneration == generation {
+            state.reportedUsage = state.activeParent.as_ref().and_then(AIService::reported_token_usage);
             state.inputTokenCount = usage.actualInputTokens;
             state.cachedInputTokenCount = usage.cachedInputTokens;
             state.outputTokenCount = usage.outputTokens;
+            if let Some((cw, r)) = state.activeParent.as_ref().map(|parent| {
+                (
+                    parent.cache_write_input_token_count(),
+                    parent.reasoning_token_count(),
+                )
+            }) {
+                state.cacheWriteInputTokenCount = cw;
+                state.reasoningTokenCount = r;
+            }
             state.activeParent = None;
         }
     }
 
     /// Creates the transport that owns both request token counting and live response usage.
     fn parentProvider(&self) -> OpenAIProvider {
-        OpenAIProvider::new_with_capabilities(
+        let mut parent = OpenAIProvider::new_with_capabilities(
             self.responsesApiEndpoint.clone(),
-            self.api_key.clone(),
+            self.key_getter.clone(),
             self.modelName.clone(),
             self.responsesProviderType.clone(),
             self.customHeaders.clone(),
@@ -181,7 +224,12 @@ impl OpenAIResponsesProvider {
             self.supportsVideo,
             self.enableToolCall,
         )
-        .with_responses_api(true)
+
+        .with_responses_api(true);
+        if let Some(binding) = &self.gatewayBinding {
+            parent = parent.with_gateway_binding(binding.clone());
+        }
+        parent
     }
 
     /// Encodes a Responses payload with the same provider serializer used for transmission.
@@ -195,15 +243,7 @@ impl OpenAIResponsesProvider {
         request: &SendMessageRequest,
         parent: &OpenAIProvider,
     ) -> Result<Value, AiServiceError> {
-        let request_history = if request.thinking.is_on() {
-            request.chat_history.clone()
-        } else {
-            request
-                .chat_history
-                .iter()
-                .map(|turn| turn.with_content(strip_responses_reasoning_metadata(&turn.content)))
-                .collect()
-        };
+        let request_history = super::ProviderResponse::history_for_thinking(&request.chat_history, request.thinking.is_on());
         let mut requestObject = OpenAIResponsesPayloadAdapter::to_responses_request(
             parent.create_request_body_without_thinking_for_history(request, &request_history)?,
         );
@@ -245,7 +285,7 @@ impl OpenAIResponsesProvider {
             .saveCodexTokens(tokens.clone())
             .map_err(AiServiceError::RequestFailed)?;
         let account_id = crate::chat::llmprovider::CodexOAuth::account_id_from_tokens(&tokens)?;
-        self.api_key = tokens.accessToken;
+        self.key_getter = tokens.accessToken.into();
         self.customHeaders
             .retain(|(name, _)| !name.eq_ignore_ascii_case("ChatGPT-Account-Id"));
         self.customHeaders
@@ -383,14 +423,6 @@ impl OpenAIResponsesProvider {
     fn headers(&self) -> Result<HeaderMap, AiServiceError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if !self.api_key.trim().is_empty() {
-            let value = format!("Bearer {}", self.api_key);
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&value)
-                    .map_err(|error| AiServiceError::RequestFailed(error.to_string()))?,
-            );
-        }
         if self.responsesProviderType == "OPENAI_CODEX" {
             apply_codex_headers(&mut headers, &self.customHeaders)?;
         }
@@ -614,98 +646,53 @@ impl OpenAIResponsesPayloadAdapter {
         converted
     }
 
-    pub fn parse_non_streaming_response(jsonResponse: &Value) -> ParsedResponseOutput {
-        let mut textChunks = Vec::new();
-        let mut reasoningChunks = Vec::new();
-        let mut reasoningMetadataTags = Vec::new();
-        let mut outputItemMetadataTags = Vec::new();
-        let mut searchItems = Vec::new();
-        let mut toolCalls = Vec::new();
-        let mut reasoningObserved = false;
+    /// Decodes buffered Responses output in the provider's original item order.
+    pub fn parse_non_streaming_response(response: &Value) -> Result<ParsedResponseOutput, AiServiceError> {
+        Self::parse_response_events(response, false)
+    }
 
-        if let Some(output) = jsonResponse.get("output").and_then(Value::as_array) {
-            for item in output {
-                let itemType = item.get("type").and_then(Value::as_str).unwrap_or_default();
-                match itemType {
-                    "message" => {
-                        let isCommentaryMessage = item
-                            .get("phase")
-                            .and_then(Value::as_str)
-                            .is_some_and(|phase| phase.trim().eq_ignore_ascii_case("commentary"));
-                        if let Some(contentArray) = item.get("content").and_then(Value::as_array) {
-                            for part in contentArray {
-                                match part.get("type").and_then(Value::as_str).unwrap_or_default() {
-                                    "output_text" | "text" => {
-                                        if let Some(text) = part.get("text").and_then(Value::as_str)
-                                        {
-                                            if !text.is_empty() {
-                                                if isCommentaryMessage {
-                                                    reasoningObserved = true;
-                                                    reasoningChunks.push(text.to_string());
-                                                } else {
-                                                    textChunks.push(text.to_string());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    "reasoning_text" => {
-                                        if let Some(text) = part.get("text").and_then(Value::as_str)
-                                        {
-                                            if !text.is_empty() {
-                                                reasoningObserved = true;
-                                                reasoningChunks.push(text.to_string());
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
+    /// Shares ordered Responses decoding while retaining DeepSeek's reasoning records.
+    pub(crate) fn parse_response_events(response: &Value, deepseek: bool) -> Result<ParsedResponseOutput, AiServiceError> {
+        use super::DeepseekProvider::DeepseekResponsesPayloadAdapter as Deepseek;
+        let mut events = Vec::new();
+        for item in response.get("output").and_then(Value::as_array).into_iter().flatten() {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    let commentary = Deepseek::is_commentary_message(item);
+                    if deepseek && commentary {
+                        events.extend(Deepseek::create_commentary_metadata_tag(item)?);
+                        continue;
+                    }
+                    for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            match part.get("type").and_then(Value::as_str) {
+                                Some("output_text" | "text") if !commentary => events.push(AiResponseEvent::text(text)),
+                                Some("output_text" | "text" | "reasoning_text") => events.push(AiResponseEvent::thinking(text)),
+                                _ => {}
                             }
                         }
                     }
-                    "web_search_call" => {
-                        if let Some(metadataTag) = Self::create_output_item_metadata_tag(item) {
-                            outputItemMetadataTags.push(metadataTag);
-                        }
-                        searchItems.push(item.clone());
-                    }
-                    "reasoning" => {
-                        reasoningObserved = true;
-                        if let Some(metadataTag) = Self::create_reasoning_metadata_tag(item) {
-                            reasoningMetadataTags.push(metadataTag);
-                        }
-                        if let Some(summaryArray) = item.get("summary").and_then(Value::as_array) {
-                            for summaryPart in summaryArray {
-                                if let Some(text) = summaryPart.get("text").and_then(Value::as_str)
-                                {
-                                    if !text.is_empty() {
-                                        reasoningChunks.push(text.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "function_call" => {
-                        if let Some(toolCall) =
-                            Self::convert_function_call_item_to_chat_tool_call(item)
-                        {
-                            toolCalls.push(toolCall);
-                        }
-                    }
-                    _ => {}
                 }
+                Some("reasoning") => {
+                    if deepseek {
+                        events.extend(Deepseek::create_reasoning_metadata_tag(item)?);
+                        events.extend(Deepseek::reasoning_texts(item).into_iter().map(AiResponseEvent::thinking));
+                    } else {
+                        events.extend(Self::create_reasoning_metadata_tag(item)?);
+                        for part in item.get("summary").and_then(Value::as_array).into_iter().flatten() {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) { events.push(AiResponseEvent::thinking(text)); }
+                        }
+                    }
+                }
+                Some("web_search_call") => {
+                    events.extend(Self::create_output_item_metadata_tag(item)?);
+                    events.extend(build_responses_web_search_chunks(std::slice::from_ref(item), response)?);
+                }
+                Some("function_call") => events.extend(super::ProviderResponse::native_tool_calls(std::slice::from_ref(item))?),
+                _ => {}
             }
         }
-
-        ParsedResponseOutput {
-            textChunks,
-            reasoningChunks,
-            reasoningMetadataTags,
-            outputItemMetadataTags,
-            reasoningObserved,
-            searchChunks: build_responses_web_search_chunks(&searchItems, jsonResponse),
-            toolCalls: Value::Array(toolCalls),
-            usage: Self::parse_usage_counts(jsonResponse.get("usage")),
-        }
+        Ok(ParsedResponseOutput { events, usage: Self::parse_usage_counts(response.get("usage")) })
     }
 
     fn convert_tools_to_responses_format(chatTools: &[Value]) -> Vec<Value> {
@@ -787,16 +774,12 @@ impl OpenAIResponsesPayloadAdapter {
                         Self::extract_deepseek_output_items_from_message(messageObject)
                     }
                 };
-                let removeThinkingContent = protocol == ResponsesHistoryProtocol::Deepseek
-                    && (!reasoningItems.is_empty()
-                        || Self::contains_deepseek_commentary_metadata(messageObject));
                 input.extend(reasoningItems);
                 input.extend(outputItems);
 
                 if protocol == ResponsesHistoryProtocol::Deepseek {
                     let convertedContent = Self::convert_message_content_for_responses(
                         messageObject.get("content"),
-                        removeThinkingContent,
                     );
                     if responses_content_is_not_empty(&convertedContent) {
                         input.push(json!({
@@ -843,7 +826,7 @@ impl OpenAIResponsesPayloadAdapter {
             }
 
             let convertedContent =
-                Self::convert_message_content_for_responses(messageObject.get("content"), false);
+                Self::convert_message_content_for_responses(messageObject.get("content"));
             if responses_content_is_not_empty(&convertedContent) {
                 input.push(json!({
                     "type": "message",
@@ -857,15 +840,11 @@ impl OpenAIResponsesPayloadAdapter {
 
     fn convert_message_content_for_responses(
         content: Option<&Value>,
-        removeThinkingContent: bool,
     ) -> Value {
         match content {
             None | Some(Value::Null) => json!(""),
             Some(Value::String(value)) => {
-                json!(sanitize_responses_message_text(
-                    value,
-                    removeThinkingContent
-                ))
+                json!(value)
             }
             Some(Value::Array(parts)) => {
                 let mut convertedParts = Vec::new();
@@ -875,10 +854,7 @@ impl OpenAIResponsesPayloadAdapter {
                         "text" | "output_text" | "input_text" => {
                             if let Some(text) = part.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
-                                    let text = sanitize_responses_message_text(
-                                        text,
-                                        removeThinkingContent,
-                                    );
+                                    let text = text.to_string();
                                     if !text.is_empty() {
                                         convertedParts
                                             .push(json!({"type": "input_text", "text": text}));
@@ -928,10 +904,7 @@ impl OpenAIResponsesPayloadAdapter {
                         _ => {
                             if let Some(text) = part.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
-                                    let text = sanitize_responses_message_text(
-                                        text,
-                                        removeThinkingContent,
-                                    );
+                                    let text = text.to_string();
                                     if !text.is_empty() {
                                         convertedParts
                                             .push(json!({"type": "input_text", "text": text}));
@@ -947,55 +920,30 @@ impl OpenAIResponsesPayloadAdapter {
         }
     }
 
-    /// Encodes one OpenAI encrypted reasoning item for stateless replay.
-    pub fn create_reasoning_metadata_tag(item: &Value) -> Option<String> {
-        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
-            return None;
-        }
-        let reasoningId = item.get("id").and_then(Value::as_str)?.trim();
-        let encryptedContent = item
-            .get("encrypted_content")
-            .and_then(Value::as_str)?
-            .trim();
-        if reasoningId.is_empty() || encryptedContent.is_empty() {
-            return None;
-        }
-        let summary = item
-            .get("summary")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Some(responses_metadata_tag(
-            RESPONSES_REASONING_META_PROVIDER,
-            &json!({
-                "reasoning_id": reasoningId,
-                "encrypted_content": encryptedContent,
-                "summary": summary,
-            }),
-        ))
+    /// Decodes encrypted reasoning once into its concrete continuation record.
+    pub fn create_reasoning_metadata_tag(item: &Value) -> Result<Option<AiResponseEvent>, AiServiceError> {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") { return Ok(None); }
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.trim().is_empty()) else { return Ok(None); };
+        let Some(encrypted) = item.get("encrypted_content").and_then(Value::as_str).filter(|value| !value.trim().is_empty()) else { return Ok(None); };
+        let summary = match item.get("summary") { Some(summary) => decode_metadata(summary)?, None => Vec::new() };
+        Ok(Some(provider_data(MessageProviderData {
+            responsesReasoning: vec![ResponseReasoning { reasoning_id: id.trim().into(), encrypted_content: Some(encrypted.trim().into()), summary, content: Vec::new() }],
+            ..Default::default()
+        })))
     }
 
-    /// Encodes one Responses web-search output item for stateless replay.
-    pub fn create_output_item_metadata_tag(item: &Value) -> Option<String> {
-        if item.get("type").and_then(Value::as_str) != Some("web_search_call") {
-            return None;
-        }
-        let id = item.get("id").and_then(Value::as_str)?.trim();
-        if id.is_empty() {
-            return None;
-        }
-        Some(responses_metadata_tag(
-            RESPONSES_OUTPUT_ITEM_META_PROVIDER,
-            item,
-        ))
+    /// Decodes one complete web-search item into its concrete replay record.
+    pub fn create_output_item_metadata_tag(item: &Value) -> Result<Option<AiResponseEvent>, AiServiceError> {
+        if item.get("type").and_then(Value::as_str) != Some("web_search_call")
+            || !item.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()) { return Ok(None); }
+        Ok(Some(provider_data(MessageProviderData {
+            responsesOutputItems: vec![decode_metadata(item)?], ..Default::default()
+        })))
     }
 
     /// Restores OpenAI encrypted reasoning items from assistant message metadata.
     fn extract_reasoning_items_from_message(message: &Map<String, Value>) -> Vec<Value> {
-        extract_responses_metadata_from_content(
-            message.get("content"),
-            RESPONSES_REASONING_META_PROVIDER,
-        )
+        provider_metadata(message, RESPONSES_REASONING_META_PROVIDER)
         .into_iter()
         .filter_map(|metadata| {
             let reasoningId = metadata.get("reasoning_id")?.as_str()?.trim();
@@ -1019,10 +967,7 @@ impl OpenAIResponsesPayloadAdapter {
 
     /// Restores Responses web-search output items from assistant message metadata.
     fn extract_output_items_from_message(message: &Map<String, Value>) -> Vec<Value> {
-        extract_responses_metadata_from_content(
-            message.get("content"),
-            RESPONSES_OUTPUT_ITEM_META_PROVIDER,
-        )
+        provider_metadata(message, RESPONSES_OUTPUT_ITEM_META_PROVIDER)
         .into_iter()
         .filter(|metadata| {
             metadata.get("type").and_then(Value::as_str) == Some("web_search_call")
@@ -1036,10 +981,7 @@ impl OpenAIResponsesPayloadAdapter {
 
     /// Restores DeepSeek plaintext reasoning items from assistant metadata.
     fn extract_deepseek_reasoning_items_from_message(message: &Map<String, Value>) -> Vec<Value> {
-        extract_responses_metadata_from_content(
-            message.get("content"),
-            RESPONSES_REASONING_META_PROVIDER,
-        )
+        provider_metadata(message, RESPONSES_REASONING_META_PROVIDER)
         .into_iter()
         .filter_map(|metadata| {
             let reasoningId = metadata.get("reasoning_id")?.as_str()?.trim();
@@ -1058,10 +1000,7 @@ impl OpenAIResponsesPayloadAdapter {
 
     /// Restores DeepSeek commentary and web-search output metadata.
     fn extract_deepseek_output_items_from_message(message: &Map<String, Value>) -> Vec<Value> {
-        extract_responses_metadata_from_content(
-            message.get("content"),
-            RESPONSES_OUTPUT_ITEM_META_PROVIDER,
-        )
+        provider_metadata(message, RESPONSES_OUTPUT_ITEM_META_PROVIDER)
         .into_iter()
         .filter_map(
             |metadata| match metadata.get("type").and_then(Value::as_str) {
@@ -1101,10 +1040,7 @@ impl OpenAIResponsesPayloadAdapter {
 
     /// Returns whether DeepSeek continuation metadata contains a commentary message.
     fn contains_deepseek_commentary_metadata(message: &Map<String, Value>) -> bool {
-        extract_responses_metadata_from_content(
-            message.get("content"),
-            RESPONSES_OUTPUT_ITEM_META_PROVIDER,
-        )
+        provider_metadata(message, RESPONSES_OUTPUT_ITEM_META_PROVIDER)
         .into_iter()
         .any(|metadata| {
             metadata.get("type").and_then(Value::as_str) == Some("message")
@@ -1146,7 +1082,7 @@ impl OpenAIResponsesPayloadAdapter {
     fn extract_tool_output_content(content: Option<&Value>) -> Value {
         match content {
             Some(Value::Array(_)) => {
-                let converted = Self::convert_message_content_for_responses(content, false);
+                let converted = Self::convert_message_content_for_responses(content);
                 if responses_content_is_not_empty(&converted) {
                     converted
                 } else {
@@ -1154,7 +1090,7 @@ impl OpenAIResponsesPayloadAdapter {
                 }
             }
             Some(Value::String(value)) => {
-                json!(sanitize_responses_message_text(value, false))
+                json!(value)
             }
             _ => json!(Self::extract_tool_output_text(content)),
         }
@@ -1200,16 +1136,6 @@ fn responses_content_is_not_empty(content: &Value) -> bool {
     }
 }
 
-/// Removes thinking markup before stripping Responses-only protocol metadata.
-fn sanitize_responses_message_text(content: &str, removeThinkingContent: bool) -> String {
-    let visibleContent = if removeThinkingContent {
-        ChatUtils::remove_thinking_content(content)
-    } else {
-        content.to_string()
-    };
-    strip_responses_protocol_markup(&visibleContent)
-}
-
 /// Returns whether one Responses content array contains reasoning text.
 fn contains_reasoning_text(content: &[Value]) -> bool {
     content.iter().any(|part| {
@@ -1242,6 +1168,15 @@ fn commentary_to_reasoning_content(content: &[Value]) -> Vec<Value> {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for OpenAIResponsesProvider {
+    /// Reads the active transport's report and retains it after transport settlement.
+    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+        let state = self.state.lock().expect("OpenAIResponsesProvider state mutex poisoned");
+        match &state.activeParent {
+            Some(parent) => parent.reported_token_usage(),
+            None => state.reportedUsage.clone(),
+        }
+    }
+
     fn input_token_count(&self) -> i64 {
         self.currentTokenCounts().input
     }
@@ -1254,16 +1189,31 @@ impl AIService for OpenAIResponsesProvider {
         self.currentTokenCounts().output
     }
 
+    fn cache_write_input_token_count(&self) -> i64 {
+        self.currentExtendedCounts().cache_write_input
+    }
+
+    fn reasoning_token_count(&self) -> i64 {
+        self.currentExtendedCounts().reasoning
+    }
+
     fn provider_model(&self) -> String {
-        format!("{}:{}", self.responsesProviderType, self.modelName)
+        let provider = match self.gatewayBinding {
+            Some(_) => "LOCAL_GATEWAY",
+            None => &self.responsesProviderType,
+        };
+        format!("{provider}:{}", self.modelName)
     }
 
     fn reset_token_counts(&mut self) {
         if let Ok(mut state) = self.state.lock() {
             state.activeParentGeneration = state.activeParentGeneration.wrapping_add(1);
             state.activeParent = None;
+            state.reportedUsage = None;
             state.inputTokenCount = 0;
             state.cachedInputTokenCount = 0;
+            state.cacheWriteInputTokenCount = 0;
+            state.reasoningTokenCount = 0;
             state.outputTokenCount = 0;
         }
     }
@@ -1291,7 +1241,7 @@ impl AIService for OpenAIResponsesProvider {
         // ProviderNotImplemented implementation.
         let parent = OpenAIProvider::new_with_capabilities(
             self.responsesApiEndpoint.clone(),
-            self.api_key.clone(),
+            self.key_getter.clone(),
             self.modelName.clone(),
             "OPENAI_RESPONSES_PARENT".to_string(),
             self.customHeaders.clone(),
@@ -1300,15 +1250,19 @@ impl AIService for OpenAIResponsesProvider {
             self.supportsVideo,
             self.enableToolCall,
         )
+
         .with_responses_api(true);
         AIService::calculate_input_tokens(&parent, chat_history, available_tools).await
     }
 
     /// Sends an OpenAI Responses request through a failure-aware cold stream.
-    async fn send_message(
+    /// Selects model-authored text tools explicitly when native function calls are disabled.
+    fn uses_text_tool_protocol(&self) -> bool { !self.enableToolCall }
+
+    async fn send_provider_message(
         &mut self,
         request: SendMessageRequest,
-    ) -> Result<Box<dyn RevisableTextStreamLike>, AiServiceError> {
+    ) -> Result<Box<dyn AiResponseStream>, AiServiceError> {
         if let Ok(mut state) = self.state.lock() {
             state.cancelled = false;
         }
@@ -1322,7 +1276,6 @@ impl AIService for OpenAIResponsesProvider {
         let requestBody = self.createRequestBodyWithParent(&request, &parent)?;
         if request.stream {
             let mut parent_stream = parent.send_prepared_request(request, requestBody).await?;
-            let event_channel = parent_stream.event_channel().clone();
             let terminalFailure = TerminalFailureState::new();
             let producerTerminalFailure = terminalFailure.clone();
             let mut provider = self.clone();
@@ -1358,14 +1311,12 @@ impl AIService for OpenAIResponsesProvider {
                     });
                 })
             });
-            return Ok(Box::new(with_event_channel_and_failure(
-                cold_stream,
-                event_channel,
-                terminalFailure,
-            )));
+            return Ok(Box::new(operit_model::AiResponseStream::ColdAiResponseStream::new(cold_stream, terminalFailure)));
         }
 
         let response = super::ProviderHttp::post(&self.responsesApiEndpoint)
+            .gateway_binding(self.gatewayBinding.clone())
+            .key_getter(self.key_getter.clone(), KeyAuthentication::Bearer)
             .headers(self.headers()?)
             .json(&requestBody)
             .send()
@@ -1384,28 +1335,17 @@ impl AIService for OpenAIResponsesProvider {
         let jsonResponse: Value = response
             .json()
             .await?;
-        let parsed = OpenAIResponsesPayloadAdapter::parse_non_streaming_response(&jsonResponse);
+        let parsed = OpenAIResponsesPayloadAdapter::parse_non_streaming_response(&jsonResponse)?;
         if let Some(usage) = parsed.usage {
             self.apply_usage_counts(&usage);
         }
-
-        let mut chunks = Vec::new();
-        for reasoning in parsed.reasoningChunks {
-            chunks.push(format!("<think>{reasoning}</think>"));
-        }
-        chunks.extend(parsed.reasoningMetadataTags);
-        chunks.extend(parsed.outputItemMetadataTags);
-        chunks.extend(parsed.searchChunks);
-        chunks.extend(parsed.textChunks);
-        if let Value::Array(toolCalls) = parsed.toolCalls {
-            for toolCall in toolCalls {
-                chunks.push(StructuredToolCallBridge::convertToolCallPayloadToXml(
-                    &toolCall.to_string(),
-                ));
-            }
+        if let Some(usageValue) = jsonResponse.get("usage") {
+            self.state.lock().expect("OpenAIResponsesProvider state mutex poisoned").reportedUsage =
+                super::ProviderUsageNormalizer::openai(usageValue);
+            self.apply_extended_usage_counts(&parse_extended_usage_counts(usageValue));
         }
 
-        Ok(response_stream_from_chunks(chunks))
+        Ok(response_stream_from_events(parsed.events))
     }
 }
 
@@ -1433,144 +1373,33 @@ pub fn append_web_search_tool(request: &mut Value) {
 }
 
 /// Builds one structured search block from Responses output items and citations.
-pub fn build_responses_web_search_chunks(items: &[Value], response: &Value) -> Vec<String> {
-    if items.is_empty() {
-        return Vec::new();
-    }
+pub fn build_responses_web_search_chunks(items: &[Value], response: &Value) -> Result<Vec<AiResponseEvent>, AiServiceError> {
+    if items.is_empty() { return Ok(Vec::new()); }
     let mut queries = Vec::new();
     let mut sources = Vec::new();
-    let mut status = String::new();
-    let mut action_type = String::new();
     for item in items {
-        if let Some(value) = item.get("status").and_then(Value::as_str) {
-            status = value.to_string();
-        }
         if let Some(action) = item.get("action") {
-            if let Some(value) = action.get("type").and_then(Value::as_str) {
-                action_type = value.to_string();
-            }
             collect_search_queries(action, &mut queries);
             collect_search_sources(action, &mut sources);
         }
     }
     collect_response_citations(response, &mut sources);
-    let mut xml = format!(
-        "<search provider=\"responses\" action=\"{}\" status=\"{}\">",
-        escape_xml_attribute(&action_type),
-        escape_xml_attribute(&status)
+    let mut part = operit_model::MessagePart::MessagePart::status(
+        format!("search-{}", uuid::Uuid::new_v4().simple()), 0,
+        sources.iter().filter_map(|source| {
+            let url = source.get("url")?.as_str()?;
+            let title = source.get("title").and_then(Value::as_str).unwrap_or(url);
+            Some(format!("[{title}]({url})\n"))
+        }).collect(), std::collections::BTreeMap::from([("type".into(), "search".into())]),
     );
-    for query in queries {
-        xml.push_str("<query>");
-        xml.push_str(&escape_xml_text(&query));
-        xml.push_str("</query>");
-    }
-    for source in sources {
-        let title = source.get("title").and_then(Value::as_str).unwrap_or("");
-        let url = source.get("url").and_then(Value::as_str).unwrap_or("");
-        if url.is_empty() {
-            continue;
-        }
-        xml.push_str(&format!(
-            "<source title=\"{}\" url=\"{}\" />",
-            escape_xml_attribute(title),
-            escape_xml_attribute(url)
-        ));
-    }
-    xml.push_str("</search>");
-    vec![xml]
+    part.providerData.search = Some(MessageSearchResult { queries, sources: decode_metadata(&json!(sources))?, items: decode_metadata(&json!(items))? });
+    Ok(vec![AiResponseEvent::Part(part)])
 }
 
-/// Encodes one Responses protocol value into hidden chat metadata.
-pub(crate) fn responses_metadata_tag(provider: &str, item: &Value) -> String {
-    let payload = BASE64_STANDARD.encode(item.to_string().as_bytes());
-    format!("<meta provider=\"{provider}\">{payload}</meta>")
-}
-
-/// Decodes one Responses metadata provider from string or rich message content.
-pub(crate) fn extract_responses_metadata_from_content(
-    content: Option<&Value>,
-    provider: &str,
-) -> Vec<Value> {
-    match content {
-        Some(Value::String(content)) => extract_responses_metadata(content, provider),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .flat_map(|text| extract_responses_metadata(text, provider))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Decodes one Responses metadata provider from assistant protocol text.
-fn extract_responses_metadata(content: &str, provider: &str) -> Vec<Value> {
-    let mut items = Vec::new();
-    for (start, end) in tag_ranges(content, "meta") {
-        let tag = &content[start..end];
-        if !attr_value(tag, "provider").is_some_and(|value| value.eq_ignore_ascii_case(provider)) {
-            continue;
-        }
-        let Some(payload) = tag_body(tag, "meta") else {
-            continue;
-        };
-        let Ok(decoded) = BASE64_STANDARD.decode(payload.trim()) else {
-            continue;
-        };
-        let Ok(item) = serde_json::from_slice::<Value>(&decoded) else {
-            continue;
-        };
-        items.push(item);
-    }
-    items
-}
-
-/// Removes Responses metadata and search presentation blocks from model input text.
-pub(crate) fn strip_responses_protocol_markup(content: &str) -> String {
-    let mut ranges = tag_ranges(content, "search");
-    for (start, end) in tag_ranges(content, "meta") {
-        let tag = &content[start..end];
-        if attr_value(tag, "provider").is_some_and(|provider| {
-            provider.eq_ignore_ascii_case(RESPONSES_REASONING_META_PROVIDER)
-                || provider.eq_ignore_ascii_case(RESPONSES_OUTPUT_ITEM_META_PROVIDER)
-        }) {
-            ranges.push((start, end));
-        }
-    }
-    ranges.sort_by_key(|range| range.0);
-    let mut output = String::new();
-    let mut cursor = 0;
-    for (start, end) in ranges {
-        if start >= cursor {
-            output.push_str(&content[cursor..start]);
-            cursor = end;
-        }
-    }
-    output.push_str(&content[cursor..]);
-    output.trim().to_string()
-}
-
-/// Removes only Responses reasoning metadata while retaining other protocol records.
-pub(crate) fn strip_responses_reasoning_metadata(content: &str) -> String {
-    let mut output = String::new();
-    let mut cursor = 0;
-    let mut removed = false;
-    for (start, end) in tag_ranges(content, "meta") {
-        let tag = &content[start..end];
-        let is_reasoning = attr_value(tag, "provider").is_some_and(|provider| {
-            provider.eq_ignore_ascii_case(RESPONSES_REASONING_META_PROVIDER)
-        });
-        if is_reasoning {
-            output.push_str(&content[cursor..start]);
-            cursor = end;
-            removed = true;
-        }
-    }
-    output.push_str(&content[cursor..]);
-    if removed {
-        output.trim_end().to_string()
-    } else {
-        content.to_string()
-    }
+/// Reads serialized typed continuation records at the final provider request boundary.
+fn provider_metadata(message: &Map<String, Value>, field: &str) -> Vec<Value> {
+    message.get("operit_provider_data").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|data| data.get(field).and_then(Value::as_array)).flatten().cloned().collect()
 }
 
 /// Collects search query strings from a Responses action object.

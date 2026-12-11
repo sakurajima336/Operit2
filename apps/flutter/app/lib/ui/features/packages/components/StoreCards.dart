@@ -3,10 +3,13 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../market/MarketInstallStateStore.dart';
+import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import 'ExtensionAvatar.dart';
+import 'MarketEntryAvatar.dart';
 import 'ExtensionNavigation.dart';
 import 'StoreVisuals.dart';
 
@@ -76,27 +79,32 @@ class _MarketStats extends StatelessWidget {
   }
 }
 
-bool _hasMarketV2Api(core_proxy.MarketEntrySummary entry) =>
-    (entry.type == 'package' || entry.type == 'toolpkg') &&
-    entry.latestVersion?.apiVersion?.trim() == '2.0.0';
+/// Returns the declared v2 contract displayed by the market badge.
+String? _marketV2ApiVersion(core_proxy.MarketEntrySummary entry) {
+  if (!const {'script', 'package', 'toolpkg'}.contains(entry.type)) return null;
+  final version = entry.latestVersion?.apiVersion?.trim();
+  return const {'2.0.0', '2.0.1'}.contains(version) ? version : null;
+}
 
 /// Keeps the API marker on the avatar without clipping its kind badge.
 class _MarketAvatar extends StatelessWidget {
-  const _MarketAvatar({required this.entry, this.kind});
+  const _MarketAvatar({required this.clients, required this.entry, this.kind});
 
+  final GeneratedCoreProxyClients clients;
   final core_proxy.MarketEntrySummary entry;
   final StoreKind? kind;
 
   @override
   Widget build(BuildContext context) {
     const size = 44.0;
-    final avatar = ExtensionAvatar(
-      seed: marketEntryAvatarSeed(entry),
-      label: entry.title,
+    final avatar = MarketEntryAvatar(
+      clients: clients,
+      entry: entry,
       kind: kind,
       size: size,
     );
-    if (!_hasMarketV2Api(entry)) {
+    final apiVersion = _marketV2ApiVersion(entry);
+    if (apiVersion == null) {
       return avatar;
     }
     return Stack(
@@ -110,9 +118,9 @@ class _MarketAvatar extends StatelessWidget {
                 borderRadius: BorderRadius.circular(size * 0.3),
               ),
             ),
-            child: const Align(
+            child: Align(
               alignment: Alignment.topLeft,
-              child: _MarketV2CornerMark(size: 20),
+              child: _MarketV2CornerMark(size: 20, apiVersion: apiVersion),
             ),
           ),
         ),
@@ -123,16 +131,17 @@ class _MarketAvatar extends StatelessWidget {
 
 /// Shared triangular API mark for avatar and promotional banner corners.
 class _MarketV2CornerMark extends StatelessWidget {
-  const _MarketV2CornerMark({required this.size});
+  const _MarketV2CornerMark({required this.size, required this.apiVersion});
 
   final double size;
+  final String apiVersion;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return IgnorePointer(
       child: Semantics(
-        label: 'ToolPkg API 2.0.0',
+        label: 'ToolPkg API $apiVersion',
         excludeSemantics: true,
         child: ClipPath(
           clipper: const _MarketCornerClipper(),
@@ -155,7 +164,7 @@ class _MarketV2CornerMark extends StatelessWidget {
                           color: colors.onPrimary,
                           fontSize: size >= 32 ? 10 : 8,
                           height: 1,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: OperitFontWeight.bold,
                         ),
                       ),
                     ),
@@ -210,7 +219,7 @@ class StoreMarketCard extends StatelessWidget {
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                _MarketAvatar(entry: entry),
+                _MarketAvatar(clients: installState.clients, entry: entry),
                 const Spacer(),
                 StoreBadge(label: kind.label, icon: kind.icon),
               ],
@@ -221,7 +230,7 @@ class StoreMarketCard extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w600,
+                fontWeight: OperitFontWeight.bold,
               ),
             ),
             const SizedBox(height: 2),
@@ -300,7 +309,7 @@ class StoreAppRow extends StatelessWidget {
                     '$rank',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
+                      fontWeight: OperitFontWeight.bold,
                       color: rank <= 3
                           ? theme.colorScheme.primary
                           : theme.colorScheme.onSurfaceVariant,
@@ -321,7 +330,7 @@ class StoreAppRow extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
+                        fontWeight: OperitFontWeight.bold,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -369,7 +378,11 @@ class StoreMarketRow extends StatelessWidget {
     final publisher = marketEntryPublisher(entry);
     return StoreAppRow(
       rank: rank,
-      icon: _MarketAvatar(entry: entry, kind: kind),
+      icon: _MarketAvatar(
+        clients: installState.clients,
+        entry: entry,
+        kind: kind,
+      ),
       title: entry.title,
       subtitle: <String>[
         kind.label,
@@ -435,7 +448,7 @@ class StoreFeaturedBanner extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 200,
                       height: 1,
-                      fontWeight: FontWeight.w800,
+                      fontWeight: OperitFontWeight.bold,
                       color: ink.withValues(alpha: dark ? 0.08 : 0.07),
                     ),
                   ),
@@ -449,7 +462,7 @@ class StoreFeaturedBanner extends StatelessWidget {
                         '${entry.featured ? '精选' : '推荐'} · ${kind.label}',
                         style: theme.textTheme.labelMedium?.copyWith(
                           color: ink.withValues(alpha: 0.72),
-                          fontWeight: FontWeight.w600,
+                          fontWeight: OperitFontWeight.bold,
                         ),
                       ),
                       const SizedBox(height: 6),
@@ -459,7 +472,7 @@ class StoreFeaturedBanner extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.titleLarge?.copyWith(
                           color: ink,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: OperitFontWeight.bold,
                         ),
                       ),
                       const SizedBox(height: 6),
@@ -486,7 +499,7 @@ class StoreFeaturedBanner extends StatelessWidget {
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.labelLarge?.copyWith(
                                     color: ink,
-                                    fontWeight: FontWeight.w600,
+                                    fontWeight: OperitFontWeight.bold,
                                   ),
                                 ),
                                 const SizedBox(height: 2),
@@ -507,11 +520,14 @@ class StoreFeaturedBanner extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (_hasMarketV2Api(entry))
-                  const Positioned(
+                if (_marketV2ApiVersion(entry) case final apiVersion?)
+                  Positioned(
                     top: 0,
                     left: 0,
-                    child: _MarketV2CornerMark(size: 32),
+                    child: _MarketV2CornerMark(
+                      size: 32,
+                      apiVersion: apiVersion,
+                    ),
                   ),
               ],
             ),

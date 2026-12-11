@@ -12,8 +12,12 @@ use operit_model::Workspace::Workspace;
 use operit_store::dao::ChatDao::ChatDao;
 use operit_store::db::AppDatabase::AppDatabase;
 use operit_store::repository::WorkspacePreferenceStore::WorkspacePreferenceStore;
+use operit_tools::tools::AIToolHandler::AIToolHandler;
+use operit_tools::tools::ToolResultDataClasses::{FileExistsData, FileEntry, ToolResultData};
+use operit_tools::ToolExecutionManager::{AITool, ToolParameter};
+use operit_tools::files::RemoteFileGateway::{FILE_SOURCE_NODE, FILE_LOCAL_ONLY, FILE_PREFER_LOCAL};
+use operit_util::FileUtils::FileUtils;
 use operit_vfs::VfsPath;
-use operit_vfs::VisualFileSystem::VisualFileSystem;
 
 const MAX_MENTION_FILE_SUGGESTIONS: usize = 10;
 
@@ -52,34 +56,172 @@ pub struct WorkspaceManagementSummary {
 }
 
 /// Provides chat-bound workspace file operations through the virtual file system.
+#[derive(Clone)]
 pub struct WorkspaceService {
     chatDao: ChatDao,
     workspaceStore: WorkspacePreferenceStore,
-    filesystem: VisualFileSystem,
+    toolHandler: AIToolHandler,
     runtimeStorageHost: Arc<dyn operit_host_api::RuntimeStorageHost>,
+    runtimeSqliteHost: Arc<dyn operit_host_api::RuntimeSqliteHost>,
+    taskSchedulerHost: Option<Arc<dyn operit_host_api::HostRuntimeTaskSchedulerHost>>,
 }
 
 impl WorkspaceService {
+    /// Observes local managed-file materialization without contacting source peers.
+    pub fn materializedFilesRevisionFlow(&self) -> operit_store::PreferencesDataStore::StateFlow<i64> {
+        self.workspaceSyncStore().materializedFilesRevisionFlow()
+    }
+
+    /// Reads an address through the same routing and VFS as all file operations.
+    /// Received files are local; sourceNode is only a fallback for absent content.
+    pub fn readFileBytes(&self, path: String, directory: Option<String>, sourceNode: Option<String>, localOnly: bool, preferLocal: bool)
+        -> impl std::future::Future<Output = Result<operit_link::CoreBuffer, String>> + 'static {
+        let service = self.clone();
+        async move {
+            let path = VfsPath::resolveAddress(directory.as_deref(), &path)?;
+            let parameters = [("path", path.as_str()), (FILE_SOURCE_NODE, sourceNode.as_deref().unwrap_or("")),
+                (FILE_LOCAL_ONLY, if localOnly { "true" } else { "false" }),
+                (FILE_PREFER_LOCAL, if preferLocal { "true" } else { "false" })];
+            let ToolResultData::BinaryFileContentData(bytes) = service.fileTool("read_file_binary", &parameters).await? else {
+                return Err("File service returned invalid binary content".into());
+            };
+            STANDARD.decode(bytes.contentBase64).map(|bytes| operit_link::CoreBuffer(bytes.into())).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Reports whether the current peer still needs to materialize received file content.
+    pub fn fileNeedsDownload(&self, path: String) -> Result<bool, String> {
+        let address = VfsPath::normalizeAddress(&path)?;
+        let path = VfsPath::splitNodePath(&address).map(|(_, path)| path).unwrap_or(&address);
+        match VfsPath::managedStoragePath(path) {
+            Some(path) => self.workspaceSyncStore().downloadPending(&path),
+            None => Ok(false),
+        }
+    }
+
+    /// Address arithmetic belongs to the file interface, including message-relative links.
+    pub fn resolveFileAddress(&self, path: String, directory: Option<String>) -> Result<String, String> {
+        VfsPath::resolveAddress(directory.as_deref(), &path)
+    }
+
+    /// Opens a file through the shared routing chain on a host task.
+    pub fn openFile(&self, path: String, directory: Option<String>, sourceNode: Option<String>, preferLocal: bool)
+        -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        let service = self.clone();
+        let scheduler = self.taskSchedulerHost.clone();
+        async move {
+            let filePath = VfsPath::resolveAddress(directory.as_deref(), &path)?;
+            let scheduler = scheduler.ok_or_else(|| {
+                "HostRuntimeTaskSchedulerHost is not registered for workspace file opening"
+                    .to_string()
+            })?;
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            scheduler
+                .scheduleHostRuntimeBlockingAsyncTask(
+                    "workspace-file-open",
+                    Box::new(move || Box::pin(async move {
+                        let result = service.fileTool("open_file", &[("path", &filePath),
+                            (FILE_SOURCE_NODE, sourceNode.as_deref().unwrap_or("")),
+                            (FILE_PREFER_LOCAL, if preferLocal { "true" } else { "false" })]).await.map(|_| ());
+                        let _ = sender.send(result);
+                    })),
+                )
+                .map_err(|error| error.message)?;
+            receiver
+                .await
+                .map_err(|error| format!("workspace file opener task stopped: {error}"))?
+        }
+    }
+
+    /// Previews this device's first download without reading any remote file body.
+    #[allow(non_snake_case)]
+    pub fn chatDownloadSummary(&self, chatId: String) -> Result<operit_store::WorkspaceFileSyncStore::WorkspaceDownloadSummary, String> {
+        self.workspaceSyncStore().downloadSummary(&self.chatSyncRoots(&chatId)?)
+    }
+
+    /// Opens this chat's local file sync, automatically activating small downloads.
+    /// The returned summary requests confirmation only when activation is still needed.
+    #[allow(non_snake_case)]
+    pub fn prepareChatFileDownload(&self, chatId: String) -> Result<operit_store::WorkspaceFileSyncStore::WorkspaceDownloadSummary, String> {
+        self.workspaceSyncStore().prepareDownload(&self.chatSyncRoots(&chatId)?)
+    }
+
+    /// Consent is local to this device and shared by chats using the same roots.
+    #[allow(non_snake_case)]
+    pub fn enableChatFileSync(&self, chatId: String) -> Result<(), String> {
+        self.workspaceSyncStore().subscribe(&self.chatSyncRoots(&chatId)?)
+    }
+
+    /// Used by Core handoff after metadata exchange, before committing the Binding.
+    #[allow(non_snake_case)]
+    pub(crate) fn prepareChatFileSync(&self, chatId: String) -> Result<usize, String> {
+        let roots = self.chatSyncRoots(&chatId)?;
+        let store = self.workspaceSyncStore();
+        store.subscribe(&roots)?;
+        store.scan()?;
+        store.pendingFileCount(&roots)
+    }
+
+    pub(crate) fn chatFileSyncBoundary(&self, chatId: String) -> Result<serde_json::Value, String> {
+        serde_json::to_value(self.workspaceSyncStore().fileReceipt(&self.chatSyncRoots(&chatId)?)?)
+            .map_err(|e|e.to_string())
+    }
+
+    fn workspaceSyncStore(&self) -> operit_store::WorkspaceFileSyncStore::WorkspaceFileSyncStore {
+        operit_store::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.runtimeStorageHost.clone(),
+            operit_util::RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH)
+    }
+
+    /// Includes every managed mount, fixed outputs and historical attachments;
+    /// external host folders are deliberately absent from byte replication.
+    #[allow(non_snake_case)]
+    fn chatSyncRoots(&self, chatId: &str) -> Result<Vec<String>, String> {
+        let workspace = self.boundWorkspace(chatId)?;
+        let mut roots = std::collections::BTreeSet::new();
+        if let Some(workspace) = workspace {
+            for folder in workspace.folders {
+                if let Some(storage) = VfsPath::managedStoragePath(&folder.path) {
+                    roots.insert(operit_store::WorkspaceFileSyncStore::managedDirectory(&format!("{storage}/file"))?);
+                }
+            }
+        }
+        let manager = operit_store::repository::ChatHistoryManager::ChatHistoryManager::getInstanceWithStorage(
+            self.runtimeStorageHost.clone(), self.runtimeSqliteHost.clone(), RuntimeStorePaths::default(),
+        ).map_err(|e| e.to_string())?;
+        let output = manager.ensureOutputDirectory(chatId).map_err(|e| e.to_string())?;
+        roots.insert(operit_store::ChatOutputStore::ChatOutputStore::storagePath(&output)?);
+        roots.insert(format!("{}/{chatId}", operit_util::RuntimeStorageLayout::LEGACY_CHAT_ATTACHMENTS_DIR_PATH));
+        Ok(roots.into_iter().collect())
+    }
+
     /// Creates a workspace service from the configured application context.
     #[allow(non_snake_case)]
-    pub fn getInstance(context: &HostManager) -> Self {
-        let database = AppDatabase::getDatabase(RuntimeStorePaths::default())
-            .expect("AppDatabase must initialize for WorkspaceService");
+    pub fn new(context: &HostManager, toolHandler: AIToolHandler) -> Self {
         let runtimeStorageHost = context
             .runtimeStorageHost
-            .as_ref()
+            .clone()
             .expect("RuntimeStorageHost must be configured for WorkspaceService");
+        let runtimeSqliteHost = context
+            .runtimeSqliteHost
+            .clone()
+            .expect("RuntimeSqliteHost must be configured for WorkspaceService");
+        let database =
+            AppDatabase::getDatabaseWithStorage(runtimeSqliteHost.clone(), RuntimeStorePaths::default())
+                .expect("AppDatabase must initialize for WorkspaceService");
         Self {
             chatDao: database.chatDao(),
-            workspaceStore: WorkspacePreferenceStore::getInstance(),
-            filesystem: context.vfs().expect("VFS must be configured for WorkspaceService"),
-            runtimeStorageHost: runtimeStorageHost.clone(),
+            workspaceStore: WorkspacePreferenceStore::withStorage(
+                runtimeStorageHost.clone()),
+            toolHandler,
+            runtimeStorageHost,
+            runtimeSqliteHost,
+            taskSchedulerHost: context.hostRuntimeTaskSchedulerHost.clone(),
         }
     }
 
     /// Lists files under a chat-bound workspace relative path.
     #[allow(non_snake_case)]
-    pub fn listWorkspaceFiles(
+    pub async fn listWorkspaceFiles(
         &self,
         chatId: String,
         relativePath: String,
@@ -104,54 +246,56 @@ impl WorkspaceService {
             return Ok(workspaceEntries);
         }
         let directoryPath = self.filePathForChat(&chatId, &relativePath)?;
-        let vfs = self.vfs();
-        let entries = vfs.listFiles(&directoryPath)?;
-        let mut workspaceEntries = Vec::new();
-        for entry in entries {
-            let childRelativePath = joinRelativePath(&relativePath, &entry.name)?;
-            let path = VfsPath::joinVfsPath(&directoryPath, &entry.name)?;
-            workspaceEntries.push(WorkspaceFileEntry {
-                name: entry.name,
-                path,
-                relativePath: childRelativePath,
-                isDirectory: entry.isDirectory,
-                size: entry.size,
-                lastModified: entry.lastModified,
-            });
-        }
-        workspaceEntries.sort_by(|left, right| {
-            left.isDirectory
-                .cmp(&right.isDirectory)
-                .reverse()
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-        });
-        Ok(workspaceEntries)
+        self.listBrowserEntries(&directoryPath, Some(&relativePath)).await
     }
 
-    /// Lists ranked workspace file suggestions for an active @ mention.
+    /// Lists ranked file suggestions from the bound workspace or the chat output directory.
     #[allow(non_snake_case)]
-    pub fn listMentionWorkspaceSuggestions(
+    pub async fn listMentionWorkspaceSuggestions(
         &self,
         chatId: String,
         searchQuery: String,
     ) -> Result<Vec<WorkspaceFileEntry>, String> {
-        let workspace = self.boundWorkspace(&chatId)?
-            .ok_or_else(|| format!("Chat has no bound workspace: {chatId}"))?;
-        let vfs = self.vfs();
+        let roots = match self.boundWorkspace(&chatId)? {
+            Some(workspace) => workspace.folders.into_iter()
+                .map(|folder| (folder.path, folder.name)).collect::<Vec<_>>(),
+            None => vec![(self.filePathForChat(&chatId, "")?, String::new())],
+        };
         let normalizedQuery = searchQuery.trim().to_ascii_lowercase();
         let recursive = !normalizedQuery.is_empty();
         let mut suggestions = Vec::<MentionWorkspaceSuggestion>::new();
-        for folder in &workspace.folders {
-            let gitignoreRules = workspaceGitignoreRules(&vfs, &folder.path)?;
-            collectMentionWorkspaceSuggestions(
-                &vfs,
-                &folder.path,
-                &folder.name,
-                &normalizedQuery,
-                recursive,
-                &gitignoreRules,
-                &mut suggestions,
-            )?;
+        for (root, relativeRoot) in roots {
+            let gitignorePath = joinFilePath(&root, ".gitignore")?;
+            let info = self.fileExists(&gitignorePath).await?;
+            let rules = if info.exists && !info.isDirectory {
+                GitIgnoreFilter::buildRulesFromContent(&self.readText(&gitignorePath).await?)
+            } else {
+                GitIgnoreFilter::defaultRules()
+            };
+            let mut directories = vec![(root, relativeRoot)];
+            while let Some((directory, relative)) = directories.pop() {
+                for entry in self.listFiles(&directory).await? {
+                    let childRelative = joinRelativePath(&relative, &entry.name)?;
+                    if GitIgnoreFilter::shouldIgnore(&childRelative, &entry.name, entry.isDirectory, &rules) {
+                        continue;
+                    }
+                    let childPath = joinFilePath(&directory, &entry.name)?;
+                    if let Some(score) = scoreMentionWorkspaceEntry(
+                        &childRelative, &entry.name, &parentRelativePath(&childRelative), entry.isDirectory, &normalizedQuery,
+                    ).filter(|_| entry.isDirectory || isTextBasedFileName(&entry.name)) {
+                        suggestions.push(MentionWorkspaceSuggestion {
+                            score,
+                            entry: WorkspaceFileEntry {
+                                name: entry.name, path: childPath.clone(), relativePath: childRelative.clone(),
+                                isDirectory: entry.isDirectory, size: entry.size, lastModified: entry.lastModified,
+                            },
+                        });
+                    }
+                    if recursive && entry.isDirectory {
+                        directories.push((childPath, childRelative));
+                    }
+                }
+            }
         }
         suggestions.sort_by(|left, right| {
             left.score.cmp(&right.score).then_with(|| {
@@ -168,33 +312,49 @@ impl WorkspaceService {
             .collect())
     }
 
-    /// Lists directories that can be selected as workspace binding targets.
+    /// Lists the contents of a directory in the workspace binding browser.
     #[allow(non_snake_case)]
-    pub fn listWorkspaceBindingDirectories(
+    pub async fn listWorkspaceBindingDirectories(
         &self,
         path: String,
     ) -> Result<Vec<WorkspaceFileEntry>, String> {
-        let directoryPath = VfsPath::normalizeVfsPath(&path)?;
-        let vfs = self.vfs();
-        let entries = vfs.listFiles(&directoryPath)?;
-        let mut directoryEntries = Vec::new();
+        let directoryPath = match VfsPath::splitNodePath(&path) {
+            Some((node, path)) => VfsPath::nodePath(node, &VfsPath::normalizeVfsPath(path)?),
+            None => VfsPath::nodePath(
+                &operit_store::CoreNodeIdentityStore::CoreNodeIdentityStore::new(self.runtimeStorageHost.clone()).identity()?.nodeId,
+                &match path.trim() {
+                    "/" => "/".into(),
+                    path => VfsPath::storageLocationPath(path)?,
+                },
+            ),
+        };
+        self.listBrowserEntries(&directoryPath, None).await
+    }
+
+    /// Builds browser entries with workspace-relative paths or full binding addresses.
+    async fn listBrowserEntries(&self, directory: &str, workspaceRelative: Option<&str>) -> Result<Vec<WorkspaceFileEntry>, String> {
+        let entries = self.listFiles(directory).await?;
+        let mut browserEntries = Vec::with_capacity(entries.len());
         for entry in entries {
-            if !entry.isDirectory {
-                continue;
-            }
-            let childPath = VfsPath::joinVfsPath(&directoryPath, &entry.name)?;
-            directoryEntries.push(WorkspaceFileEntry {
+            let path = joinFilePath(directory, &entry.name)?;
+            let relativePath = match workspaceRelative {
+                Some(parent) => joinRelativePath(parent, &entry.name)?,
+                None => path.clone(),
+            };
+            browserEntries.push(WorkspaceFileEntry {
                 name: entry.name,
-                path: childPath.clone(),
-                relativePath: childPath,
-                isDirectory: true,
+                path,
+                relativePath,
+                isDirectory: entry.isDirectory,
                 size: entry.size,
                 lastModified: entry.lastModified,
             });
         }
-        directoryEntries
-            .sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
-        Ok(directoryEntries)
+        browserEntries.sort_by(|left, right| {
+            right.isDirectory.cmp(&left.isDirectory)
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+        Ok(browserEntries)
     }
 
     /// Lists every persisted workspace independently from chat history.
@@ -205,7 +365,7 @@ impl WorkspaceService {
 
     /// Deletes, copies or moves an entry within the chat's workspace roots.
     #[allow(non_snake_case)]
-    pub fn mutateWorkspaceFile(
+    pub async fn mutateWorkspaceFile(
         &self,
         chatId: String,
         operation: String,
@@ -219,91 +379,83 @@ impl WorkspaceService {
         let workspace = self.boundWorkspace(&chatId)?;
         validateMutableEntryPath(&relativePath, workspace.is_some(), operation != "copy")?;
         let source = self.filePathForChat(&chatId, &relativePath)?;
-        let vfs = self.vfs();
-        let info = vfs.fileExists(&source)?;
+        let info = self.fileExists(&source).await?;
         if !info.exists {
             return Err("File or folder no longer exists".to_string());
         }
         if operation == "delete" {
-            return self.trackWorkspaceChange(&source, || vfs.deleteFile(&source, info.isDirectory));
+            return self.fileTool("delete_file", &[("path", &source), ("recursive", &info.isDirectory.to_string())]).await.map(|_| ());
         }
         let destinationRelative = VfsPath::normalizeRelativePath(
             destinationPath.as_deref().ok_or("Destination path is required")?,
         )?;
         validateMutableEntryPath(&destinationRelative, workspace.is_some(), true)?;
         let destination = self.filePathForChat(&chatId, &destinationRelative)?;
-        vfs.validateTransfer(&source, &destination, info.isDirectory)?;
-        if vfs.fileExists(&destination)?.exists {
+        if self.fileExists(&destination).await?.exists {
             return Err("A file or folder with this name already exists".to_string());
         }
-        self.trackWorkspaceChanges(&[&source, &destination], || {
-            if operation == "copy" {
-                vfs.copyFile(&source, &destination, info.isDirectory)
-            } else {
-                vfs.moveFile(&source, &destination)
-            }
-        })
+        self.fileTool(&format!("{operation}_file"), &[
+            ("source", &source), ("destination", &destination), ("recursive", &info.isDirectory.to_string()),
+        ]).await.map(|_| ())
     }
 
     /// Reads a text file from a chat-bound workspace.
     #[allow(non_snake_case)]
-    pub fn readWorkspaceTextFile(
+    pub async fn readWorkspaceTextFile(
         &self,
         chatId: String,
         relativePath: String,
     ) -> Result<String, String> {
         let filePath = self.previewFilePathForChat(&chatId, &relativePath)?;
-        self.vfs().readFile(&filePath)
+        self.readText(&filePath).await
     }
 
     /// Reads a binary file from a chat-bound workspace as base64.
     #[allow(non_snake_case)]
-    pub fn readWorkspaceFileBytes(
+    pub async fn readWorkspaceFileBytes(
         &self,
         chatId: String,
         relativePath: String,
     ) -> Result<WorkspaceFileBytes, String> {
         let filePath = self.previewFilePathForChat(&chatId, &relativePath)?;
-        let bytes = self.vfs().readFileBytes(&filePath)?;
+        let ToolResultData::BinaryFileContentData(bytes) = self.fileTool("read_file_binary", &[("path", &filePath)]).await? else {
+            return Err("File tool returned invalid binary content".into());
+        };
         Ok(WorkspaceFileBytes {
-            base64Content: STANDARD.encode(bytes),
+            base64Content: bytes.contentBase64,
         })
     }
 
     /// Writes a text file into a chat-bound workspace.
     #[allow(non_snake_case)]
-    pub fn writeWorkspaceTextFile(
+    pub async fn writeWorkspaceTextFile(
         &self,
         chatId: String,
         relativePath: String,
         content: String,
     ) -> Result<(), String> {
-        let filePath = self.previewFilePathForChat(&chatId, &relativePath)?;
-        self.trackWorkspaceChange(&filePath, || self.vfs()
-            .writeFile(&filePath, &content, false))
+        self.writeWorkspaceFileBytes(chatId, relativePath, STANDARD.encode(content.as_bytes())).await
     }
 
     /// Writes base64-decoded bytes into a chat-bound workspace file.
     #[allow(non_snake_case)]
-    pub fn writeWorkspaceFileBytes(
+    pub async fn writeWorkspaceFileBytes(
         &self,
         chatId: String,
         relativePath: String,
         base64Content: String,
     ) -> Result<(), String> {
         let filePath = self.previewFilePathForChat(&chatId, &relativePath)?;
-        let bytes = STANDARD
-            .decode(base64Content.as_bytes())
-            .map_err(|error| error.to_string())?;
-        self.trackWorkspaceChange(&filePath, || self.vfs()
-            .writeFileBytes(&filePath, &bytes))
+        self.fileTool("write_file_binary", &[("path", &filePath), ("base64Content", &base64Content)]).await.map(|_| ())
     }
 
-    /// Opens a chat-bound workspace file through the host file opener.
+    /// Resolves chat context before using the common file opener.
     #[allow(non_snake_case)]
-    pub fn openWorkspaceFile(&self, chatId: String, relativePath: String) -> Result<(), String> {
-        let filePath = self.previewFilePathForChat(&chatId, &relativePath)?;
-        self.vfs().openFile(&filePath)
+    pub fn openWorkspaceFile(&self, chatId: String, relativePath: String)
+        -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        let path = self.previewFilePathForChat(&chatId, &relativePath);
+        let service = self.clone();
+        async move { service.openFile(path?, None, None, false).await }
     }
 
     /// Builds the workspace-management summary for chat bindings and stored workspace folders.
@@ -330,16 +482,14 @@ impl WorkspaceService {
                 continue;
             };
             for folder in &workspace.folders {
-                let Some(relativePath) =
-                    VfsPath::relativePath(VfsPath::workspaceCollectionPath(), &folder.path)?
-                else {
-                    continue;
-                };
-                let components = relativePath.split('/').collect::<Vec<_>>();
-                if components.len() != 1 || components[0].is_empty() {
-                    continue;
+                // Compare folder paths within the shared workspace namespace.
+                let path = VfsPath::splitNodePath(&folder.path)
+                    .map_or(folder.path.as_str(), |(_, path)| path);
+                if let Some(name) = VfsPath::relativePath(&workspaceRootText, path)?
+                    .filter(|name| !name.is_empty() && !name.contains('/'))
+                {
+                    boundWorkspaceNames.insert(name);
                 }
-                boundWorkspaceNames.insert(components[0].to_string());
             }
         }
 
@@ -389,9 +539,10 @@ impl WorkspaceService {
                     "workspace is not an unbound runtime workspace: {workspaceName}"
                 ));
             }
-            storage
-                .delete(&format!("{WORKSPACE_DIR_PATH}/{workspaceName}"), true)
-                .map_err(|error| error.to_string())?;
+            let path = format!("{WORKSPACE_DIR_PATH}/{workspaceName}");
+            self.workspaceSyncStore().trackPaths(&[path.as_str()], || {
+                storage.delete(&path, true).map_err(|error| error.to_string())
+            })?;
             deletedCount += 1;
         }
         Ok(deletedCount)
@@ -414,8 +565,8 @@ impl WorkspaceService {
     /// Accepts resolved Markdown file addresses without changing tree mutation paths.
     #[allow(non_snake_case)]
     fn previewFilePathForChat(&self, chatId: &str, path: &str) -> Result<String, String> {
-        if path.trim().starts_with('/') {
-            return VfsPath::normalizeVfsPath(path);
+        if VfsPath::splitNodePath(path).is_some() || path.trim().starts_with('/') {
+            return VfsPath::normalizeAddress(path);
         }
         self.filePathForChat(chatId, path)
     }
@@ -426,42 +577,83 @@ impl WorkspaceService {
         if let Some(workspace) = self.boundWorkspace(chatId)? {
             return resolveWorkspaceRelativePath(&workspace, relativePath);
         }
-        let manager = operit_store::repository::ChatHistoryManager::ChatHistoryManager::default()
+        let manager =
+            operit_store::repository::ChatHistoryManager::ChatHistoryManager::getInstanceWithStorage(
+                self.runtimeStorageHost.clone(),
+                self.runtimeSqliteHost.clone(),
+                RuntimeStorePaths::default(),
+            )
             .map_err(|error| error.to_string())?;
         let directory = manager.fileDirectoryForChat(chatId).map_err(|error| error.to_string())?;
         VfsPath::joinVfsPath(&directory, relativePath)
     }
 
-    fn trackWorkspaceChange<T>(&self, path: &str, change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        self.trackWorkspaceChanges(&[path], change)
+    /// Executes through the existing file tools, including node routing and synchronization.
+    async fn fileTool(&self, name: &str, parameters: &[(&str, &str)]) -> Result<ToolResultData, String> {
+        let result = Box::pin(self.toolHandler.clone().executeTool(AITool {
+            name: name.to_owned(),
+            parameters: parameters.iter().map(|(name, value)| ToolParameter {
+                name: (*name).to_owned(), value: (*value).to_owned(),
+            }).collect(),
+        })).await;
+        match (result.success, result.error) {
+            (true, _) => Ok(result.result),
+            (false, Some(error)) => Err(error),
+            (false, None) => Err("File tool failed without reporting an error".into()),
+        }
     }
 
-    fn trackWorkspaceChanges<T>(&self, paths: &[&str], change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let mut tracked = Vec::new();
-        for path in paths {
-            let relative = VfsPath::relativePath(VfsPath::workspaceCollectionPath(), path)?;
-            if let Some(relative) = relative.filter(|relative| !relative.is_empty()) {
-                tracked.push(format!("workspaces/{relative}"));
-            } else if let Some(relative) = path.strip_prefix("/operitapp/outputs/")
-                .or_else(|| path.strip_prefix("/app/outputs/")) {
-                tracked.push(format!("{}/{relative}", operit_util::RuntimeStorageLayout::RUNTIME_CHAT_OUTPUTS_DIR_PATH));
-            }
+    /// Reads directory entries from the VFS on the addressed node.
+    async fn listFiles(&self, path: &str) -> Result<Vec<FileEntry>, String> {
+        match self.fileTool("list_files", &[("path", path)]).await? {
+            ToolResultData::DirectoryListingData(listing) => Ok(listing.entries),
+            _ => Err("File tool returned invalid directory entries".into()),
         }
-        if tracked.is_empty() {
-            change()
+    }
+
+    /// Reads existence metadata without interpreting a foreign mount locally.
+    async fn fileExists(&self, path: &str) -> Result<FileExistsData, String> {
+        match self.fileTool("file_exists", &[("path", path)]).await? {
+            ToolResultData::FileExistsData(info) => Ok(info),
+            _ => Err("File tool returned invalid existence metadata".into()),
+        }
+    }
+
+    /// Reads UTF-8 content through the same binary transport used by file previews.
+    async fn readText(&self, path: &str) -> Result<String, String> {
+        let ToolResultData::BinaryFileContentData(bytes) = self.fileTool("read_file_binary", &[("path", path)]).await? else {
+            return Err("File tool returned invalid binary content".into());
+        };
+        String::from_utf8(STANDARD.decode(bytes.contentBase64).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Builds a mention on the mounted folder's addressed node using the preview file service.
+    pub(crate) async fn workspaceMentionContent(&self, chatId: &str, relativePath: &str) -> Result<(String, String), String> {
+        let path = self.filePathForChat(chatId, relativePath)?;
+        let info = self.fileExists(&path).await?;
+        if !info.exists { return Err("工作区路径不存在".into()); }
+        if info.isDirectory {
+            let entries = self.listWorkspaceFiles(chatId.to_owned(), relativePath.to_owned()).await?;
+            let text = if entries.is_empty() { "(empty)\n".to_owned() } else {
+                entries.into_iter().map(|entry| format!("{} {}", if entry.isDirectory { "[DIR]" } else { "[FILE]" }, entry.name))
+                    .collect::<Vec<_>>().join("\n")
+            };
+            Ok(("application/vnd.workspace-directory+plain".into(), format!(
+                "Selected workspace directory: {relativePath}\nThis directory was referenced via @ mention.\n\nDirectory entries:\n{text}"
+            )))
         } else {
-            operit_store::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(
-                self.runtimeStorageHost.clone(), operit_util::RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH,
-            ).trackPaths(&tracked, change)
+            let text = self.readText(&path).await?;
+            Ok(("text/plain".into(), format!(
+                "Selected workspace file: {relativePath}\nThis file was referenced via @ mention.\n\nFile content:\n{text}"
+            )))
         }
     }
+}
 
-    /// Creates a VFS instance scoped to the configured workspace roots.
-    #[allow(non_snake_case)]
-    fn vfs(&self) -> VisualFileSystem {
-        self.filesystem.clone()
-    }
-
+/// Joins inside a mounted folder without losing its addressed node.
+pub(crate) fn joinFilePath(path: &str, relative: &str) -> Result<String, String> {
+    VfsPath::resolveAddress(Some(path), relative)
 }
 
 /// Resolves a workspace-relative path against one of the mounted folders.
@@ -480,7 +672,7 @@ fn resolveWorkspaceRelativePath(
     let folder = workspace
         .folderByName(folderName)
         .ok_or_else(|| format!("workspace folder not found: {folderName}"))?;
-    VfsPath::joinVfsPath(&folder.path, rest)
+    joinFilePath(&folder.path, rest)
 }
 
 /// Joins two workspace-relative path segments.
@@ -498,68 +690,6 @@ fn joinRelativePath(parent: &str, child: &str) -> Result<String, String> {
 struct MentionWorkspaceSuggestion {
     entry: WorkspaceFileEntry,
     score: i32,
-}
-
-/// Collects workspace mention candidates from one directory.
-#[allow(non_snake_case)]
-fn collectMentionWorkspaceSuggestions(
-    vfs: &VisualFileSystem,
-    directoryVfsPath: &str,
-    relativePath: &str,
-    normalizedQuery: &str,
-    recursive: bool,
-    gitignoreRules: &[String],
-    suggestions: &mut Vec<MentionWorkspaceSuggestion>,
-) -> Result<(), String> {
-    for entry in vfs.listFiles(directoryVfsPath)? {
-        let childRelativePath = joinRelativePath(relativePath, &entry.name)?;
-        if GitIgnoreFilter::shouldIgnore(
-            &childRelativePath,
-            &entry.name,
-            entry.isDirectory,
-            gitignoreRules,
-        ) {
-            continue;
-        }
-
-        let childPath = VfsPath::joinVfsPath(directoryVfsPath, &entry.name)?;
-        let parentPath = parentRelativePath(&childRelativePath);
-        let score = scoreMentionWorkspaceEntry(
-            &childRelativePath,
-            &entry.name,
-            &parentPath,
-            entry.isDirectory,
-            normalizedQuery,
-        );
-        if let Some(score) = score {
-            if entry.isDirectory || isTextBasedFileName(&entry.name) {
-                suggestions.push(MentionWorkspaceSuggestion {
-                    entry: WorkspaceFileEntry {
-                        name: entry.name.clone(),
-                        path: childPath.clone(),
-                        relativePath: childRelativePath.clone(),
-                        isDirectory: entry.isDirectory,
-                        size: entry.size,
-                        lastModified: entry.lastModified.clone(),
-                    },
-                    score,
-                });
-            }
-        }
-
-        if recursive && entry.isDirectory {
-            collectMentionWorkspaceSuggestions(
-                vfs,
-                &childPath,
-                &childRelativePath,
-                normalizedQuery,
-                recursive,
-                gitignoreRules,
-                suggestions,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Scores one workspace entry against the active mention query.
@@ -615,21 +745,6 @@ fn parentRelativePath(relativePath: &str) -> String {
         .rsplit_once('/')
         .map(|(parent, _)| parent.to_string())
         .unwrap_or_default()
-}
-
-/// Loads workspace gitignore rules used by mention suggestions.
-#[allow(non_snake_case)]
-fn workspaceGitignoreRules(
-    vfs: &VisualFileSystem,
-    workspaceRoot: &str,
-) -> Result<Vec<String>, String> {
-    let gitignorePath = VfsPath::joinVfsPath(workspaceRoot, ".gitignore")?;
-    let gitignoreInfo = vfs.fileExists(&gitignorePath)?;
-    if gitignoreInfo.exists && !gitignoreInfo.isDirectory {
-        let content = vfs.readFile(&gitignorePath)?;
-        return Ok(GitIgnoreFilter::buildRulesFromContent(&content));
-    }
-    Ok(GitIgnoreFilter::defaultRules())
 }
 
 /// Reports whether a file name is suitable for text mention attachments.

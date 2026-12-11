@@ -1,6 +1,7 @@
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
+import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 import '../../../theme/OperitThemeAssets.dart';
 
 import 'ThemeAppearancePreview.dart';
@@ -83,7 +84,12 @@ class _ThemeConfigurationControlState extends State<ThemeConfigurationControl> {
           );
         }
         final state = snapshot.data;
-        if (state == null) return const LinearProgressIndicator();
+        if (state == null) {
+          return const Align(
+            alignment: Alignment.topCenter,
+            child: LinearProgressIndicator(),
+          );
+        }
         final theme = Theme.of(context);
         final activeConfig = state.configs
             .where((config) => config.id == state.activeThemeConfigId)
@@ -520,7 +526,7 @@ class _ThemeCard extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
+                              fontWeight: OperitFontWeight.bold,
                             ),
                           ),
                           const SizedBox(height: 5),

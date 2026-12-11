@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:operit2/core/web_visit/WebVisitModels.dart';
 import '../../../../common/contributions/PluginWorkspacePresentation.dart';
 import 'file_preview/WorkspaceTextDocument.dart';
+import 'WorkspaceArtifactOwner.dart';
 
 enum WorkspaceTabKind {
   home,
@@ -11,6 +12,7 @@ enum WorkspaceTabKind {
   files,
   terminal,
   browser,
+  deviceSurface,
   webVisit,
   filePreview,
   plugin,
@@ -50,11 +52,13 @@ class WorkspaceTab {
     this.terminalType,
     this.terminalWorkingDir,
     this.browserSessionId,
+    this.deviceWindowId,
     this.pluginEntryId,
     this.pluginPackageName,
     this.pluginUiModuleId,
     this.pluginPresentation,
     this.identityToken = '',
+    this.owner,
   });
 
   final WorkspaceTabKind kind;
@@ -74,11 +78,30 @@ class WorkspaceTab {
   final String? terminalType;
   final String? terminalWorkingDir;
   final String? browserSessionId;
+  final String? deviceWindowId;
   final String? pluginEntryId;
   final String? pluginPackageName;
   final String? pluginUiModuleId;
   final PluginWorkspacePresentation? pluginPresentation;
   final String identityToken;
+  final WorkspaceArtifactOwner? owner;
+
+  WorkspaceTab withFileOpener(
+    PluginWorkspacePresentation? opener,
+    WorkspaceTextDocument? document,
+  ) => WorkspaceTab(
+    kind: kind,
+    title: title,
+    icon: icon,
+    closable: closable,
+    filePath: filePath,
+    absolutePath: absolutePath,
+    previewKind: previewKind,
+    textDocument: document,
+    pluginPresentation: opener,
+    identityToken: identityToken,
+    owner: owner,
+  );
 
   /// Preserves an open file's draft and zoom when its path changes.
   WorkspaceTab withFileLocation(String path, String? absolute) {
@@ -98,6 +121,7 @@ class WorkspaceTab {
       textDocument: textDocument,
       previewKind: preview,
       identityToken: identityToken,
+      owner: owner,
     );
   }
 }

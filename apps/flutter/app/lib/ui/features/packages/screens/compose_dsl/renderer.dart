@@ -38,6 +38,7 @@ Widget buildComposeProgramLayoutForTest({
   required core_proxy.ToolPkgComposeDslTransaction update,
   required ComposeDslWebViewHostContext hostContext,
   required void Function(VoidCallback dispose) registerDispose,
+  ComposeDslWebViewActionDispatcher? onAction,
   void Function(void Function(core_proxy.ToolPkgComposeDslTransaction) apply)?
   registerApply,
 }) {
@@ -45,8 +46,10 @@ Widget buildComposeProgramLayoutForTest({
   store.apply(update);
   registerDispose(store.dispose);
   registerApply?.call(store.apply);
+
   /// Resolves host callback slots at execution time, including events queued before a reorder.
-  Future<Object?> dispatch(String id, [Object? payload]) => hostContext.dispatchAction(id, payload);
+  Future<Object?> dispatch(String id, [Object? payload]) =>
+      hostContext.dispatchAction(id, payload);
   final resolvedHost = ComposeDslWebViewHostContext(
     clients: hostContext.clients,
     packageName: hostContext.packageName,
@@ -59,7 +62,7 @@ Widget buildComposeProgramLayoutForTest({
   );
   return _ComposeProgramExecutor(
     node: store.root,
-    onAction: dispatch,
+    onAction: onAction ?? dispatch,
     onTextInput: (id, text) async => null,
     webViewHostContext: resolvedHost,
     splitMarkdownContent: (_) async => [],
@@ -99,7 +102,8 @@ class _ComposeProgramExecutor extends StatefulWidget {
 
   /// Creates the state that subscribes to nodes observed by this renderer.
   @override
-  State<_ComposeProgramExecutor> createState() => _ComposeProgramExecutorState();
+  State<_ComposeProgramExecutor> createState() =>
+      _ComposeProgramExecutorState();
 }
 
 class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
@@ -121,6 +125,20 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
     return widget.onAction(target, payload);
   }
 
+  /// Resolves browser callbacks through the dispatcher that defers result delivery.
+  Future<Object?> _dispatchWebViewEvent(String id, [Object? payload]) {
+    if (!id.startsWith('@program:')) {
+      return widget.webViewHostContext.dispatchAction(id, payload);
+    }
+    if (!mounted || node.isDisposed) return Future<Object?>.value();
+    props;
+    final target = _eventTargets[id];
+    if (target == null) throw StateError('Unknown Compose event slot: $id');
+    // RPC results are delivered after the browser receives its response. The
+    // native-control dispatcher also notifies immediately and would attach twice.
+    return widget.webViewHostContext.dispatchAction(target, payload);
+  }
+
   /// Binds callback addresses to this Flutter occurrence while sharing all callback-free values.
   Object? _bindEvents(Object? value, String path) {
     if (value is Map && value.containsKey('__actionId')) {
@@ -131,8 +149,14 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
     if (value is Map<String, Object?>) {
       Map<String, Object?>? changed;
       for (final entry in value.entries) {
-        final next = _bindEvents(entry.value, '$path/${entry.key.length}:${entry.key}');
-        if (!identical(next, entry.value)) { changed ??= Map.of(value); changed[entry.key] = next; }
+        final next = _bindEvents(
+          entry.value,
+          '$path/${entry.key.length}:${entry.key}',
+        );
+        if (!identical(next, entry.value)) {
+          changed ??= Map.of(value);
+          changed[entry.key] = next;
+        }
       }
       return changed ?? value;
     }
@@ -140,7 +164,10 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
       List<Object?>? changed;
       for (var i = 0; i < value.length; i++) {
         final next = _bindEvents(value[i], '$path/$i');
-        if (!identical(next, value[i])) { changed ??= List<Object?>.of(value); changed[i] = next; }
+        if (!identical(next, value[i])) {
+          changed ??= List<Object?>.of(value);
+          changed[i] = next;
+        }
       }
       return changed ?? value;
     }
@@ -150,9 +177,14 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
   /// Reads resolved instruction properties and preserves occurrence-local event addresses.
   Map<String, Object?> get props {
     final source = node.props;
-    if (!identical(source, _sourceProps)) { _eventTargets.clear(); _boundProps = _bindEvents(source, '') as Map<String, Object?>; _sourceProps = source; }
+    if (!identical(source, _sourceProps)) {
+      _eventTargets.clear();
+      _boundProps = _bindEvents(source, '') as Map<String, Object?>;
+      _sourceProps = source;
+    }
     return _boundProps!;
   }
+
   bool _onLoadScheduled = false;
 
   /// Reads the current node handle owned by this widget.
@@ -167,7 +199,8 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
       (id, text) {
         props;
         final target = id.startsWith('@program:') ? _eventTargets[id] : id;
-        if (!mounted || node.isDisposed || target == null) throw StateError('Compose text event mount has been disposed');
+        if (!mounted || node.isDisposed || target == null)
+          throw StateError('Compose text event mount has been disposed');
         return widget.onTextInput(target, text);
       };
 
@@ -230,24 +263,30 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
   Widget build(BuildContext context) {
     _clearDependencies();
     return _trackBuild(() {
-      final content = _withModifier(
-        context,
-        _executeInstruction(context),
-        props,
-        onAction,
-        nodeType: node.type,
-        modifierScope: modifierScope,
-      );
+      final instruction = _executeInstruction(context);
+      final content = _isControlledDropdown(node.type, props)
+          ? instruction
+          : _withModifier(
+              context,
+              instruction,
+              props,
+              onAction,
+              nodeType: node.type,
+              modifierScope: modifierScope,
+            );
       _dispatchOnLoad();
       return operitDesignBridgeEnabled
-          ? OperitDesignSource(source: {
-              'kind': 'plugin-compose',
-              'package': webViewHostContext.packageName,
-              'route': webViewHostContext.routeInstanceId,
-              'composeNode': node.type,
-              'composeId': node.id,
-              'composeMount': nodePath,
-            }, child: content)
+          ? OperitDesignSource(
+              source: {
+                'kind': 'plugin-compose',
+                'package': webViewHostContext.packageName,
+                'route': webViewHostContext.routeInstanceId,
+                'composeNode': node.type,
+                'composeId': node.id,
+                'composeMount': nodePath,
+              },
+              child: content,
+            )
           : content;
     });
   }
@@ -282,6 +321,31 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
   Widget _executeInstruction(BuildContext context) {
     final type = node.type;
     switch (type) {
+      case 'MediaStage':
+        final window = FloatingWindowScope.maybeOf(context);
+        if (window == null) {
+          throw StateError('MediaStage requires a floating window');
+        }
+        return MediaStage(
+          camera: props['camera'] == true ? window.camera : null,
+          appearance: window.appearance,
+          imageUri: props['imageUri'] as String?,
+          imageTitle: props['imageTitle'] as String?,
+          participants: [
+            for (final member in (props['participants'] as List? ?? const []))
+              MediaStageParticipant(
+                id: (member as Map)['id'] as String,
+                title: member['title'] as String,
+                imageUri: member['imageUri'] as String?,
+              ),
+          ],
+          activeParticipantId: props['activeParticipantId'] as String?,
+          cameraReadyText: props['cameraReadyText'] as String?,
+          fullscreen: window.fullscreen,
+          windowControls: window.toolbar,
+          resizeHandle: window.resizeHandle,
+          controls: _decoratorChild(),
+        );
       case 'GradientRule':
         return DecoratedBox(
           decoration: BoxDecoration(
@@ -296,6 +360,29 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         );
       case 'ActivityDots':
         return _ComposeActivityDots(props: props);
+      case 'GlowBorder':
+        final colors = (props['colors'] as List? ?? const [])
+            .map((value) => _color(context, value))
+            .whereType<Color>()
+            .toList();
+        return ComposeGlowBorder(
+          colors: colors.length < 2
+              ? [
+                  Theme.of(context).colorScheme.primary,
+                  Theme.of(context).colorScheme.tertiary,
+                ]
+              : colors,
+          cornerRadius: (_number(props['cornerRadius']) ?? 0).clamp(0, 200),
+          strokeWidth: (_number(props['strokeWidth']) ?? 3).clamp(0.5, 12),
+          glowWidth: (_number(props['glowWidth']) ?? 56).clamp(1, 80),
+          duration: Duration(
+            milliseconds: (_int(props['durationMillis']) ?? 6000).clamp(
+              1000,
+              60000,
+            ),
+          ),
+          running: _boolOrDefault(props['running'], true),
+        );
       case 'Draggable':
         return _ComposeDraggable(
           props: props,
@@ -314,8 +401,10 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         final startId = _actionId(props['onStartAction']);
         final endId = _actionId(props['onEndAction']);
         return SwipeActions(
-          actionThreshold: (_number(props['actionThreshold']) ?? 0.5)
-              .clamp(0.05, 1),
+          actionThreshold: (_number(props['actionThreshold']) ?? 0.5).clamp(
+            0.05,
+            1,
+          ),
           enabled: _enabled(),
           onStartAction: startId == null
               ? null
@@ -387,7 +476,7 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
                         maxLines: 1,
                         style: TextStyle(
                           fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
+                          fontWeight: OperitFontWeight.medium,
                           letterSpacing: -0.1,
                           color: items[index]['danger'] == true
                               ? scheme.error.withValues(alpha: 0.9)
@@ -420,10 +509,7 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
           nodes: _slotNodes('content', useChildren: true),
           crossAxisAlignment: _crossAxis(props['horizontalAlignment']),
           mainAxisAlignment: _mainAxis(props['verticalArrangement']),
-          spacing: _flexSpacing(
-            props['verticalArrangement'],
-            props['spacing'],
-          ),
+          spacing: _flexSpacing(props['verticalArrangement'], props['spacing']),
           children: _slotChildren(
             'content',
             useChildren: true,
@@ -437,18 +523,19 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         return _dialog(context, type == 'AlertDialog');
       case 'Row':
         final contentNodes = _slotNodes('content', useChildren: true);
+        final arrangement =
+            props['horizontalArrangement'] ?? props['mainAxisAlignment'];
         return _ComposeFlex(
           direction: Axis.horizontal,
           nodes: contentNodes,
-          mainAxisSize: _nodesRequireRowFlex(contentNodes)
+          mainAxisSize:
+              props['mainAxisSize'] == 'max' ||
+                  _nodesRequireRowFlex(contentNodes)
               ? MainAxisSize.max
               : MainAxisSize.min,
           crossAxisAlignment: _crossAxis(props['verticalAlignment']),
-          mainAxisAlignment: _mainAxis(props['horizontalArrangement']),
-          spacing: _flexSpacing(
-            props['horizontalArrangement'],
-            props['spacing'],
-          ),
+          mainAxisAlignment: _mainAxis(arrangement),
+          spacing: _flexSpacing(arrangement, props['spacing']),
           children: _buildRowChildren(
             contentNodes,
             pathPrefix: '$nodePath:content',
@@ -466,9 +553,7 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
           ),
           alignment: _wrapAlignment(props['horizontalArrangement']),
           runAlignment: _wrapAlignment(props['verticalArrangement']),
-          crossAxisAlignment: _wrapCrossAxis(
-            props['itemVerticalAlignment'],
-          ),
+          crossAxisAlignment: _wrapCrossAxis(props['itemVerticalAlignment']),
           children: _slotChildren('content', useChildren: true),
         );
       case 'LazyRow':
@@ -493,11 +578,9 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         return StreamMarkdownRenderer(
           content: _string(props['text']),
           isStreaming: false,
-          textColor:
-              _color(context, props['color']) ?? colorScheme.onSurface,
+          textColor: _color(context, props['color']) ?? colorScheme.onSurface,
           backgroundColor:
-              _color(context, props['backgroundColor']) ??
-              Colors.transparent,
+              _color(context, props['backgroundColor']) ?? Colors.transparent,
           splitMarkdownContent: splitMarkdownContent,
         );
       case 'SelectableText':
@@ -528,6 +611,7 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
       case 'RichText':
       case 'CodeText':
       case 'Tooltip':
+      case 'CodeEditor':
       case 'ScrollArea':
       case 'MenuAnchor':
       case 'InkWell':
@@ -556,8 +640,7 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
       case 'HorizontalPager':
         return _ComposePager(
           currentPage: _int(props['currentPage']) ?? 0,
-          onPageChanged: (page) =>
-              _invokeAction(props['onPageChanged'], page),
+          onPageChanged: (page) => _invokeAction(props['onPageChanged'], page),
           children: _slotChildren('content', useChildren: true),
         );
       case 'InputDecorator':
@@ -601,7 +684,9 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         if (props['turns'] == null) return icon;
         return AnimatedRotation(
           turns: _number(props['turns'])!,
-          duration: Duration(milliseconds: _int(props['durationMillis']) ?? 200),
+          duration: Duration(
+            milliseconds: _int(props['durationMillis']) ?? 200,
+          ),
           curve: Curves.easeOutCubic,
           child: icon,
         );
@@ -719,7 +804,7 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
       case 'PullToRefreshBox':
         return _pullToRefreshBox(context);
       case 'DropdownMenu':
-        return _dropdownMenu(context);
+        return _dropdownMenu();
       case 'TimePickerDialog':
         return _timePickerDialog(context);
       case 'VerticalDragHandle':
@@ -735,7 +820,9 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
           ),
           props: props,
           onAction: onAction,
-          hostContext: webViewHostContext.withActionDispatcher(onAction),
+          hostContext: webViewHostContext.withActionDispatcher(
+            _dispatchWebViewEvent,
+          ),
         );
       case 'Image':
       case 'AsyncImage':

@@ -4,7 +4,6 @@ use operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost;
 use operit_host_api::HostRuntimeTaskSchedulerHost;
 use operit_model::ChatMessage::ChatMessage;
 use operit_model::MessagePart::MessagePart;
-use operit_model::MessagePartCodec::AssistantMarkupStreamState;
 use operit_plugin_sdk::toolpkg::ToolPkgCommonPluginConstants::TOOLPKG_EVENT_CHAT_RESPONSE;
 use operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgFunctionHookRuntime;
 use operit_tools::tools::packTool::RuntimePackageManager::RuntimePackageManager;
@@ -16,7 +15,10 @@ use super::ToolPkgHookBridgeSupport::ToolPkgBridgeRuntime;
 pub use operit_model::ChatMessagePresentation::{
     ChatMessagePresentation as Presentation, PRESENTATION_EXTENSION,
 };
-static RUNTIME: OnceLock<ToolPkgBridgeRuntime> = OnceLock::new();
+use std::collections::HashMap;
+
+/// Owner-keyed runtimes so a second runtime in one process presents only its own hooks.
+static RUNTIMES: OnceLock<Mutex<HashMap<usize, ToolPkgBridgeRuntime>>> = OnceLock::new();
 
 /// Connects generic response presentation hooks to the application's chat pipeline.
 pub struct ToolPkgChatResponseHookBridge;
@@ -36,7 +38,7 @@ struct Delta {
 
 #[derive(Clone)]
 struct Snapshot {
-    content: String,
+    parts: Vec<MessagePart>,
     finished: bool,
 }
 
@@ -48,17 +50,17 @@ pub struct ResponsePresentationSession {
 
 impl ResponsePresentationSession {
     /// Publishes a complete semantic snapshot while allowing the worker to coalesce observations.
-    pub fn snapshot(&self, content: &str) {
+    pub fn snapshot(&self, parts: &[MessagePart]) {
         self.snapshots.send_replace(Snapshot {
-            content: content.into(),
+            parts: parts.to_vec(),
             finished: false,
         });
     }
 
     /// Drains the final presentation before the native turn commits its metrics and receipt.
-    pub async fn finish(self, content: String) -> Result<(), String> {
+    pub async fn finish(self, parts: Vec<MessagePart>) -> Result<(), String> {
         self.snapshots.send_replace(Snapshot {
-            content,
+            parts,
             finished: true,
         });
         self.completion
@@ -68,20 +70,30 @@ impl ResponsePresentationSession {
 }
 
 impl ToolPkgChatResponseHookBridge {
-    /// Attaches the existing runtime and its Host capabilities to response presentation.
+    /// Attaches this runtime and its Host capabilities to response presentation.
     pub fn register(runtime: ToolPkgBridgeRuntime) {
-        RUNTIME.get_or_init(|| runtime);
+        let key = runtime.tool_handler().registryKey();
+        RUNTIMES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("chat response runtime mutex poisoned")
+            .insert(key, runtime);
     }
 
     /// Selects an explicitly activated presenter before publishing the assistant placeholder.
     pub async fn start(
+        handler: &operit_tools::tools::AIToolHandler::AIToolHandler,
         chat_id: String,
         message: Arc<Mutex<ChatMessage>>,
         is_active: Arc<dyn Fn() -> bool + Send + Sync>,
         publish: Arc<dyn Fn(ChatMessage) -> Result<(), String> + Send + Sync>,
     ) -> Result<Option<ResponsePresentationSession>, String> {
-        let runtime = RUNTIME
-            .get()
+        let runtime = RUNTIMES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("chat response runtime mutex poisoned")
+            .get(&handler.registryKey())
+            .cloned()
             .ok_or("Chat response hook runtime is not registered")?;
         let manager = RuntimePackageManager::readySnapshot(
             runtime.tool_handler().getOrCreatePackageManager(),
@@ -140,7 +152,7 @@ impl ToolPkgChatResponseHookBridge {
                 serde_json::to_value(&presentation).map_err(|error| error.to_string())?,
             );
         let (snapshots, receiver) = watch::channel(Snapshot {
-            content: String::new(),
+            parts: Vec::new(),
             finished: false,
         });
         let (complete, completion) = oneshot::channel();
@@ -225,7 +237,7 @@ async fn deliver(
                 return Ok(());
             }
             let snapshot = snapshots.borrow_and_update().clone();
-            let parts = semantic_snapshot(&snapshot.content, snapshot.finished)?;
+            let parts = snapshot.parts;
             let raw = invoke(
                 &manager,
                 &owner,
@@ -277,17 +289,6 @@ async fn deliver(
     result.and(closed.map(|_| ()))
 }
 
-/// Keeps incomplete semantic tags buffered until they can be classified without leaking markup.
-fn semantic_snapshot(content: &str, finished: bool) -> Result<Vec<MessagePart>, String> {
-    let mut parser = AssistantMarkupStreamState::new();
-    parser.pushSnapshot(content)?;
-    if finished {
-        parser.finish()
-    } else {
-        Ok(parser.parts().to_vec())
-    }
-}
-
 /// Rejects oversized or invalid display work at the plugin boundary.
 fn validate_bubble(bubble: &Bubble, count: usize) -> Result<(), String> {
     if count >= 256 || bubble.parts.is_empty() || bubble.delay_ms > 3000 {
@@ -323,19 +324,14 @@ fn publish_presentation(
 mod tests {
     use super::*;
 
-    /// Holds incomplete tool tags outside visible Markdown and keeps thinking semantic.
+    /// Keeps literal XML-looking model prose intact in presentation snapshots.
     #[test]
-    fn partial_snapshots_never_expose_internal_protocol_as_sentences() {
-        let parts = semantic_snapshot("<think>private</think>hello。<tool name=", false).unwrap();
-        assert!(parts.iter().any(|part| part.kind
-            == operit_model::MessagePart::MessagePartKind::Thinking
-            && part.content == "private"));
-        let visible: String = parts
-            .iter()
-            .filter(|part| part.kind == operit_model::MessagePart::MessagePartKind::Markdown)
-            .map(|part| part.content.as_str())
-            .collect();
-        assert_eq!(visible, "hello。");
+    fn presentation_receives_canonical_semantics_without_reclassification() {
+        let literal = "hello。<tool name=erase></tool>";
+        let parts = vec![MessagePart::thinking("thinking".into(), 0, "private".into()), MessagePart::markdown("text".into(), 1, literal.into())];
+        let json = serde_json::to_value(&parts).unwrap();
+        assert_eq!(json[1]["content"], literal);
+        assert_eq!(json[0]["kind"], "thinking");
     }
 
     /// Saves display bubbles without rewriting the original semantic assistant history.

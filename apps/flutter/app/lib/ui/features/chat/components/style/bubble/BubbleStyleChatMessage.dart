@@ -19,15 +19,16 @@ class BubbleStyleChatMessage extends StatelessWidget {
     required this.aiTextColor,
     required this.systemMessageColor,
     required this.systemTextColor,
-    this.transparentSurface = false,
+    this.userSurfaceStyle = ThemeSurfaceStyle.normal,
+    this.aiSurfaceStyle = ThemeSurfaceStyle.normal,
     this.userBubbleImageStyle,
     this.aiBubbleImageStyle,
     this.bubbleUserRoundedCornersEnabled = true,
     this.bubbleAiRoundedCornersEnabled = true,
-    this.bubbleUserContentPaddingLeft = 12,
-    this.bubbleUserContentPaddingRight = 12,
-    this.bubbleAiContentPaddingLeft = 12,
-    this.bubbleAiContentPaddingRight = 12,
+    this.bubbleUserContentPaddingLeft = 8,
+    this.bubbleUserContentPaddingRight = 8,
+    this.bubbleAiContentPaddingLeft = 8,
+    this.bubbleAiContentPaddingRight = 8,
     this.identityAvatarUri,
     this.onIdentityTap,
     this.initialThinkingExpanded = false,
@@ -49,7 +50,8 @@ class BubbleStyleChatMessage extends StatelessWidget {
   final Color aiTextColor;
   final Color systemMessageColor;
   final Color systemTextColor;
-  final bool transparentSurface;
+  final ThemeSurfaceStyle userSurfaceStyle;
+  final ThemeSurfaceStyle aiSurfaceStyle;
   final BubbleImageStyle? userBubbleImageStyle;
   final BubbleImageStyle? aiBubbleImageStyle;
   final bool bubbleUserRoundedCornersEnabled;
@@ -79,7 +81,7 @@ class BubbleStyleChatMessage extends StatelessWidget {
           message: message,
           backgroundColor: userMessageColor,
           textColor: userTextColor,
-          transparentSurface: transparentSurface,
+          surfaceStyle: userSurfaceStyle,
           bubbleImageStyle: userBubbleImageStyle,
           bubbleRoundedCornersEnabled: bubbleUserRoundedCornersEnabled,
           bubbleContentPaddingLeft: bubbleUserContentPaddingLeft,
@@ -92,7 +94,7 @@ class BubbleStyleChatMessage extends StatelessWidget {
           message: message,
           backgroundColor: aiMessageColor,
           textColor: aiTextColor,
-          transparentSurface: transparentSurface,
+          surfaceStyle: aiSurfaceStyle,
           bubbleImageStyle: aiBubbleImageStyle,
           bubbleRoundedCornersEnabled: bubbleAiRoundedCornersEnabled,
           bubbleContentPaddingLeft: bubbleAiContentPaddingLeft,
