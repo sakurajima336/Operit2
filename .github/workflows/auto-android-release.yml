@@ -206,6 +206,12 @@ jobs:
         with:
           version: 4.0.10
 
+      # setup-emsdk puts upstream/emscripten (emcc/em++) on PATH but not
+      # upstream/bin, where wasm-ld lives. The music_studio plugin's
+      # build-wasm.mjs calls bare `wasm-ld`, so expose it.
+      - name: Add Emscripten bin tools to PATH
+        run: echo "$EMSDK/upstream/bin" >> "$GITHUB_PATH"
+
       - name: Cache FVM Flutter SDK
         uses: actions/cache@v4
         with:
