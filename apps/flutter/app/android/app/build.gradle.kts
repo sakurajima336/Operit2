@@ -96,6 +96,14 @@ abstract class StageOperitAndroidPayload : Sync() {
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
 localProperties.load(FileInputStream(localPropertiesFile))
+
+// Reads a required signing property from local.properties.
+// Restored: upstream 8282494e7 removed this helper while the debug signing
+// config below still calls it, which breaks Gradle script compilation.
+fun requiredLocalProperty(name: String): String =
+    localProperties.getProperty(name)
+        ?: throw GradleException("Missing Android release signing property: $name")
+
 val accessibilityProviderVersion = Properties().apply {
     layout.projectDirectory.file("../../../../../tools/apps/builtin/android-accessibility/version.properties")
         .asFile.inputStream().use { load(it) }
